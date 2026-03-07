@@ -3,7 +3,7 @@
 from io import BytesIO, IOBase
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 from PIL import Image
 from PIL.ImageOps import exif_transpose, flip
@@ -12,7 +12,7 @@ from naturtag.constants import EXIF_ORIENTATION_ID, SIZE_DEFAULT, Dimensions, Pa
 from naturtag.utils.image_glob import is_raw_path
 
 if TYPE_CHECKING:
-    from PySide6.QtGui import QImage  # noqa: F401
+    from PySide6.QtGui import QImage
 
 logger = getLogger().getChild(__name__)
 
@@ -21,7 +21,7 @@ def generate_thumbnail(
     path: PathOrStr,
     target_size: Dimensions = SIZE_DEFAULT,
     default_flip: bool = True,
-) -> Optional['QImage']:
+) -> 'QImage':
     """Generate a thumbnail from the source image (thread-safe)
 
     Args:
@@ -44,20 +44,16 @@ def generate_thumbnail(
     else:
         logger.debug(f'Thumbnails: Image is already thumbnail size: ({image.size})')
 
-    try:
-        from PIL.ImageQt import ImageQt
+    from PIL.ImageQt import ImageQt
 
-        # Note: copy() is important; otherwise the QImage can become dangling if the PIL Image is GC'd
-        return ImageQt(image).copy()
-
-    # If we're unable to generate a thumbnail, just return the original image source
-    except RuntimeError:
-        logger.warning('Thumbnails: Failed to generate thumbnail')
-        return None
+    # Note: copy() is important; otherwise the QImage can become dangling if the PIL Image is GC'd
+    return ImageQt(image).copy()
 
 
-def generate_preview(path: PathOrStr) -> QImage:
+def generate_preview(path: PathOrStr) -> 'QImage':
     """Load a full-size, orientation-corrected preview image (RAW-aware, uncropped)"""
+    from PIL.ImageQt import ImageQt
+
     image = _get_orientated_image(Path(path))
     return ImageQt(image).copy()
 

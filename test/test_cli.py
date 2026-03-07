@@ -41,6 +41,13 @@ def test_version(runner):
     assert 'User data directory:' in result.output
 
 
+@pytest.mark.parametrize('args', [['-h'], ['--help'], ['tag', '-h']])
+def test_help(runner, args):
+    result = runner.invoke(main, args, catch_exceptions=False)
+    assert result.exit_code == 0
+    assert 'Usage:' in result.output
+
+
 def test_no_subcommand__prints_usage(runner):
     result = runner.invoke(main, [], catch_exceptions=False)
     assert result.exit_code == 0

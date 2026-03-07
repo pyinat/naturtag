@@ -25,6 +25,8 @@ Compression=lzma2
 SolidCompression=yes
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
+; Notify other processes of PATH changes (see [Registry] section)
+ChangesEnvironment=yes
 
 [Files]
 Source: "dist\naturtag\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -36,18 +38,43 @@ Name: addtopath; Description: "Add nt CLI to PATH"; GroupDescription: "Command-l
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath('{app}'); Tasks: addtopath
 
 [Code]
+const
+  EnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+
 function NeedsAddPath(Param: string): boolean;
 var
   OrigPath: string;
 begin
-  if not RegQueryStringValue(HKEY_LOCAL_MACHINE,
-    'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
-    'Path', OrigPath)
+  if not RegQueryStringValue(HKEY_LOCAL_MACHINE, EnvironmentKey, 'Path', OrigPath)
   then begin
     Result := True;
     exit;
   end;
   Result := Pos(';' + Param + ';', ';' + OrigPath + ';') = 0;
+end;
+
+{ Remove the app directory from PATH on uninstall }
+procedure RemovePath(Param: string);
+var
+  OrigPath: string;
+  Index: Integer;
+begin
+  if not RegQueryStringValue(HKEY_LOCAL_MACHINE, EnvironmentKey, 'Path', OrigPath)
+  then
+    exit;
+  OrigPath := ';' + OrigPath + ';';
+  Index := Pos(';' + Param + ';', OrigPath);
+  if Index = 0 then
+    exit;
+  Delete(OrigPath, Index, Length(Param) + 1);
+  OrigPath := Copy(OrigPath, 2, Length(OrigPath) - 2);
+  RegWriteExpandStringValue(HKEY_LOCAL_MACHINE, EnvironmentKey, 'Path', OrigPath);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    RemovePath(ExpandConstant('{app}'));
 end;
 
 [Icons]
