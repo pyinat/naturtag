@@ -10,12 +10,16 @@ Please [create a bug report](https://github.com/pyinat/naturtag/issues/new) if y
 ```
 
 ## CLI (`nt`)
-The `nt` command-line tool is included with all platform packages. After installing,
-it is available on PATH automatically on Linux and Windows. On macOS, add it manually:
-```sh
-# Add to your shell profile (~/.zshrc, ~/.bash_profile, etc.)
-export PATH="/Applications/naturtag.app/Contents/MacOS:$PATH"
-```
+The `nt` command-line tool is included with all platform packages:
+* **Debian, Fedora, Arch:** `nt` is added to PATH automatically.
+* **Windows:** `nt` is added to PATH by the installer (optional, enabled by default).
+  Use `nt` rather than `naturtag` for CLI commands, since `naturtag.exe` has no console window to show output in.
+* **AppImage:** pass CLI subcommands to the AppImage itself, for example `./naturtag.AppImage tag -t 48978 image.jpg`.
+* **macOS:** add it to PATH manually:
+  ```sh
+  # Add to your shell profile (~/.zshrc, ~/.bash_profile, etc.)
+  export PATH="/Applications/naturtag.app/Contents/MacOS:$PATH"
+  ```
 
 ::::{tab-set}
 

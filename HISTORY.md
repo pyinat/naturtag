@@ -2,7 +2,7 @@
 
 ## 0.10.0 (Unreleased)
 
-* Bundle `nt` CLI with all platform packages, and add it to PATH on Linux and Windows
+* Bundle `nt` CLI with all platform packages, and add it to PATH for Linux (deb, rpm, pacman) and Windows packages
 * The `naturtag` command now launches the GUI when run without a CLI subcommand (use `nt` for CLI only)
 * Add support for RAW image formats: tagging, viewing, and preview thumbnails
 * Add compatibility with digiKam TagsList

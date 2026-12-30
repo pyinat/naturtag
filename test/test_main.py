@@ -20,6 +20,7 @@ def test_cli_subcommands__match_cli_group():
         (['naturtag', 'tag', 'image.jpg'], True),
         (['naturtag', '-v', 'refresh'], True),
         (['naturtag', 'setup', 'db'], True),
+        (['naturtag', '-style', 'fusion', 'tag'], False),
         (['naturtag', '--help'], True),
         (['naturtag', '-h'], True),
         (['/opt/naturtag/nt'], True),

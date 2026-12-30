@@ -13,13 +13,17 @@ def main() -> None:
     """Dispatch to CLI or GUI based on sys.argv.
 
     If invoked as the ``nt`` executable, always use the CLI.
-    If any non-flag argument matches a known CLI subcommand, use the CLI.
+    If the first non-flag argument is a known CLI subcommand, use the CLI.
     If --help or -h is present without a subcommand, show CLI help.
     Otherwise, launch the GUI.
+
+    Note: The Windows ``naturtag.exe`` is built without a console, so CLI output is not visible
+    from it; ``nt.exe`` should be used for the CLI on Windows.
     """
     args = sys.argv[1:]
     invoked_as_cli = Path(sys.argv[0]).stem == CLI_EXECUTABLE_NAME
-    has_cli_subcommand = any(a in CLI_SUBCOMMANDS for a in args if not a.startswith('-'))
+    first_positional = next((a for a in args if not a.startswith('-')), None)
+    has_cli_subcommand = first_positional in CLI_SUBCOMMANDS
     has_help_flag = any(a in ('--help', '-h') for a in args)
 
     if invoked_as_cli or has_cli_subcommand or has_help_flag:

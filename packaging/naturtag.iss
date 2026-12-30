@@ -41,6 +41,7 @@ Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environmen
 const
   EnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
 
+{ Windows paths are case-insensitive, so compare in upper case }
 function NeedsAddPath(Param: string): boolean;
 var
   OrigPath: string;
@@ -50,7 +51,8 @@ begin
     Result := True;
     exit;
   end;
-  Result := Pos(';' + Param + ';', ';' + OrigPath + ';') = 0;
+  Param := UpperCase(ExpandConstant(Param));
+  Result := Pos(';' + Param + ';', ';' + UpperCase(OrigPath) + ';') = 0;
 end;
 
 { Remove the app directory from PATH on uninstall }
@@ -63,7 +65,7 @@ begin
   then
     exit;
   OrigPath := ';' + OrigPath + ';';
-  Index := Pos(';' + Param + ';', OrigPath);
+  Index := Pos(';' + UpperCase(Param) + ';', UpperCase(OrigPath));
   if Index = 0 then
     exit;
   Delete(OrigPath, Index, Length(Param) + 1);

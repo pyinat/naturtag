@@ -25,8 +25,9 @@ find "$PKG_DIR/usr/share" -type f -exec chmod 644 -- {} +
 chmod +x "$PKG_DIR/opt/naturtag/naturtag"
 chmod +x "$PKG_DIR/opt/naturtag/nt"
 
-# Symlink nt into /usr/bin so it's available on PATH after install
+# Symlink executables into /usr/bin so they're available on PATH after install
 mkdir -p "$PKG_DIR/usr/bin"
+ln -s /opt/naturtag/naturtag "$PKG_DIR/usr/bin/naturtag"
 ln -s /opt/naturtag/nt "$PKG_DIR/usr/bin/nt"
 
 # Get app version from pyproject.toml
