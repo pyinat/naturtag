@@ -53,6 +53,7 @@ def _strip_url_or_name(ctx, param, value):
 @click.group(
     cls=HelpColorsGroup,
     invoke_without_command=True,
+    context_settings={'help_option_names': ['-h', '--help']},
     help_headers_color='blue',
     help_options_color='cyan',
 )
@@ -60,6 +61,10 @@ def _strip_url_or_name(ctx, param, value):
 @click.option('-v', '--verbose', count=True, help='Show verbose output (up to 3 times)')
 @click.option('--version', is_flag=True, help='Show version')
 def main(ctx, verbose, version):
+    """Naturtag command-line interface.
+
+    Run `naturtag` with no arguments to launch the GUI instead.
+    """
     ctx.meta['verbose'] = verbose
     if verbose == 0:
         enable_logging(level='WARNING', external_level='ERROR')

@@ -71,6 +71,8 @@ jobs:
           BIN=dist/naturtag.app/Contents/MacOS
           if ! test -d "$BIN"; then BIN=dist/naturtag; fi
           QT_QPA_PLATFORM=offscreen $BIN/naturtag --version | grep -q 'naturtag v'
+          $BIN/nt --help | grep -q 'Usage:'
+          $BIN/nt tag --help | grep -q 'Usage:'
       - name: Attest pyinstaller package
         uses: actions/attest@v4
         with:

@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -39,6 +41,24 @@ def test_version(runner):
     assert result.exit_code == 0
     assert 'naturtag v' in result.output
     assert 'User data directory:' in result.output
+
+
+@pytest.mark.parametrize('args', [['-h'], ['--help'], ['tag', '-h']])
+def test_help(runner, args):
+    result = runner.invoke(main, args, catch_exceptions=False)
+    assert result.exit_code == 0
+    assert 'Usage:' in result.output
+
+
+def test_import__no_qt():
+    """Importing the CLI should not load Qt, so CLI startup stays fast and works headless.
+    Runs in a subprocess, since other tests may have already imported Qt.
+    """
+    code = 'import sys, naturtag.cli; print(any(m.startswith("PySide6") for m in sys.modules))'
+    result = subprocess.run(
+        [sys.executable, '-c', code], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == 'False'
 
 
 def test_no_subcommand__prints_usage(runner):

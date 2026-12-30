@@ -7,7 +7,7 @@ from PyInstaller.compat import is_darwin, is_linux, is_win
 from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 
 PROJECT_NAME = 'naturtag'
-PROJECT_DIR = Path('.').absolute()
+PROJECT_DIR = Path(SPEC).resolve().parent.parent
 ASSETS_DIR = PROJECT_DIR / 'assets'
 ICONS_DIR = ASSETS_DIR / 'icons'
 ASSETS_DATA_DIR = ASSETS_DIR / 'data'
@@ -105,38 +105,52 @@ datas += copy_metadata('pyinaturalist')
 datas += collect_data_files('pyinaturalist_convert', include_py_files=True)
 
 a = Analysis(
-    [str(PACKAGE_DIR / 'app' / 'app.py')],
+    [str(PACKAGE_DIR / 'main.py')],
     pathex=[str(PROJECT_DIR)],
     binaries=binaries,
     datas=datas,
-    hiddenimports = [],
+    hiddenimports=[],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[],
     noarchive=False,
 )
+
 pyz = PYZ(a.pure, a.zipped_data)
-exe = EXE(
-    pyz,
-    a.scripts,
-    [],
-    icon=str(ICONS_DIR / 'logo.ico'),
-    exclude_binaries=True,
-    name=PROJECT_NAME,
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    console=False,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-)
+
+
+def make_exe(name: str, console: bool) -> EXE:
+    """Both executables share the same Analysis and entry point (naturtag/main.py), which
+    dispatches to the CLI or GUI based on executable name and arguments
+    """
+    return EXE(
+        pyz,
+        a.scripts,
+        [],
+        icon=str(ICONS_DIR / 'logo.ico'),
+        exclude_binaries=True,
+        name=name,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=True,
+        console=console,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+    )
+
+
+# GUI executable must be listed first, so BUNDLE uses it as the macOS app's main executable
+gui_exe = make_exe(PROJECT_NAME, console=False)
+cli_exe = make_exe('nt', console=True)
+
 coll = COLLECT(
-    exe,
+    gui_exe,
+    cli_exe,
     a.binaries,
     a.zipfiles,
     a.datas,

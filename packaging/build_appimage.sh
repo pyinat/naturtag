@@ -51,6 +51,7 @@ ln -sf ../../opt/naturtag/naturtag "$APPDIR/usr/bin/naturtag"
 find "$APPDIR/opt/naturtag/" -type f -exec chmod 644 -- {} +
 find "$APPDIR/opt/naturtag/" -type d -exec chmod 755 -- {} +
 chmod +x "$APPDIR/opt/naturtag/naturtag"
+chmod +x "$APPDIR/opt/naturtag/nt"
 
 # Build AppImage
 ARCH=$(uname -m) "$APPIMAGETOOL" "$APPDIR" "$DIST_DIR/naturtag.AppImage"

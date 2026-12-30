@@ -23,6 +23,12 @@ find "$PKG_DIR/opt/naturtag/" -type f -exec chmod 644 -- {} +
 find "$PKG_DIR/opt/naturtag/" -type d -exec chmod 755 -- {} +
 find "$PKG_DIR/usr/share" -type f -exec chmod 644 -- {} +
 chmod +x "$PKG_DIR/opt/naturtag/naturtag"
+chmod +x "$PKG_DIR/opt/naturtag/nt"
+
+# Symlink executables into /usr/bin so they're available on PATH after install
+mkdir -p "$PKG_DIR/usr/bin"
+ln -s /opt/naturtag/naturtag "$PKG_DIR/usr/bin/naturtag"
+ln -s /opt/naturtag/nt "$PKG_DIR/usr/bin/nt"
 
 # Get app version from pyproject.toml
 app_version=$(uv run python "$SCRIPT_DIR/get_version.py")
