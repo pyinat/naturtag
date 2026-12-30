@@ -7,7 +7,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Iterator, Optional, TypeAlias, Union
+from typing import TYPE_CHECKING, Callable, Optional, TypeAlias, Union
 
 from pyinaturalist import Photo
 from PySide6.QtCore import QRectF, QSize, Qt, QThread, QTimer, Signal
@@ -21,13 +21,12 @@ from PySide6.QtGui import (
     QPixmap,
     QPixmapCache,
 )
-from PySide6.QtWidgets import QLabel, QLayout, QScrollArea, QSizePolicy, QWidget
+from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget
 from shiboken6 import isValid
 
 from naturtag.constants import (
     SIZE_ICON,
     SIZE_ICON_SM,
-    SIZE_SM,
     Dimensions,
     IconDimensions,
     IntOrStr,
@@ -480,112 +479,6 @@ class NavButtonsMixin(MIXIN_BASE):
 
 class FullscreenPhoto(NavButtonsMixin, PixmapLabel):
     """A fullscreen photo widget with nav buttons"""
-
-
-class InfoCard(StylableWidget):
-    """Card containing a thumbnail and additional details"""
-
-    on_click = Signal(int)
-
-    def __init__(self, card_id: Optional[int] = None):
-        super().__init__()
-        card_layout = HorizontalLayout(self)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.card_id = card_id
-
-        # Image
-        self.thumbnail = HoverPhoto(rounded=True, hover_event=False)  # Use card hover event
-        self.thumbnail.setFixedSize(*SIZE_SM)
-        self.thumbnail.setObjectName('thumbnail')
-        card_layout.addWidget(self.thumbnail)
-
-        # Details
-        self.title = QLabel()
-        self.title.setTextFormat(Qt.RichText)
-        self.title.setObjectName('h3')
-        # Don't let text steal mouse focus; pass click events to the card
-        self.title.mouseReleaseEvent = self.mouseReleaseEvent
-
-        self.details_layout = VerticalLayout()
-        self.details_layout.setAlignment(Qt.AlignLeft)
-        self.details_layout.addWidget(self.title)
-        card_layout.addLayout(self.details_layout)
-
-    def add_row(self, item: Union[QLayout, QWidget]):
-        """Add a layout or widget as a row of info to the card"""
-        if isinstance(item, QLayout):
-            self.details_layout.addLayout(item)
-        else:
-            self.details_layout.addWidget(item)
-
-    def enterEvent(self, event):
-        """Note on hover effect:
-        * Thumbnail: this method triggers overlay
-        * Card background: Handled in QSS
-        """
-        self.thumbnail.overlay.setVisible(True)
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self.thumbnail.overlay.setVisible(False)
-        super().leaveEvent(event)
-
-    def mousePressEvent(self, _):
-        """Placeholder to accept mouse press events"""
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.on_click.emit(self.card_id)
-
-
-class InfoCardList(StylableWidget):
-    """A scrollable list of InfoCards"""
-
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.root = VerticalLayout(self)
-        self.root.setAlignment(Qt.AlignTop)
-        self.root.setContentsMargins(0, 5, 5, 0)
-
-        self.scroller = QScrollArea()
-        self.scroller.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scroller.setWidgetResizable(True)
-        self.scroller.setWidget(self)
-
-    @property
-    def cards(self) -> Iterator[InfoCard]:
-        for item in self.children():
-            if isinstance(item, InfoCard):
-                yield item
-
-    def add_card(self, card: InfoCard, thumbnail_url: str, idx: Optional[int] = None):
-        """Add a card immediately, and load its thumbnail from a separate thread"""
-        if idx is not None:
-            self.root.insertWidget(idx, card)
-        else:
-            self.root.addWidget(card)
-        set_pixmap_async(card.thumbnail, url=thumbnail_url)
-
-    def clear(self):
-        self.root.clear()
-
-    def contains(self, card_id: int) -> bool:
-        return self.get_card_by_id(card_id) is not None
-
-    def get_card_by_id(self, card_id: int) -> Optional[InfoCard]:
-        for card in self.cards:
-            if card.card_id == card_id:
-                return card
-        return None
-
-    def move_card(self, card_id: int, idx: int = 0) -> bool:
-        """Move a card to the specified position, if found; return ``False`` otherwise"""
-        card = self.get_card_by_id(card_id)
-        if card:
-            self.root.removeWidget(card)
-            self.root.insertWidget(idx, card)
-            return True
-        return False
 
 
 def load_local_image(path: Path, max_size: Optional[Dimensions] = None) -> QImage:

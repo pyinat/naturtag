@@ -14,6 +14,7 @@ from test.conftest import _make_taxon
 
 @pytest.fixture
 def controller(qtbot, mock_app):
+    mock_app.state.frequent_idx.return_value = None
     with (
         patch('naturtag.controllers.taxon_controller.get_app', return_value=mock_app),
         patch('naturtag.controllers.taxon_search.get_app', return_value=mock_app),
@@ -191,8 +192,8 @@ def test_set_search_results(controller):
 
     controller.set_search_results(taxa)
 
-    assert len(list(controller.tabs.results.cards)) == 3
-    assert controller.tabs.currentWidget() is controller.tabs.results.scroller
+    assert controller.tabs.results.model().ids == [0, 1, 2]
+    assert controller.tabs.currentWidget() is controller.tabs.results
 
 
 def test_set_search_results__empty(controller):
@@ -204,17 +205,13 @@ def test_set_search_results__empty(controller):
     on_message.assert_any_call('No results found')
 
 
-def test_bind_selection(controller):
-    """bind_selection connects card on_click to display_taxon_by_id."""
-    taxa = [_make_taxon(id=i) for i in range(3)]
-
-    on_display = MagicMock()
-    controller.display_taxon_by_id = on_display
-    controller.set_search_results(taxa)
-    cards = list(controller.tabs.results.cards)
-
-    cards[0].on_click.emit(cards[0].card_id)
-    on_display.assert_called_once_with(cards[0].card_id)
+@pytest.mark.parametrize('list_name', ['results', 'recent', 'frequent', 'observed'])
+def test_list_selection(controller, mock_app, list_name):
+    """Selecting a card in any taxon list displays that taxon"""
+    mock_app.threadpool.schedule.reset_mock()
+    getattr(controller.tabs, list_name).on_select.emit(7)
+    assert mock_app.threadpool.schedule.call_count == 1
+    assert mock_app.threadpool.schedule.call_args.kwargs['group'] == 'taxonomy'
 
 
 # --- TaxonTabs ---
@@ -234,8 +231,8 @@ def test_display_recent(taxon_tabs, mock_app):
 
     taxon_tabs.display_recent([t1, t2])
 
-    assert len(list(taxon_tabs.recent.cards)) == 2
-    assert len(list(taxon_tabs.frequent.cards)) == 1
+    assert taxon_tabs.recent.model().ids == [10, 20]
+    assert taxon_tabs.frequent.model().ids == [20]
 
 
 def test_display_observed(taxon_tabs, mock_app):
@@ -244,7 +241,7 @@ def test_display_observed(taxon_tabs, mock_app):
 
     taxon_tabs.display_observed([tc])
 
-    assert len(list(taxon_tabs.observed.cards)) == 1
+    assert taxon_tabs.observed.model().ids == [10]
     mock_app.state.update_observed.assert_called_once()
     mock_app.state.write.assert_called_once()
 
@@ -257,15 +254,12 @@ def test_display_observed(taxon_tabs, mock_app):
 def test_update_history(taxon_tabs, mock_app, frequent_idx, expect_in_frequent):
     taxon = _make_taxon(id=300)
     mock_app.state.frequent_idx.return_value = frequent_idx
-    on_load = MagicMock()
-    taxon_tabs.on_load.connect(on_load)
 
     taxon_tabs.update_history(taxon)
 
     mock_app.state.update_history.assert_called_once_with(300)
     assert taxon_tabs.recent.contains(300)
     assert taxon_tabs.frequent.contains(300) == expect_in_frequent
-    on_load.assert_called()
 
 
 def test_resize__wide(taxon_tabs):

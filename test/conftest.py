@@ -168,7 +168,7 @@ def _mock_set_pixmap(request):
         return
     with (
         patch('naturtag.widgets.images.set_pixmap_async'),
-        patch('naturtag.controllers.image_controller.set_pixmap_async'),
+        patch('naturtag.widgets.item_views.fetch_image_async'),
         patch('naturtag.controllers.taxon_search.fetch_image_async'),
         patch('naturtag.controllers.taxon_view.set_pixmap_async'),
         patch('naturtag.controllers.observation_view.set_pixmap_async'),

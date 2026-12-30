@@ -3,7 +3,6 @@
 import webbrowser
 from collections import deque
 from logging import getLogger
-from typing import Iterator
 
 from pyinaturalist import Taxon
 from PySide6.QtCore import Qt, QThread, Signal
@@ -17,7 +16,6 @@ from naturtag.widgets import (
     ScrollableGridArea,
     StylableWidget,
     TaxonImageWindow,
-    TaxonInfoCard,
     TaxonList,
     set_pixmap_async,
 )
@@ -211,13 +209,13 @@ class TaxonomySection(StylableWidget):
             'Ancestors', min_width=400, max_width=500, policy_min_height=False
         )
         self.ancestors_list = TaxonList(user_taxa)
-        self.ancestors_group.addWidget(self.ancestors_list.scroller)
+        self.ancestors_group.addWidget(self.ancestors_list)
 
         self.children_group = self.layout.add_group(
             'Children', min_width=400, max_width=500, policy_min_height=False
         )
         self.children_list = TaxonList(user_taxa)
-        self.children_group.addWidget(self.children_list.scroller)
+        self.children_group.addWidget(self.children_list)
 
     def load(self, taxon: Taxon):
         """Populate taxon ancestors and children"""
@@ -227,11 +225,10 @@ class TaxonomySection(StylableWidget):
             return text + (f' ({len(items)})' if items else '')
 
         self.ancestors_group.set_title(get_label('Ancestors', taxon.ancestors))
-        self.ancestors_list.set_taxa(taxon.ancestors)
+        self.ancestors_list.set_items(taxon.ancestors)
         self.children_group.set_title(get_label('Children', taxon.children))
-        self.children_list.set_taxa(taxon.children)
+        self.children_list.set_items(taxon.children)
 
     @property
-    def taxa(self) -> Iterator['TaxonInfoCard']:
-        yield from self.ancestors_list.cards
-        yield from self.children_list.cards
+    def taxon_lists(self) -> tuple[TaxonList, TaxonList]:
+        return (self.ancestors_list, self.children_list)

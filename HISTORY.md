@@ -25,6 +25,8 @@
 * Fix gallery thumbnails and RAW previews ignoring EXIF orientation
 * Improve image loading speed and memory usage: decode large photos at screen size, preload the next and previous fullscreen images, keep recently viewed remote images in memory, and render icons and rounded thumbnails once instead of on every repaint
 * Show sharper images and icons on high-DPI displays
+* Improve speed and memory usage of the image gallery and the taxon and observation lists, especially with large numbers of images: thumbnails appear as they load, and scrolling, clearing, and tagging no longer freeze the UI
+* Add keyboard navigation to the image gallery and the taxon and observation lists (arrow keys, Enter to open, Delete to remove an image)
 
 ## 0.9.2 (Unreleased)
 

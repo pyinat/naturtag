@@ -57,7 +57,7 @@ def test_display_user_observations(controller):
 
     controller.display_user_observations(observations)
 
-    assert len(list(controller.user_observations.cards)) == 3
+    assert controller.user_observations.model().ids == [0, 1, 2]
     assert 'My Observations (15)' in controller.user_obs_group_box.box.title()
 
 
@@ -296,7 +296,7 @@ def test_load_observations__cache_hit(controller, mock_app):
     controller.load_observations_from_db()
 
     mock_app.threadpool.schedule.assert_not_called()
-    assert len(list(controller.user_observations.cards)) == 3
+    assert controller.user_observations.model().ids == [0, 1, 2]
 
 
 def test_page_cache__lru_eviction(controller, mock_app):
@@ -326,17 +326,11 @@ def test_on_sync_complete__clears_cache(controller, mock_app):
     assert len(controller._page_cache) == 0
 
 
-def test_bind_selection(controller):
-    observations = [_make_obs(id=i) for i in range(3)]
-    controller.user_observations.set_observations(observations)
-    cards = list(controller.user_observations.cards)
-
-    on_click = MagicMock()
-    controller.display_observation_by_id = on_click
-    controller.bind_selection(cards)
-
-    cards[0].on_click.emit(cards[0].card_id)
-    on_click.assert_called_once_with(cards[0].card_id)
+def test_list_selection(controller, mock_app):
+    """Selecting an observation card displays that observation"""
+    mock_app.threadpool.schedule.reset_mock()
+    controller.user_observations.on_select.emit(7)
+    mock_app.threadpool.schedule.assert_called_once()
 
 
 def test_sync_observations__passes_resume_id(controller, mock_app):
@@ -546,8 +540,8 @@ def _page_result(page: int, generation: int, n_obs: int = 3, total: int = 150) -
 
 
 def _displayed_ids(controller) -> list[int]:
-    """Get IDs of displayed observation cards (excluding removed cards pending deletion)"""
-    return [card.card_id for card in controller.user_observations.root.widgets]
+    """Get IDs of displayed observation cards"""
+    return controller.user_observations.model().ids
 
 
 @pytest.fixture

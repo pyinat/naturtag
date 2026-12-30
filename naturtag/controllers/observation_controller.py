@@ -1,7 +1,7 @@
 import math
 from collections import OrderedDict
 from logging import getLogger
-from typing import Iterable, Iterator
+from typing import Iterator
 
 from attr import define
 from pyinaturalist import Observation, Taxon
@@ -11,7 +11,7 @@ from shiboken6 import isValid
 
 from naturtag.constants import DEFAULT_DISPLAY_PAGE_SIZE, N_DISPLAY_TAXON_THUMBNAILS, PAGE_CACHE_MAX
 from naturtag.controllers import BaseController, ObservationInfoSection
-from naturtag.widgets import HorizontalLayout, ObservationInfoCard, ObservationList
+from naturtag.widgets import HorizontalLayout, ObservationList
 from naturtag.widgets.style import fa_icon
 
 logger = getLogger(__name__)
@@ -69,7 +69,8 @@ class ObservationController(BaseController):
             max_width=800,
             policy_min_height=False,
         )
-        self.user_obs_group_box.addWidget(self.user_observations.scroller)
+        self.user_obs_group_box.addWidget(self.user_observations)
+        self.user_observations.on_select.connect(self.display_observation_by_id)
 
         # Pagination buttons + label
         button_layout = HorizontalLayout()
@@ -249,8 +250,7 @@ class ObservationController(BaseController):
     @Slot(list)
     def display_user_observations(self, observations: list[Observation]):
         """Display a page of observations"""
-        self.user_observations.set_observations(observations)
-        self.bind_selection(self.user_observations.cards)
+        self.user_observations.set_items(observations)
         self.update_pagination_buttons()
         if self.total_results:
             self.user_obs_group_box.set_title(f'My Observations ({self.total_results})')
@@ -352,11 +352,6 @@ class ObservationController(BaseController):
         """Handle completion of thumbnail pre-caching"""
         self._precache_in_progress = False
         logger.info('Thumbnail pre-cache complete')
-
-    def bind_selection(self, obs_cards: Iterable[ObservationInfoCard]):
-        """Connect click signal from each observation card"""
-        for obs_card in obs_cards:
-            obs_card.on_click.connect(self.display_observation_by_id)
 
     def update_pagination_buttons(self):
         """Update pagination buttons, gating 'next' on pages that have been loaded"""

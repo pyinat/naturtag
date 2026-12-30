@@ -1,5 +1,6 @@
 from functools import partial
 from logging import getLogger
+from pathlib import Path
 from typing import Optional
 
 from pyinaturalist import Observation, Taxon
@@ -8,15 +9,16 @@ from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QSizePolicy
 from shiboken6 import isValid
 
 from naturtag.controllers import BaseController, ImageGallery, get_app
-from naturtag.metadata import DerivedMetadata, _refresh_tags, tag_images
+from naturtag.controllers.image_gallery import MetadataState, refresh_metadata
+from naturtag.metadata import tag_images
 from naturtag.utils import get_ids_from_url
 from naturtag.widgets import (
     HorizontalLayout,
     IdInput,
-    ObservationInfoCard,
-    TaxonInfoCard,
+    InfoCardList,
+    ObservationList,
+    TaxonList,
     VerticalLayout,
-    set_pixmap_async,
 )
 from naturtag.widgets.images import FAIcon
 
@@ -27,7 +29,6 @@ logger = getLogger(__name__)
 class ImageController(BaseController):
     """Controller for selecting and tagging local image files"""
 
-    on_new_metadata = Signal(DerivedMetadata)  #: Metadata for an image was updated
     on_selection_changed = Signal(
         object
     )  #: frozenset of pending icon keys when selected, or empty frozenset when cleared
@@ -40,7 +41,6 @@ class ImageController(BaseController):
         top_section_layout = HorizontalLayout()
         top_section_layout.setAlignment(Qt.AlignLeft)
         photo_layout.addLayout(top_section_layout)
-        self.on_new_metadata.connect(self.update_metadata)
         self.selected_taxon_id: Optional[int] = None
         self.selected_observation_id: Optional[int] = None
         self.selected_observation: Optional[Observation] = None
@@ -90,7 +90,7 @@ class ImageController(BaseController):
 
     def run(self):
         """Run image tagging for selected images and input"""
-        image_paths = list(self.gallery.images.keys())
+        image_paths = self.gallery.paths
         if not image_paths:
             self.info('Select images to tag')
             return
@@ -103,41 +103,47 @@ class ImageController(BaseController):
         selected_id = f'Observation ID: {obs_id}' if obs_id else f'Taxon ID: {taxon_id}'
         logger.info(f'Tagging {len(image_paths)} images with metadata for {selected_id}')
 
-        def tag_image(image_path):
-            return tag_images(
+        def tag_image(image_path: Path) -> Optional[MetadataState]:
+            metadata = tag_images(
                 [image_path],
                 obs_id,
                 taxon_id,
                 client=self.app.client,
                 settings=self.app.settings,
             )[0]
+            return MetadataState.from_metadata(metadata) if metadata else None
 
         for image_path in image_paths:
-            self.app.threadpool.schedule(
-                tag_image, image_path=image_path, on_result=self.update_metadata
-            )
+            if operation := self.gallery.begin_operation(image_path, 'tag'):
+                self.app.threadpool.schedule(
+                    tag_image,
+                    image_path=image_path,
+                    on_result=partial(self.gallery.update_metadata, operation),
+                )
         self.info(f'{len(image_paths)} images tagged with metadata for {selected_id}')
-
-    @Slot(DerivedMetadata)
-    def update_metadata(self, metadata: Optional[DerivedMetadata]):
-        if not (metadata and metadata.image_path):
-            return
-        # The image may have been removed from the gallery while it was being tagged
-        if image := self.gallery.images.get(metadata.image_path):
-            image.update_metadata(metadata)
 
     def refresh(self):
         """Refresh metadata for any previously tagged images"""
-        images = list(self.gallery.images.values())
-        if not images:
+        image_paths = self.gallery.paths
+        if not image_paths:
             self.info('Select images to tag')
             return
+        if self.gallery.is_loading:
+            self.info('Images are still loading; refresh again after they finish')
+            return
 
-        self.info(f'Refreshing tags for {len(images)} images')
-        for image in images:
+        self.info(f'Refreshing tags for {len(image_paths)} images')
+        for image_path in image_paths:
+            metadata = self.gallery.get_metadata(image_path)
+            operation = self.gallery.begin_operation(image_path, 'refresh')
+            if metadata is None or operation is None:
+                continue
             self.app.threadpool.schedule(
-                partial(_refresh_tags, image.metadata, self.app.client, self.app.settings),
-                on_result=self.update_metadata,
+                refresh_metadata,
+                metadata=metadata,
+                client=self.app.client,
+                settings=self.app.settings,
+                on_result=partial(self.gallery.update_metadata, operation),
             )
 
     def clear(self):
@@ -211,6 +217,15 @@ class ImageController(BaseController):
         self._selection_request += 1
         return self._selection_request
 
+    def _add_source_card(self, card: InfoCardList, item: Taxon | Observation) -> InfoCardList:
+        """Show the selected metadata source as a single, non-scrolling card"""
+        card.set_items([item])
+        card.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        card.setFixedHeight(card.model().card_height)
+        card.setMinimumWidth(380)
+        self.data_source_card.addWidget(card)
+        return card
+
     @property
     def has_selection(self) -> bool:
         return bool(self.selected_taxon_id or self.selected_observation_id)
@@ -232,10 +247,8 @@ class ImageController(BaseController):
         self.input_taxon_id.clear()
         self.data_source_card.clear()
 
-        card = TaxonInfoCard(taxon=taxon)
-        set_pixmap_async(card.thumbnail, url=taxon.default_photo.thumbnail_url)
-        card.on_click.connect(self.on_view_taxon_id)
-        self.data_source_card.addWidget(card)
+        card = self._add_source_card(TaxonList(self.app.state), taxon)
+        card.on_select.connect(self.on_view_taxon_id)
         pending = {'taxon', 'tags'}
         if self.app.settings.sidecar:
             pending.add('sidecar')
@@ -258,10 +271,8 @@ class ImageController(BaseController):
         self.input_taxon_id.clear()
         self.data_source_card.clear()
 
-        card = ObservationInfoCard(obs=observation)
-        set_pixmap_async(card.thumbnail, url=observation.default_photo.thumbnail_url)
-        card.on_click.connect(self.on_view_observation_id)
-        self.data_source_card.addWidget(card)
+        card = self._add_source_card(ObservationList(), observation)
+        card.on_select.connect(self.on_view_observation_id)
         pending = {'taxon', 'observation', 'tags'}
         if observation.location:
             pending.add('geo')

@@ -8,14 +8,11 @@ from PIL import Image
 from pyinaturalist import Photo
 from PySide6.QtCore import QSize, Qt, QThread
 from PySide6.QtGui import QIcon, QImage, QPixmap
-from PySide6.QtWidgets import QLabel
 
 from naturtag.widgets.images import (
     FAIcon,
     FrameKey,
     ImageWindow,
-    InfoCard,
-    InfoCardList,
     PixmapLabel,
     SwappableIcon,
     format_int,
@@ -43,26 +40,10 @@ def sample_pixmap():
 
 
 @pytest.fixture
-def info_card(qtbot):
-    card = InfoCard(card_id=42)
-    qtbot.addWidget(card)
-    return card
-
-
-@pytest.fixture
 def image_window(qtbot, mock_app):
     window = ImageWindow()
     qtbot.addWidget(window)
     return window
-
-
-@pytest.fixture
-def info_card_list(qtbot):
-    card_list = InfoCardList()
-    # The list is owned by its scroll area, so register the scroll area instead. Otherwise
-    # deleting the list could also free the scroll area, which would delete the list again.
-    qtbot.addWidget(card_list.scroller)
-    return card_list
 
 
 @pytest.mark.parametrize(
@@ -401,138 +382,6 @@ def test_load_local_image(raw, tmp_path):
 
     assert isinstance(image, QImage)
     assert not image.isNull()
-
-
-# --- InfoCard ---
-
-
-def test_info_card__default_state(info_card):
-    assert info_card.card_id == 42
-    assert info_card.title.text() == ''
-    assert info_card.thumbnail is not None
-
-
-def test_info_card__init_without_id(qtbot):
-    card = InfoCard()
-    qtbot.addWidget(card)
-    assert card.card_id is None
-
-
-def test_info_card__title(info_card):
-    info_card.title.setText('Species Name')
-    assert info_card.title.text() == 'Species Name'
-
-
-def test_info_card__add_row__widget(info_card):
-    label = QLabel('extra info')
-    info_card.add_row(label)
-    assert label.parent() is not None
-
-
-def test_info_card__add_row__layout(info_card):
-    from naturtag.widgets.layouts import HorizontalLayout
-
-    layout = HorizontalLayout()
-    layout.addWidget(QLabel('a'))
-    info_card.add_row(layout)
-    assert info_card.details_layout.count() > 1
-
-
-@pytest.mark.parametrize(
-    'button, expect_called',
-    [(Qt.LeftButton, True), (Qt.RightButton, False)],
-    ids=['left_click', 'right_click_ignored'],
-)
-def test_info_card__on_click(info_card, qtbot, button, expect_called):
-    on_click = MagicMock()
-    info_card.on_click.connect(on_click)
-    qtbot.mouseClick(info_card, button)
-    assert on_click.called == expect_called
-
-
-def test_info_card__hover__shows_overlay(info_card, qtbot):
-    # Use isHidden() since isVisible() requires all ancestors to be shown
-    assert info_card.thumbnail.overlay.isHidden()
-    info_card.enterEvent(None)
-    assert not info_card.thumbnail.overlay.isHidden()
-    info_card.leaveEvent(None)
-    assert info_card.thumbnail.overlay.isHidden()
-
-
-# --- InfoCardList ---
-
-
-def _make_card(qtbot, card_id):
-    card = InfoCard(card_id=card_id)
-    qtbot.addWidget(card)
-    return card
-
-
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_info_card_list__add_card(mock_set_pixmap, info_card_list, qtbot):
-    card = _make_card(qtbot, 1)
-    info_card_list.add_card(card, thumbnail_url='https://example.com/img.jpg')
-    assert info_card_list.contains(1)
-    mock_set_pixmap.assert_called_once()
-
-
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_info_card_list__add_card__at_index(mock_set_pixmap, info_card_list, qtbot):
-    card_a = _make_card(qtbot, 1)
-    card_b = _make_card(qtbot, 2)
-    info_card_list.add_card(card_a, thumbnail_url='https://example.com/a.jpg')
-    info_card_list.add_card(card_b, thumbnail_url='https://example.com/b.jpg', idx=0)
-    # card_b was inserted at index 0, so it should be the first widget
-    first = info_card_list.root.itemAt(0).widget()
-    assert first.card_id == 2
-
-
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_info_card_list__get_card_by_id(mock_set_pixmap, info_card_list, qtbot):
-    card = _make_card(qtbot, 7)
-    info_card_list.add_card(card, thumbnail_url='https://example.com/img.jpg')
-    assert info_card_list.get_card_by_id(7) is card
-    assert info_card_list.get_card_by_id(999) is None
-
-
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_info_card_list__contains(mock_set_pixmap, info_card_list, qtbot):
-    card = _make_card(qtbot, 3)
-    info_card_list.add_card(card, thumbnail_url='https://example.com/img.jpg')
-    assert info_card_list.contains(3)
-    assert not info_card_list.contains(99)
-
-
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_info_card_list__clear(mock_set_pixmap, info_card_list, qtbot):
-    for i in range(3):
-        info_card_list.add_card(_make_card(qtbot, i), thumbnail_url='https://example.com/img.jpg')
-    assert info_card_list.root.count() == 3
-    info_card_list.clear()
-    assert info_card_list.root.count() == 0
-
-
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_info_card_list__move_card(mock_set_pixmap, info_card_list, qtbot):
-    for i in range(3):
-        info_card_list.add_card(_make_card(qtbot, i), thumbnail_url='https://example.com/img.jpg')
-    # Move card 2 to position 0
-    assert info_card_list.move_card(2, idx=0)
-    first = info_card_list.root.itemAt(0).widget()
-    assert first.card_id == 2
-
-
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_info_card_list__move_card__not_found(mock_set_pixmap, info_card_list):
-    assert not info_card_list.move_card(999)
-
-
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_info_card_list__cards_iterator(mock_set_pixmap, info_card_list, qtbot):
-    for i in range(3):
-        info_card_list.add_card(_make_card(qtbot, i), thumbnail_url='https://example.com/img.jpg')
-    card_ids = [c.card_id for c in info_card_list.cards]
-    assert card_ids == [0, 1, 2]
 
 
 # --- Async image requests ---

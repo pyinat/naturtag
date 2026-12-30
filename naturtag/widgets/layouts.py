@@ -6,7 +6,7 @@
 from logging import getLogger
 from typing import TYPE_CHECKING, Callable, Iterator, Optional, TypeAlias
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QGridLayout,
@@ -113,114 +113,6 @@ class LayoutMixin(GroupMixin, ShortcutMixin, MIXIN_BASE):
 
 class WidgetMixin(GroupMixin, StyleMixin, ShortcutMixin):
     """Layout mixin with some extra convenience methods"""
-
-
-class FlowLayout(LayoutMixin, QLayout):
-    def __init__(self, parent=None, spacing: float = 0):
-        super().__init__(parent)
-        if parent is not None:
-            self.setContentsMargins(0, 0, 0, 0)
-        self._items: list[QWidget] = []
-        self._spacing = spacing
-
-    def addItem(self, item: QWidget):
-        self._items.append(item)
-        self.invalidate()
-
-    def count(self):
-        return len(self._items)
-
-    def itemAt(self, index: int) -> Optional[QWidget]:
-        if 0 <= index < len(self._items):
-            return self._items[index]
-        return None
-
-    def takeAt(self, index: int) -> Optional[QWidget]:
-        if 0 <= index < len(self._items):
-            item = self._items.pop(index)
-            return item
-        return None
-
-    def expandingDirections(self):
-        return Qt.Orientation(0)
-
-    def hasHeightForWidth(self):
-        return True
-
-    def heightForWidth(self, width: int):
-        return self._do_layout(QRect(0, 0, width, 0), apply_geom=False)
-
-    def setGeometry(self, rect: QRect):
-        super().setGeometry(rect)
-        self._do_layout(rect)
-
-    def sizeHint(self, which: Optional[Qt.SizeHint] = None, constraint: Optional[QSize] = None):
-        which = which or Qt.MinimumSize
-        if which == Qt.SizeHint.MinimumSize:
-            return self.minimumSize()
-        elif which == Qt.SizeHint.MaximumSize:
-            return self.maximumSize()
-        elif which == Qt.SizeHint.PreferredSize:
-            return self.preferredSize(constraint)
-        else:
-            raise NotImplementedError(f'{which}, {constraint}')
-
-    def minimumSize(self):
-        size = QSize()
-        for item in self._items:
-            size = size.expandedTo(item.minimumSize())
-
-        top = self.getContentsMargins()[1]  # Returns left, top, right, bottom
-        return size + QSize(2 * top, 2 * top)
-
-    def maximumSize(self):
-        size = QSize()
-        for item in self._items:
-            size = size.expandedTo(item.maximumSize())
-
-        top = self.getContentsMargins()[1]
-        return size + QSize(2 * top, 2 * top)
-
-    def preferredSize(self, constraint: Optional[QSize] = None):
-        max_width = constraint.width() if constraint and constraint.width() >= 0 else 1440
-        max_height = self.heightForWidth(max_width)
-        size = QSize(max_width, max_height)
-        for item in self._items:
-            size = size.expandedTo(item.preferredSize())
-
-        top = self.getContentsMargins()[1]
-        return size + QSize(2 * top, 2 * top)
-
-    def spacing(self) -> float:
-        return self._spacing
-
-    def setSpacing(self, value: float):
-        self._spacing = value
-
-    def _do_layout(self, rect, apply_geom=True):
-        x = rect.x()
-        y = rect.y()
-        line_height = 0
-        spacing = self.spacing()
-
-        for item in self._items:
-            size = item.sizeHint()
-            next_x = x + size.width() + spacing
-
-            # Overflow to next line
-            if next_x - spacing > rect.right() and line_height > 0:
-                x = rect.x()
-                y += line_height + spacing
-                next_x = x + size.width() + spacing
-                line_height = 0
-
-            if apply_geom:
-                item.setGeometry(QRect(QPoint(x, y), size))
-
-            x = next_x
-            line_height = max(line_height, size.height())
-
-        return y + line_height - rect.y()
 
 
 class GridLayout(LayoutMixin, QGridLayout):

@@ -1,17 +1,14 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from pyinaturalist import Photo, Taxon
 from PySide6.QtCore import QSize, Qt, QThread
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QLabel
 
-from naturtag.widgets.taxon_images import TaxonImageWindow, TaxonInfoCard, TaxonList, TaxonPhoto
+from naturtag.widgets.item_views import DetailRowsRole, IdRole, ObjectRole, SubtitleRole
+from naturtag.widgets.taxon_images import TaxonImageWindow, TaxonList, TaxonPhoto
 
 THUMB_URL = 'https://static.inaturalist.org/photos/10/square.jpg'
-
-
-# --- TaxonInfoCard ---
 
 
 def _make_taxon(**kwargs) -> Taxon:
@@ -34,66 +31,6 @@ def taxon():
     return _make_taxon()
 
 
-@pytest.fixture
-def taxon_card(qtbot, taxon):
-    card = TaxonInfoCard(taxon)
-    qtbot.addWidget(card)
-    return card
-
-
-def test_taxon_info_card__default_state(taxon_card, taxon):
-    assert taxon_card.card_id == taxon.id
-    assert taxon_card.taxon is taxon
-    assert taxon_card.minimumHeight() == 90
-    assert taxon_card.maximumHeight() == 90
-
-
-def test_taxon_info_card__title(taxon_card):
-    title = taxon_card.title.text()
-    assert 'Danaus plexippus' in title
-    assert 'Species' in title
-
-
-def test_taxon_info_card__common_name_row(taxon_card):
-    """Common name should appear as a label in the details layout"""
-    labels = [
-        w.text()
-        for w in taxon_card.details_layout.widgets
-        if isinstance(w, QLabel) and w is not taxon_card.title
-    ]
-    assert any('Monarch Butterfly' in lbl for lbl in labels)
-
-
-@pytest.mark.parametrize(
-    'kwargs',
-    [
-        {'preferred_common_name': None},
-        {'complete_species_count': 150},
-    ],
-    ids=['no_common_name', 'with_species_count'],
-)
-def test_taxon_info_card__optional_fields(qtbot, kwargs):
-    """Card should construct without errors regardless of optional fields."""
-    taxon = _make_taxon(**kwargs)
-    card = TaxonInfoCard(taxon)
-    qtbot.addWidget(card)
-    assert card.card_id == 200
-
-
-def test_taxon_info_card__with_user_observations_count(qtbot):
-    taxon = _make_taxon()
-    card = TaxonInfoCard(taxon, user_observations_count=7)
-    qtbot.addWidget(card)
-    assert card.card_id == 200
-
-
-def test_taxon_info_card__on_click(taxon_card, qtbot):
-    on_click = MagicMock()
-    taxon_card.on_click.connect(on_click)
-    qtbot.mouseClick(taxon_card, Qt.LeftButton)
-    on_click.assert_called_once_with(200)
-
-
 # --- TaxonList ---
 
 
@@ -108,73 +45,74 @@ def user_taxa():
 @pytest.fixture
 def taxon_list(qtbot, user_taxa):
     lst = TaxonList(user_taxa=user_taxa)
-    qtbot.addWidget(lst.scroller)  # The list is owned by its scroll area
+    qtbot.addWidget(lst)
     return lst
 
 
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_taxon_list__add_taxon(mock_set_pixmap, taxon_list, taxon):
-    card = taxon_list.add_taxon(taxon)
-    assert isinstance(card, TaxonInfoCard)
-    assert taxon_list.contains(taxon.id)
-    mock_set_pixmap.assert_called_once()
+def _row_data(taxon_list: TaxonList, row: int = 0, role=Qt.DisplayRole):
+    model = taxon_list.model()
+    return model.data(model.index(row), role)
 
 
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_taxon_list__add_taxon__uses_user_obs_count(mock_set_pixmap, taxon_list, user_taxa):
-    """user_observations_count should come from user_taxa.observed"""
-    taxon = _make_taxon(id=200)
-    card = taxon_list.add_taxon(taxon)
-    # user_taxa.observed[200] == 5, so the card should have been constructed with that count
-    assert card.card_id == 200
+def test_taxon_list__card_data(taxon_list, taxon):
+    taxon_list.set_items([taxon])
+    assert _row_data(taxon_list) == 'Species: Danaus plexippus'
+    assert _row_data(taxon_list, role=SubtitleRole) == 'Monarch Butterfly'
+    assert _row_data(taxon_list, role=IdRole) == 200
+    assert _row_data(taxon_list, role=ObjectRole) is taxon
+    assert taxon_list.model().card_height == 90
 
 
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_taxon_list__add_taxon__at_index(mock_set_pixmap, taxon_list):
-    taxon_a = _make_taxon(id=1)
-    taxon_b = _make_taxon(id=2)
-    taxon_list.add_taxon(taxon_a)
-    taxon_list.add_taxon(taxon_b, idx=0)
-    first = taxon_list.root.itemAt(0).widget()
-    assert first.card_id == 2
+@pytest.mark.parametrize(
+    'kwargs, expected_row',
+    [
+        ({}, [('fa6s.binoculars', '50K'), ('fa5s.user', '5')]),
+        (
+            {'complete_species_count': 150},
+            [('fa6s.binoculars', '50K'), ('mdi.leaf', '150'), ('fa5s.user', '5')],
+        ),
+        ({'id': 300, 'observations_count': None}, [('fa6s.binoculars', '0')]),
+    ],
+    ids=['with_user_count', 'with_species_count', 'no_counts'],
+)
+def test_taxon_list__detail_rows(taxon_list, kwargs, expected_row):
+    taxon_list.set_items([_make_taxon(**kwargs)])
+    assert _row_data(taxon_list, role=DetailRowsRole) == [expected_row]
 
 
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_taxon_list__add_or_update__new(mock_set_pixmap, taxon_list, taxon):
-    card = taxon_list.add_or_update_taxon(taxon)
-    assert card is not None
-    assert taxon_list.contains(taxon.id)
+def test_taxon_list__no_common_name(taxon_list):
+    taxon_list.set_items([_make_taxon(preferred_common_name=None)])
+    assert _row_data(taxon_list, role=SubtitleRole) == ''
 
 
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_taxon_list__add_or_update__existing(mock_set_pixmap, taxon_list):
-    t1 = _make_taxon(id=5)
-    t2 = _make_taxon(id=6)
-    taxon_list.add_taxon(t1)
-    taxon_list.add_taxon(t2)
-    # Updating should move existing card, not create a new one
-    result = taxon_list.add_or_update_taxon(t1, idx=0)
-    assert result is None
-    first = taxon_list.root.itemAt(0).widget()
-    assert first.card_id == 5
+def test_taxon_list__title_escaped(taxon_list):
+    taxon_list.set_items([_make_taxon(name='<b>Danaus</b>')])
+    assert _row_data(taxon_list) == 'Species: <b>Danaus</b>'
 
 
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_taxon_list__set_taxa(mock_set_pixmap, taxon_list):
-    taxon_list.add_taxon(_make_taxon(id=1))
-    assert taxon_list.contains(1)
-    # Replace with a new set
-    new_taxa = [_make_taxon(id=10), _make_taxon(id=20)]
-    taxon_list.set_taxa(new_taxa)
-    assert taxon_list.root.count() == 2
-    assert taxon_list.contains(10)
-    assert taxon_list.contains(20)
+def test_taxon_list__add_or_move(taxon_list):
+    taxon_list.set_items([_make_taxon(id=5), _make_taxon(id=6)])
+    assert taxon_list.add_or_move(_make_taxon(id=7)) is True
+    assert taxon_list.add_or_move(_make_taxon(id=6), idx=0) is False
+    assert taxon_list.model().ids == [6, 7, 5]
+    assert taxon_list.contains(7)
+    assert not taxon_list.contains(8)
 
 
-@patch('naturtag.widgets.images.set_pixmap_async')
-def test_taxon_list__set_taxa__skips_none(mock_set_pixmap, taxon_list):
-    taxon_list.set_taxa([_make_taxon(id=1), None, _make_taxon(id=2)])
-    assert taxon_list.root.count() == 2
+def test_taxon_list__set_items__skips_none(taxon_list):
+    taxon_list.set_items([_make_taxon(id=1), None, _make_taxon(id=2)])
+    assert taxon_list.model().ids == [1, 2]
+
+
+def test_taxon_list__on_select(qtbot, taxon_list, taxon):
+    taxon_list.resize(400, 300)
+    taxon_list.show()
+    taxon_list.set_items([taxon])
+    on_select = MagicMock()
+    taxon_list.on_select.connect(on_select)
+    rect = taxon_list.visualRect(taxon_list.model().index(0))
+    qtbot.mouseClick(taxon_list.viewport(), Qt.LeftButton, pos=rect.center())
+    on_select.assert_called_once_with(200)
 
 
 # --- TaxonImageWindow ---

@@ -1,5 +1,5 @@
 from logging import getLogger
-from typing import Iterable, Optional
+from typing import Optional
 
 from pyinaturalist import Taxon, TaxonCount, TaxonCounts
 from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal, Slot
@@ -15,7 +15,7 @@ from naturtag.controllers import (
     get_app,
 )
 from naturtag.storage import AppState
-from naturtag.widgets import HorizontalLayout, TaxonInfoCard, TaxonList, VerticalLayout
+from naturtag.widgets import HorizontalLayout, TaxonList, VerticalLayout
 from naturtag.widgets.style import fa_icon
 
 logger = getLogger(__name__)
@@ -47,7 +47,6 @@ class TaxonController(BaseController):
 
         # Search results & user taxa
         self.tabs = TaxonTabs(self.user_taxa)
-        self.tabs.on_load.connect(self.bind_selection)
         self.root.addWidget(self.tabs)
         self.on_select.connect(self.tabs.update_history)
         self.search.on_reset.connect(self.tabs.results.clear)
@@ -61,6 +60,10 @@ class TaxonController(BaseController):
         taxon_layout.addWidget(self.taxon_info)
         taxon_layout.addWidget(self.taxonomy)
         self.root.addLayout(taxon_layout)
+
+        # Select a taxon from any of the taxon lists
+        for taxon_list in (*self.tabs.taxon_lists, *self.taxonomy.taxon_lists):
+            taxon_list.on_select.connect(self.display_taxon_by_id)
 
         # Navigation keyboard shortcuts
         self.add_shortcut('Ctrl+Left', self.taxon_info.prev)
@@ -111,8 +114,6 @@ class TaxonController(BaseController):
             self.on_select.emit(taxon)
         self.taxon_info.load(taxon)
         self.taxonomy.load(taxon)
-        self.bind_selection(self.taxonomy.ancestors_list.cards)
-        self.bind_selection(self.taxonomy.children_list.cards)
         logger.debug(f'Loaded taxon {taxon.id}')
         self.info('')
 
@@ -120,20 +121,12 @@ class TaxonController(BaseController):
         """Load search results into Results tab"""
         if not taxa:
             self.on_message.emit('No results found')
-        self.tabs.results.set_taxa(taxa)
+        self.tabs.results.set_items(taxa)
         self.tabs.setCurrentWidget(self.tabs.results)
-        self.bind_selection(self.tabs.results.cards)
-
-    def bind_selection(self, taxon_cards: Iterable[TaxonInfoCard]):
-        """Connect click signal from each taxon card"""
-        for taxon_card in taxon_cards:
-            taxon_card.on_click.connect(self.display_taxon_by_id)
 
 
 class TaxonTabs(QTabWidget):
     """Tabbed view for search results and user taxa"""
-
-    on_load = Signal(list)  #: New taxon cards were loaded
 
     def __init__(
         self,
@@ -178,9 +171,13 @@ class TaxonTabs(QTabWidget):
         QTimer.singleShot(2, self.load_user_taxa)
 
     def add_tab(self, taxon_list: TaxonList, icon_str: str, label: str, tooltip: str) -> TaxonList:
-        idx = super().addTab(taxon_list.scroller, fa_icon(icon_str), label)
+        idx = super().addTab(taxon_list, fa_icon(icon_str), label)
         self.setTabToolTip(idx, tooltip)
         return taxon_list
+
+    @property
+    def taxon_lists(self) -> tuple[TaxonList, ...]:
+        return (self.results, self.recent, self.frequent, self.observed)
 
     def load_user_taxa(self):
         logger.info('Fetching user-observed taxa')
@@ -241,8 +238,7 @@ class TaxonTabs(QTabWidget):
         appropriate tabs
         """
         taxa_by_id = {t.id: t for t in taxa}
-        self.recent.set_taxa([taxa_by_id.get(taxon_id) for taxon_id in self.user_taxa.top_history])
-        self.on_load.emit(list(self.recent.cards))
+        self.recent.set_items([taxa_by_id.get(taxon_id) for taxon_id in self.user_taxa.top_history])
 
         # Add counts to taxon cards in 'Frequent' tab, for sorting later
         def get_taxon_count(taxon_id: int) -> TaxonCount:
@@ -250,36 +246,28 @@ class TaxonTabs(QTabWidget):
             taxon.count = self.user_taxa.view_count(taxon_id)
             return taxon
 
-        self.frequent.set_taxa(
+        self.frequent.set_items(
             [get_taxon_count(taxon_id) for taxon_id in self.user_taxa.top_frequent]
         )
-        self.on_load.emit(list(self.frequent.cards))
 
     @Slot(list)
     def display_observed(self, taxon_counts: TaxonCounts):
         """After fetching observation taxon counts for the user, add info cards for them"""
-        self.observed.set_taxa(list(taxon_counts)[:MAX_DISPLAY_OBSERVED])
+        self.observed.set_items(list(taxon_counts)[:MAX_DISPLAY_OBSERVED])
         self.user_taxa.update_observed(taxon_counts)
         self.user_taxa.write()
-        self.on_load.emit(list(self.observed.cards))
 
     @Slot(Taxon)
     def update_history(self, taxon: Taxon):
         """Update history and frequent lists with the selected taxon. If it was already in one or
         both lists, update its position in the list(s).
         """
-        new_cards = []
         self.user_taxa.update_history(taxon.id)
-        if card := self.recent.add_or_update_taxon(taxon):
-            new_cards.append(card)
+        self.recent.add_or_move(taxon)
 
         idx = self.user_taxa.frequent_idx(taxon.id)
         if idx is not None:
-            if card := self.frequent.add_or_update_taxon(taxon, idx):
-                new_cards.append(card)
-
-        if new_cards:
-            self.on_load.emit(new_cards)
+            self.frequent.add_or_move(taxon, idx)
 
     def resizeEvent(self, event):
         """On resize, show tab labels if there is enough room for at least a couple characters each
@@ -287,10 +275,10 @@ class TaxonTabs(QTabWidget):
         """
         super().resizeEvent(event)
         if self.width() > (90 * self.count()):
-            self.setTabText(self.indexOf(self.results.scroller), 'Results')
-            self.setTabText(self.indexOf(self.recent.scroller), 'Recent')
-            self.setTabText(self.indexOf(self.frequent.scroller), 'Frequent')
-            self.setTabText(self.indexOf(self.observed.scroller), 'Observed')
+            self.setTabText(self.indexOf(self.results), 'Results')
+            self.setTabText(self.indexOf(self.recent), 'Recent')
+            self.setTabText(self.indexOf(self.frequent), 'Frequent')
+            self.setTabText(self.indexOf(self.observed), 'Observed')
         else:
             for tab_idx in range(self.count()):
                 self.setTabText(tab_idx, '')
