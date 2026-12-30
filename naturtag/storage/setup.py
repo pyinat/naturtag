@@ -9,11 +9,8 @@ from tempfile import TemporaryDirectory
 
 import requests
 from pyinaturalist_convert import create_tables, load_table
-from pyinaturalist_convert.fts import (
-    create_observation_fts_table,
-    create_taxon_fts_table,
-    vacuum_analyze,
-)
+from pyinaturalist_convert.fts import create_observation_fts_table, create_taxon_fts_table
+from pyinaturalist_convert.sqlite import vacuum_analyze
 
 from naturtag.constants import DB_PATH, PACKAGED_TAXON_DB, TAXON_DB_URL
 from naturtag.storage import AppState
