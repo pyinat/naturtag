@@ -58,6 +58,25 @@ def generate_preview(path: PathOrStr) -> 'QImage':
     return ImageQt(image).copy()
 
 
+def read_qimage(path: PathOrStr) -> 'QImage':
+    """Read a local (non-RAW) image file, with EXIF orientation applied (thread-safe)
+
+    Args:
+        path: Image file path
+
+    Returns:
+        The decoded image, or a null QImage if it can't be read
+    """
+    from PySide6.QtGui import QImageReader
+
+    reader = QImageReader(str(path))
+    reader.setAutoTransform(True)
+    image = reader.read()
+    if image.isNull():
+        logger.warning(f'Failed to read image {path}: {reader.errorString()}')
+    return image
+
+
 def _get_orientated_image(source, default_flip: bool = True) -> Image.Image:
     """Load and rotate/transpose image according to EXIF orientation, if any.
     If missing orientation and the image was fetched from iNat, it will be vertically mirrored.

@@ -18,6 +18,7 @@
 * Fix drag and drop and pasting of file paths containing `+`, and ignore non-file drops
 * Fix rank filters after changing the "all ranks" setting, and other leftover widgets
 * Fix app not exiting when the settings menu or a fullscreen image is still open
+* Fix fullscreen image viewer ignoring EXIF orientation (rotated photos)
 
 ## 0.9.2 (Unreleased)
 

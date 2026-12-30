@@ -5,6 +5,7 @@ from unittest.mock import create_autospec, patch
 import pytest
 
 from naturtag.storage.remote_images import ImageFetcher
+from test.conftest import _make_rotated_jpeg
 
 THUMB_URL = 'https://static.inaturalist.org/photos/10/square.jpg'
 
@@ -42,3 +43,10 @@ def test_precache_image__suppresses_errors(fetcher):
     fetcher.precache_image([url1, url2])
 
     assert fetcher.get_image.call_count == 2
+
+
+def test_get_qimage__local_path__exif_orientation(fetcher, tmp_path, qapp):
+    path = _make_rotated_jpeg(tmp_path / 'rotated.jpg')
+    image = fetcher.get_qimage(path=path)
+    assert (image.width(), image.height()) == (100, 200)
+    fetcher.get_image.assert_not_called()

@@ -14,7 +14,7 @@ from naturtag.widgets.images import (
     SwappableIcon,
     format_int,
 )
-from test.conftest import SAMPLE_DATA_DIR
+from test.conftest import SAMPLE_DATA_DIR, _make_rotated_jpeg
 
 
 @pytest.fixture
@@ -198,6 +198,12 @@ def test_pixmap_label__on_click(pixmap_label, qtbot, button, expect_called):
 
 
 # --- ImageWindow ---
+
+
+def test_image_window__display_image_fullscreen__exif_orientation(image_window, tmp_path):
+    img_path = _make_rotated_jpeg(tmp_path / 'rotated.jpg')
+    image_window.display_image_fullscreen(img_path, [img_path])
+    assert image_window.image._pixmap.size() == QSize(100, 200)
 
 
 def test_image_window__display_image_fullscreen__non_raw(image_window, tmp_path):

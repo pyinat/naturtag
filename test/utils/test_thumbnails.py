@@ -8,7 +8,12 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from naturtag.utils.thumbnails import _open_raw_image, generate_preview, generate_thumbnail
+from naturtag.utils.thumbnails import (
+    _open_raw_image,
+    generate_preview,
+    generate_thumbnail,
+    read_qimage,
+)
 from test.conftest import SAMPLE_DATA_DIR
 
 SAMPLE_RAW_FILES = [SAMPLE_DATA_DIR / 'IMG20210310_120958.ORF', SAMPLE_DATA_DIR / 'DSC05627.ARW']
@@ -214,3 +219,27 @@ def test_generate_preview__preserves_aspect_ratio():
 
     assert preview.width() != preview.height()
     assert thumbnail.width() == thumbnail.height()
+
+
+@pytest.mark.parametrize(
+    'orientation, expected_size',
+    [(None, (200, 100)), (1, (200, 100)), (6, (100, 200))],
+    ids=['no_exif', 'normal', 'rotate_90'],
+)
+def test_read_qimage__exif_orientation(tmp_path, qapp, orientation, expected_size):
+    """read_qimage() applies EXIF orientation, e.g. swapping dimensions for a 90° rotation"""
+    path = tmp_path / 'image.jpg'
+    image = Image.new('RGB', (200, 100))
+    exif = image.getexif()
+    if orientation:
+        exif[0x0112] = orientation
+    image.save(path, exif=exif)
+
+    qimage = read_qimage(path)
+    assert (qimage.width(), qimage.height()) == expected_size
+
+
+def test_read_qimage__invalid_file(tmp_path, qapp):
+    path = tmp_path / 'invalid.jpg'
+    path.write_bytes(b'not an image')
+    assert read_qimage(path).isNull()

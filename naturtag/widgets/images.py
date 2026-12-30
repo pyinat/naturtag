@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QLabel, QLayout, QScrollArea, QSizePolicy, QWidget
 from shiboken6 import isValid
 
 from naturtag.constants import SIZE_ICON, SIZE_ICON_SM, SIZE_SM, IconDimensions, IntOrStr, PathOrStr
-from naturtag.utils import generate_preview, is_raw_path
+from naturtag.utils import generate_preview, is_raw_path, read_qimage
 from naturtag.widgets import StylableWidget, VerticalLayout
 from naturtag.widgets.layouts import GridLayout, HorizontalLayout
 from naturtag.widgets.style import fa_icon
@@ -521,7 +521,7 @@ class ImageWindow(StylableWidget):
             self.image.setPixmap(self._make_placeholder(self.size()))
             self._load_raw_preview_async(path)
         else:
-            pixmap = QPixmap(str(path))
+            pixmap = QPixmap.fromImage(read_qimage(path))
             if pixmap.isNull():
                 pixmap = self._make_placeholder(self.size())
             self.image.setPixmap(pixmap)

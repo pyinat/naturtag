@@ -64,8 +64,10 @@ class ImageFetcher:
         """Fetch a QImage from either a local path or remote URL (thread-safe)"""
         from PySide6.QtGui import QImage
 
+        from naturtag.utils.thumbnails import read_qimage
+
         if path:
-            return QImage(str(path))
+            return read_qimage(path)
 
         if url and not photo:
             photo = Photo(url=url)

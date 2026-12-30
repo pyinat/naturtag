@@ -61,6 +61,19 @@ def _make_obs(**kwargs) -> Observation:
     return Observation(**defaults)
 
 
+def _make_rotated_jpeg(path: Path, size: tuple[int, int] = (200, 100)) -> Path:
+    """Write a JPEG with EXIF orientation 6 (rotate 90° clockwise), so its displayed dimensions
+    are swapped
+    """
+    from PIL import Image
+
+    image = Image.new('RGB', size)
+    exif = image.getexif()
+    exif[0x0112] = 6
+    image.save(path, exif=exif)
+    return path
+
+
 def _make_schedule_side_effect(futures: list[WorkerSignals]):
     """Create a side_effect for threadpool.schedule that returns real WorkerSignals, with any
     handlers passed to the scheduler connected. Emitting a signal from the test then runs its
