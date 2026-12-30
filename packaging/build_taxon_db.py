@@ -5,8 +5,8 @@ from pyinaturalist_convert import (
     enable_logging,
     load_dwca_tables,
     load_fts_taxa,
-    vacuum_analyze,
 )
+from pyinaturalist_convert.sqlite import vacuum_analyze
 
 enable_logging('DEBUG')
 load_dwca_tables()

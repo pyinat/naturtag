@@ -2,7 +2,7 @@
 # Build Linux packages with FPM
 set -euo pipefail
 
-SCRIPT_DIR=$(dirname "$(realpath $0)")
+SCRIPT_DIR=$(dirname "$(realpath "$0")")
 ROOT_DIR=$(dirname "$SCRIPT_DIR")
 ASSETS_DIR=$ROOT_DIR/assets
 DIST_DIR=$ROOT_DIR/dist

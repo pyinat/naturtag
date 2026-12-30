@@ -2,7 +2,7 @@
 # Build a disk image for macOS using create-dmg
 set -euo pipefail
 
-ROOT_DIR=$(dirname $(dirname "$(realpath $0)"))
+ROOT_DIR=$(dirname "$(dirname "$(realpath "$0")")")
 DIST_DIR=$ROOT_DIR/dist
 ICONS_DIR=$ROOT_DIR/assets/icons
 PKG_DIR=$DIST_DIR/dmg

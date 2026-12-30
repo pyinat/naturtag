@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from naturtag.app.controls import Toolbar, UserDirs
+from naturtag.app.self_test import run_self_test
 from naturtag.app.settings_menu import SettingsMenu
 from naturtag.app.threadpool import ThreadPool
 from naturtag.constants import (
@@ -409,6 +410,8 @@ def main():
     if '--version' in sys.argv:
         print(f'naturtag v{get_version()}')
         sys.exit(0)
+    if '--self-test' in sys.argv:
+        sys.exit(run_self_test())
 
     app = NaturtagApp(sys.argv)
     splash = QSplashScreen(QPixmap(str(APP_LOGO)).scaledToHeight(512))

@@ -34,7 +34,8 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get update
-          sudo apt-get install -y '^libxcb.*-dev' libarchive-tools libegl-dev libwebp-dev libpng16-16 libx11-xcb-dev rpm
+          sudo apt-get install -y '^libxcb.*-dev' libxkbcommon-x11-0 libx11-xcb-dev \
+            libarchive-tools libegl-dev libwebp-dev libpng16-16 rpm
           sudo gem install fpm --bindir /usr/local/bin
       - name: Install system packages (Windows)
         if: startsWith(matrix.os, 'windows')
@@ -70,13 +71,16 @@ jobs:
           # Smoke test; any incorrect shared library paths should raise errors here
           BIN=dist/naturtag.app/Contents/MacOS
           if ! test -d "$BIN"; then BIN=dist/naturtag; fi
-          QT_QPA_PLATFORM=offscreen $BIN/naturtag --version | grep -q 'naturtag v'
+          export QT_QPA_PLATFORM=offscreen
+          $BIN/naturtag --version | grep -q 'naturtag v'
           $BIN/nt --help | grep -q 'Usage:'
           $BIN/nt tag --help | grep -q 'Usage:'
+          # Check RAW support, Qt plugins, packaged taxonomy archive, and database setup + migrations
+          $BIN/naturtag --self-test
       - name: Attest pyinstaller package
         uses: actions/attest@v4
         with:
-          subject-path: naturtag-${{ matrix.dist_name }}.tar.gz
+          subject-path: dist/naturtag-${{ matrix.dist_name }}.tar.gz
 
       # Build deb, rpm, pacman, and appimage packages
       - name: Build Linux packages
@@ -125,7 +129,7 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         uses: actions/attest@v4
         with:
-          subject-path: naturtag-linux.tar.gz
+          subject-path: dist/naturtag-linux.tar.gz
           predicate-type: https://cyclonedx.org/bom
           predicate-path: naturtag-sbom.json
 
@@ -134,7 +138,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: naturtag-${{ matrix.dist_name }}.tar.gz
-          path: naturtag-${{ matrix.dist_name }}.tar.gz
+          path: dist/naturtag-${{ matrix.dist_name }}.tar.gz
 
       - name: Upload wheel
         if: startsWith(matrix.os, 'ubuntu')
@@ -156,8 +160,9 @@ jobs:
         with:
           name: naturtag-fpm
           path: |
-            dist/naturtag.*
-            !dist/naturtag.AppImage
+            dist/naturtag.deb
+            dist/naturtag.rpm
+            dist/naturtag.pkg.tar.zst
 
       - name: Upload AppImage (Linux)
         if: startsWith(matrix.os, 'ubuntu')

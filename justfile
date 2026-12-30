@@ -73,10 +73,10 @@ clean:
 export-taxa:
     ./packaging/export_taxa.sh
 
-# Build pyinstaller package and bundle taxonomy data
+# Build pyinstaller package and portable tar.gz archive
 build-pyinstaller:
-    uv run pyinstaller -y packaging/naturtag.spec
-    ./packaging/bundle_taxonomy.sh
+    uv run --no-dev pyinstaller -y packaging/naturtag.spec
+    ./packaging/archive_pyinstaller.sh
 
 # Build all Linux packages
 build-linux-pkgs:

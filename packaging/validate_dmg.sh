@@ -4,7 +4,9 @@
 #
 # Note: spctl --assess will fail for ad-hoc signed apps (expected for open-source distribution
 # without a paid Apple Developer ID). The output confirms what Gatekeeper would reject and why.
-ROOT_DIR=$(dirname $(dirname "$(realpath $0)"))
+set -euo pipefail
+
+ROOT_DIR=$(dirname "$(dirname "$(realpath "$0")")")
 DMG_PATH=$ROOT_DIR/dist/naturtag.dmg
 MOUNT_POINT=/Volumes/naturtag
 

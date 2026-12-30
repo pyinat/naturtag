@@ -58,12 +58,16 @@ dev = [
     'prek>=0.2',
     'prettyprinter>=0.18',
     'pyarrow>=23.0',
-    'pyinstaller~=6.19.0',
     'pytest>=9.0',
     'pytest-cov>=7.0',
     'pytest-qt>=4.4',
     'pytest-xdist>=3.8',
     'requests-mock>=1.12',
+]
+
+# Packaging tools, kept separate from dev so release builds can use `--no-dev`
+build = [
+    'pyinstaller~=6.19.0',
 ]
 
 docs = [
@@ -77,6 +81,8 @@ docs = [
     'sphinxcontrib-apidoc>=0.6',
 ]
 
+[tool.uv]
+default-groups = ['dev', 'build']
 
 [build-system]
 requires = ['hatchling']
@@ -110,6 +116,10 @@ exclude = [
     'assets/icons/*.bmp',
     'assets/icons/*.xcf',
 ]
+
+# Install assets inside the package (naturtag/assets), instead of a top-level site-packages dir
+[tool.hatch.build.targets.wheel.sources]
+'assets' = 'naturtag/assets'
 
 [tool.pytest.ini_options]
 qt_api = 'pyside6'
