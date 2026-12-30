@@ -101,7 +101,17 @@ else:
 # by pyinaturalist_convert's conversion functions; IPython by rich; babel by naturtag.utils.i18n to
 # generate locales.json; psutil by numpy.testing). Excluded so they aren't bundled when present in
 # the build environment.
-EXCLUDES = ['babel', 'IPython', 'pandas', 'psutil', 'pyarrow']
+# Also excludes unused Qt modules that qtpy (used by qtawesome) imports optionally.
+EXCLUDES = [
+    'babel',
+    'IPython',
+    'pandas',
+    'psutil',
+    'pyarrow',
+    'PySide6.QtDataVisualization',
+    'PySide6.QtOpenGL',
+    'PySide6.QtOpenGLWidgets',
+]
 
 # Imports that PyInstaller can't detect: pyinaturalist_convert's alembic env.py is collected as a data
 # file (loaded by alembic at runtime), so its imports aren't analyzed
@@ -118,7 +128,8 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     hiddenimports=HIDDEN_IMPORTS,
-    hookspath=[],
+    # Local hook overrides; see packaging/hooks/ for details
+    hookspath=[str(PROJECT_DIR / 'packaging' / 'hooks')],
     hooksconfig={},
     runtime_hooks=[],
     excludes=EXCLUDES,

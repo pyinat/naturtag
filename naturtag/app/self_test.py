@@ -5,14 +5,16 @@ due to missing files or shared libraries in a PyInstaller package. Exits with a 
 any check fails.
 """
 
+import gc
 import sqlite3
 import sys
 import tarfile
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from PySide6.QtCore import QLibraryInfo
+from PySide6.QtCore import QLibraryInfo, QPluginLoader
 from PySide6.QtGui import QGuiApplication, QImageReader
 
 from naturtag.constants import PACKAGED_TAXON_DB
@@ -45,16 +47,17 @@ def check_rawpy() -> str:
 
 
 def check_qt_plugins() -> str:
-    """Check for the native platform plugin and image format plugins. Platform plugin files are
-    only checked for existence, since self-tests typically run with the 'offscreen' platform.
-    """
-    QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
+    """Load the native plugin without opening a display, even when Qt runs offscreen."""
     plugins_dir = Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath))
 
     platform_plugin = plugins_dir / 'platforms' / QT_PLATFORM_PLUGINS[sys.platform]
     if not platform_plugin.is_file():
         raise SelfTestError(f'Qt platform plugin not found: {platform_plugin}')
+    loader = QPluginLoader(str(platform_plugin))
+    if not loader.load():
+        raise SelfTestError(f'Failed to load {platform_plugin.name}: {loader.errorString()}')
 
+    QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
     formats = {bytes(fmt).decode() for fmt in QImageReader.supportedImageFormats()}
     if missing := QT_IMAGE_FORMATS - formats:
         raise SelfTestError(f'Qt image formats not supported: {sorted(missing)}')
@@ -77,8 +80,12 @@ def check_database() -> str:
     """
     with TemporaryDirectory() as tmp_dir:
         db_path = Path(tmp_dir) / 'naturtag.db'
-        setup(db_path)
-        with sqlite3.connect(db_path) as conn:
+        try:
+            setup(db_path)
+        finally:
+            # Windows requires handles to be closed before the temporary directory is removed
+            gc.collect()
+        with closing(sqlite3.connect(db_path)) as conn:
             revision = conn.execute('SELECT version_num FROM alembic_version').fetchone()
             n_taxa = conn.execute('SELECT COUNT(*) FROM taxon').fetchone()[0]
             n_fts = conn.execute('SELECT COUNT(*) FROM taxon_fts').fetchone()[0]

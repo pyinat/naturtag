@@ -19,17 +19,14 @@ if ! command -v create-dmg &>/dev/null; then
 fi
 
 cat "$DIST_DIR/naturtag.app/Contents/Info.plist"
+# The app should already be signed by sign_macos.sh
 codesign -dvvv "$DIST_DIR/naturtag.app" 2>&1 || true
-
-# Ad-hoc sign all bundled libraries, then the app itself
-find "$DIST_DIR/naturtag.app" -name '*.dylib' -o -name '*.so' | while IFS= read -r lib; do
-    codesign --force --sign - "$lib"
-done
-codesign --force --deep --sign - "$DIST_DIR/naturtag.app"
 codesign --verify --verbose=2 "$DIST_DIR/naturtag.app"
 
-mkdir "$PKG_DIR"
-mv "$DIST_DIR/naturtag.app" "$PKG_DIR/"
+# Copy (with ditto, to preserve signatures) instead of move, so this script can be re-run
+rm -rf "$PKG_DIR" "$DMG_PATH"
+mkdir -p "$PKG_DIR"
+ditto "$DIST_DIR/naturtag.app" "$PKG_DIR/naturtag.app"
 
 create-dmg \
 --volname "naturtag" \

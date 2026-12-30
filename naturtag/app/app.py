@@ -62,6 +62,7 @@ class NaturtagApp(QApplication):
         self.setApplicationName('Naturtag')
         self.setApplicationVersion(get_version())
         self.setOrganizationName('pyinat')
+        self.setDesktopFileName('naturtag')
         self.setWindowIcon(QIcon(QPixmap(str(APP_ICON))))
 
     def post_init(self):

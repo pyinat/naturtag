@@ -30,8 +30,8 @@ mkdir -p "$PKG_DIR/usr/bin"
 ln -s /opt/naturtag/naturtag "$PKG_DIR/usr/bin/naturtag"
 ln -s /opt/naturtag/nt "$PKG_DIR/usr/bin/nt"
 
-# Get app version from pyproject.toml
-app_version=$(uv run python "$SCRIPT_DIR/get_version.py")
+# Get app version from pyproject.toml (without syncing the environment)
+app_version=$(uv version --short --project "$ROOT_DIR")
 echo "Version: $app_version"
 
 # Build deb, rpm, and pacman packages

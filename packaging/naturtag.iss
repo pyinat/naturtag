@@ -32,6 +32,11 @@ PrivilegesRequiredOverridesAllowed=dialog
 ; Notify other processes of PATH changes (see [Registry] section)
 ChangesEnvironment=yes
 
+[InstallDelete]
+; Remove bundled files from a previous version before upgrading, so stale libraries and Qt plugins
+; aren't left behind
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "dist\naturtag\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 

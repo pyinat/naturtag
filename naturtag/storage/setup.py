@@ -2,6 +2,7 @@
 
 import sqlite3
 import tarfile
+import zlib
 from logging import getLogger
 from pathlib import Path
 from tarfile import TarFile
@@ -94,39 +95,68 @@ def _taxon_table_populated(db_path: Path) -> bool:
 #   `nt setup db --download``. Not sure yet if this is a good idea to include.
 # TODO: Option to download full taxon db (all languages);
 #   can fetch from latest GitHub release artifacts?
-def _download_taxon_db():
-    logger.info(f'Downloading {TAXON_DB_URL} to {PACKAGED_TAXON_DB}')
+def _download_taxon_db(dest: Path) -> None:
+    logger.info(f'Downloading {TAXON_DB_URL} to {dest}')
     with requests.get(TAXON_DB_URL, stream=True, timeout=60) as r:
         r.raise_for_status()
-        with open(PACKAGED_TAXON_DB, 'wb') as f:
+        with open(dest, 'wb') as f:
             for chunk in r.iter_content(chunk_size=65536):
                 f.write(chunk)
 
 
-def _load_taxon_db(db_path: Path, download: bool = False):
-    """Load taxon tables from packaged data, if available.
-    Optionally download data if it doesn't exist locally.
-    """
-    if not PACKAGED_TAXON_DB.is_file():
+def _extract_taxon_archive(archive: Path, dest: Path) -> None:
+    logger.info(f'Loading taxon data and text search index from {archive}')
+    with TarFile.open(archive) as tar:
+        names = ('taxon.csv', 'taxon_fts.csv')
+        try:
+            members = [tar.getmember(name) for name in names]
+        except KeyError as exc:
+            raise tarfile.ReadError(str(exc)) from exc
+        if not all(member.isfile() for member in members):
+            raise tarfile.ReadError('Expected regular CSV files in taxonomy archive')
+        tar.extractall(path=dest, members=members, filter='data')
+
+
+def _extract_taxon_db(db_path: Path, dest: Path, download: bool) -> bool:
+    """Try the packaged archive, then the cached copy, then an optional fresh download."""
+    # The packaged data dir may be read-only (e.g., /opt or Program Files), so downloads are
+    # stored next to the database instead.
+    cached = db_path.parent / PACKAGED_TAXON_DB.name
+    attempts = []
+    if PACKAGED_TAXON_DB.is_file():
+        attempts.append((PACKAGED_TAXON_DB, False))
+    if cached != PACKAGED_TAXON_DB:
+        if cached.is_file():
+            attempts.append((cached, False))
         if download:
-            _download_taxon_db()
-        else:
+            attempts.append((cached, True))
+
+    for index, (archive, fetch) in enumerate(attempts):
+        if fetch:
+            _download_taxon_db(archive)
+        try:
+            _extract_taxon_archive(archive, dest)
+            return True
+        except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
+            logger.warning(f'Failed to extract taxon database {archive}: {exc}')
+            # Remove a corrupt download so it can be refetched; leave the packaged archive in place.
+            if archive != PACKAGED_TAXON_DB:
+                archive.unlink(missing_ok=True)
+            if index == len(attempts) - 1:
+                raise
+    return False
+
+
+def _load_taxon_db(db_path: Path, download: bool = False) -> None:
+    """Load both taxon tables from the first usable archive."""
+    with TemporaryDirectory() as tmp_dir_name:
+        tmp_dir = Path(tmp_dir_name)
+        if not _extract_taxon_db(db_path, tmp_dir, download):
             logger.warning(
                 'Pre-packaged taxon FTS database does not exist; '
                 'taxon text search and autocomplete will not be available'
             )
             return
-
-    with TemporaryDirectory() as tmp_dir_name:
-        logger.info('Loading packaged taxon data and text search index')
-        tmp_dir = Path(tmp_dir_name)
-        try:
-            with TarFile.open(PACKAGED_TAXON_DB) as tar:
-                tar.extractall(path=tmp_dir)
-        except (tarfile.TarError, OSError) as exc:
-            logger.warning(f'Failed to extract taxon database: {exc}; removing corrupt file')
-            PACKAGED_TAXON_DB.unlink(missing_ok=True)
-            raise
 
         load_table(tmp_dir / 'taxon.csv', db_path, table_name='taxon', clear=True)
         load_table(tmp_dir / 'taxon_fts.csv', db_path, table_name='taxon_fts', clear=True)

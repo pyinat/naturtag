@@ -15,13 +15,11 @@ case "$OS" in
   *)                    echo "Unsupported platform: $OS" >&2; exit 1 ;;
 esac
 
-# Set platform-specific paths
+# Archive the app directory itself, so it extracts into naturtag/ (or naturtag.app/)
 if [[ "$dist_name" == macos ]]; then
-  tar_dir=$DIST_DIR
   tar_target=naturtag.app
 else
-  tar_dir=$DIST_DIR/naturtag
-  tar_target=.
+  tar_target=naturtag
 fi
 
-tar -C "$tar_dir" -czvf "$DIST_DIR/naturtag-${dist_name}.tar.gz" "$tar_target"
+tar -C "$DIST_DIR" -czvf "$DIST_DIR/naturtag-${dist_name}.tar.gz" "$tar_target"
