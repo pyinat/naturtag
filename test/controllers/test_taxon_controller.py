@@ -216,3 +216,51 @@ def test_search__reset_ranks(controller, mock_app, all_ranks):
     min_rank.dropdown.setCurrentIndex(2)
     exact_rank.dropdown.activated.emit(1)
     assert min_rank.dropdown.currentIndex() == 0
+
+
+# --- Stale taxon lookups ---
+
+
+def _start_lookups(controller, mock_app, *taxon_ids: int) -> list:
+    """Request each taxon by ID, and return the signals for each scheduled lookup"""
+    mock_app._futures.clear()
+    for taxon_id in taxon_ids:
+        controller.display_taxon_by_id(taxon_id)
+    return list(mock_app._futures)
+
+
+def test_display_taxon_by_id__out_of_order(controller, mock_app):
+    """If lookups for A and B finish in reverse order, B stays displayed"""
+    lookup_a, lookup_b = _start_lookups(controller, mock_app, 1, 2)
+
+    lookup_b.on_result.emit(_make_taxon(id=2))
+    lookup_a.on_result.emit(_make_taxon(id=1))
+
+    assert controller.selected_taxon.id == 2
+
+
+def test_display_taxon_by_id__reselect_displayed(controller, mock_app):
+    """Showing B, selecting A, then B again: A's late result doesn't replace B"""
+    controller.display_taxon(_make_taxon(id=2))
+    (lookup_a,) = _start_lookups(controller, mock_app, 1, 2)
+
+    lookup_a.on_result.emit(_make_taxon(id=1))
+
+    assert controller.selected_taxon.id == 2
+
+
+def test_display_taxon_by_id__different_result_id(controller, mock_app):
+    """A lookup result is accepted even if the API returns a different ID (e.g., merged taxa)"""
+    (lookup,) = _start_lookups(controller, mock_app, 1)
+    lookup.on_result.emit(_make_taxon(id=1001))
+    assert controller.selected_taxon.id == 1001
+
+
+def test_display_taxon__supersedes_lookup(controller, mock_app):
+    """A direct display (e.g., from history or the observations tab) supersedes a pending lookup"""
+    (lookup_a,) = _start_lookups(controller, mock_app, 1)
+    controller.display_taxon(_make_taxon(id=3), notify=False)
+
+    lookup_a.on_result.emit(_make_taxon(id=1))
+
+    assert controller.selected_taxon.id == 3

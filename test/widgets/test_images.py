@@ -1,9 +1,10 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+import shiboken6
 from PIL import Image
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QLabel
 
 from naturtag.widgets.images import (
@@ -13,6 +14,7 @@ from naturtag.widgets.images import (
     PixmapLabel,
     SwappableIcon,
     format_int,
+    set_pixmap_async,
 )
 from test.conftest import SAMPLE_DATA_DIR, _make_rotated_jpeg
 
@@ -404,3 +406,33 @@ def test_info_card_list__cards_iterator(mock_set_pixmap, info_card_list, qtbot):
         info_card_list.add_card(_make_card(qtbot, i), thumbnail_url='https://example.com/img.jpg')
     card_ids = [c.card_id for c in info_card_list.cards]
     assert card_ids == [0, 1, 2]
+
+
+# --- Async image requests ---
+
+
+@pytest.mark.real_pixmap
+def test_set_pixmap_async__superseded_request(pixmap_label, mock_app):
+    """If two requests for the same label finish in reverse order, the second image is shown"""
+    mock_app._futures.clear()
+    set_pixmap_async(pixmap_label, url='https://example.com/1.jpg')
+    set_pixmap_async(pixmap_label, url='https://example.com/2.jpg')
+    first, second = mock_app._futures
+
+    second.on_result.emit(QImage(20, 10, QImage.Format_RGB32))
+    first.on_result.emit(QImage(30, 30, QImage.Format_RGB32))
+
+    assert pixmap_label._pixmap.size() == QSize(20, 10)
+
+
+@pytest.mark.real_pixmap
+def test_set_pixmap_async__deleted_label(qtbot, mock_app):
+    """Results and errors for a deleted label are ignored"""
+    label = PixmapLabel()
+    mock_app._futures.clear()
+    set_pixmap_async(label, url='https://example.com/1.jpg')
+    (signals,) = mock_app._futures
+    shiboken6.delete(label)
+
+    signals.on_result.emit(QImage(20, 10, QImage.Format_RGB32))
+    signals.on_error.emit(RuntimeError('failed'))

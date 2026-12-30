@@ -2,14 +2,15 @@
 Includes plain images, cards, scrollable lists, and fullscreen image views.
 """
 
+import itertools
 from abc import abstractmethod
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Optional, TypeAlias, Union
+from typing import TYPE_CHECKING, Callable, Iterator, Optional, TypeAlias, Union
 
 from pyinaturalist import Photo
 from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QLabel, QLayout, QScrollArea, QSizePolicy, QWidget
 from shiboken6 import isValid
 
@@ -20,6 +21,8 @@ from naturtag.widgets.layouts import GridLayout, HorizontalLayout
 from naturtag.widgets.style import fa_icon
 
 if TYPE_CHECKING:
+    from naturtag.app.threadpool import WorkerSignals
+
     MIXIN_BASE: TypeAlias = QWidget
 else:
     MIXIN_BASE = object
@@ -42,27 +45,67 @@ class ClickableMixin(MIXIN_BASE):
         super().mouseReleaseEvent(event)
 
 
-def set_pixmap_async(
-    pixmap_label: QLabel,
+#: Request IDs for image labels, so late results for superseded requests can be ignored
+_pixmap_requests = itertools.count(1)
+PIXMAP_REQUEST_PROPERTY = 'pixmap_request'
+
+
+def fetch_image_async(
+    on_image: Callable[[QImage], None],
     priority: QThread.Priority = QThread.NormalPriority,
+    group: str = 'images',
+    on_error: Optional[Callable[[Exception], None]] = None,
     **kwargs,
-):
-    """Fetch an image from a separate thread, and render it in the main thread when complete"""
+) -> 'WorkerSignals':
+    """Fetch an image (local or remote) from a separate thread, and pass the resulting QImage to
+    ``on_image`` on the main thread. ``kwargs`` are passed to :py:meth:`.ImageFetcher.get_qimage`.
+    """
     from naturtag.controllers import get_app
 
     app = get_app()
-
-    def _set_pixmap(image):
-        if isValid(pixmap_label):
-            pixmap_label.setPixmap(QPixmap.fromImage(image))
-
-    app.threadpool.schedule(
+    return app.threadpool.schedule(
         app.img_fetcher.get_qimage,
         priority=priority,
-        group='images',
-        on_result=_set_pixmap,
+        group=group,
+        on_result=on_image,
+        on_error=on_error,
         **kwargs,
     )
+
+
+def _new_pixmap_request(pixmap_label: QLabel) -> int:
+    """Start a new image request for a label, superseding any previous ones"""
+    request_id = next(_pixmap_requests)
+    pixmap_label.setProperty(PIXMAP_REQUEST_PROPERTY, request_id)
+    return request_id
+
+
+def set_pixmap_async(
+    pixmap_label: QLabel,
+    priority: QThread.Priority = QThread.NormalPriority,
+    group: str = 'images',
+    **kwargs,
+) -> 'WorkerSignals':
+    """Fetch an image from a separate thread, and render it in the main thread when complete.
+    If another image is requested for the same label in the meantime, or the label is deleted,
+    the result is ignored.
+    """
+    request_id = _new_pixmap_request(pixmap_label)
+
+    def is_current() -> bool:
+        return (
+            isValid(pixmap_label) and pixmap_label.property(PIXMAP_REQUEST_PROPERTY) == request_id
+        )
+
+    def on_image(image: QImage):
+        if is_current():
+            pixmap_label.setPixmap(QPixmap.fromImage(image))
+
+    def on_error(exc: Exception):
+        if is_current():
+            logger.debug(f'Failed to load image: {exc}')
+
+    return fetch_image_async(on_image, priority=priority, group=group, on_error=on_error, **kwargs)
 
 
 def set_pixmap(pixmap_label: QLabel, *args, **kwargs):
@@ -71,6 +114,7 @@ def set_pixmap(pixmap_label: QLabel, *args, **kwargs):
 
     app = get_app()
     pixmap = app.img_fetcher.get_pixmap(*args, **kwargs)
+    _new_pixmap_request(pixmap_label)
     pixmap_label.setPixmap(pixmap)
 
 

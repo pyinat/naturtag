@@ -7,6 +7,7 @@ from attr import define
 from pyinaturalist import Observation, Taxon
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import QLabel, QPushButton
+from shiboken6 import isValid
 
 from naturtag.constants import DEFAULT_DISPLAY_PAGE_SIZE, N_DISPLAY_TAXON_THUMBNAILS, PAGE_CACHE_MAX
 from naturtag.controllers import BaseController, ObservationInfoSection
@@ -23,6 +24,8 @@ class DbPageResult:
     observations: list[Observation]
     total_results: int
     is_empty: bool
+    page: int = 1
+    generation: int = 0  #: Page cache generation when the read was requested
 
 
 class ObservationController(BaseController):
@@ -49,7 +52,12 @@ class ObservationController(BaseController):
         self.loaded_pages = 0
         self.loaded_obs = 0  # running count of observations received from API during sync
         self._page_cache: OrderedDict[int, list[Observation]] = OrderedDict()
+        # Incremented whenever the page cache is invalidated, to reject DB reads requested earlier
+        self._cache_generation = 0
         self._sync_in_progress: bool = False
+        self._sync_succeeded: bool = False
+        # Incremented for each observation display request, to reject superseded lookups
+        self._observation_request = 0
         self._precache_in_progress: bool = False
 
         # User observations
@@ -107,15 +115,21 @@ class ObservationController(BaseController):
 
     def display_observation_by_id(self, observation_id: int):
         """Display full observation details"""
-        # Don't need to do anything if this observation is already displayed
+        # Supersede any pending lookups, even if this observation is already displayed
+        self._observation_request += 1
+        request_id = self._observation_request
         if self.displayed_observation and self.displayed_observation.id == observation_id:
             return
+
+        def on_result(observation: Observation):
+            if isValid(self) and request_id == self._observation_request:
+                self._apply_observation(observation)
 
         logger.info(f'Loading observation {observation_id}')
         self.app.threadpool.schedule(
             lambda: self.app.client.observations(observation_id, taxonomy=True, ident_taxa=True),
             priority=QThread.HighPriority,
-            on_result=self.display_observation,
+            on_result=on_result,
         )
 
     def load_observations_from_db(self):
@@ -129,12 +143,20 @@ class ObservationController(BaseController):
         self.app.threadpool.schedule(
             self._get_db_page,
             priority=QThread.NormalPriority,
+            page=self.page,
+            generation=self._cache_generation,
             on_result=self.on_db_page_loaded,
         )
+
+    def _invalidate_page_cache(self):
+        """Clear cached pages, and ignore any DB reads that are still in progress"""
+        self._page_cache.clear()
+        self._cache_generation += 1
 
     def start_background_sync(self):
         """Kick off a background worker to fetch all new/updated observations from the API"""
         self._sync_in_progress = True
+        self._sync_succeeded = False
         logger.info('Starting background observation sync')
         self.app.threadpool.schedule_paginator(
             self._sync_observations,
@@ -163,7 +185,7 @@ class ObservationController(BaseController):
         self.page = 1
         self.loaded_pages = 0
         self.loaded_obs = 0
-        self._page_cache.clear()
+        self._invalidate_page_cache()
         self.app.state.sync_resume_id = None
         self.load_observations_from_db()
         self.start_background_sync()
@@ -211,7 +233,11 @@ class ObservationController(BaseController):
 
     @Slot(Observation)
     def display_observation(self, observation: Observation):
-        """Display full details for a single observation"""
+        """Display full details for a single observation, superseding any pending lookups"""
+        self._observation_request += 1
+        self._apply_observation(observation)
+
+    def _apply_observation(self, observation: Observation):
         self.displayed_observation = observation
         self.obs_info.load(observation)
         logger.debug(f'Loaded observation {observation.id}')
@@ -229,7 +255,13 @@ class ObservationController(BaseController):
     @Slot(object)
     def on_db_page_loaded(self, result: DbPageResult):
         """Handle DB page result on the main thread"""
-        self._page_cache[self.page] = result.observations
+        # Ignore reads requested before the cache was invalidated
+        if result.generation != self._cache_generation:
+            logger.debug(f'Ignoring stale DB read for page {result.page}')
+            return
+
+        self._page_cache[result.page] = result.observations
+        self._page_cache.move_to_end(result.page)
         if len(self._page_cache) > PAGE_CACHE_MAX:
             self._page_cache.popitem(last=False)
         # Use the DB count only if it's higher than previous count; the DB count grows during
@@ -247,7 +279,11 @@ class ObservationController(BaseController):
             self._is_cold_start = False
             self.loaded_pages = self.total_pages
 
-        self.display_user_observations(result.observations)
+        # The user may have navigated to a different page in the meantime
+        if result.page == self.page:
+            self.display_user_observations(result.observations)
+        else:
+            self.update_pagination_buttons()
 
     @Slot(object)
     def on_sync_page_received(self, observations: list[Observation]):
@@ -264,9 +300,11 @@ class ObservationController(BaseController):
         if observations and self.app.settings.precache_thumbnails:
             self._start_precache_thumbnails(observations)
 
-        # On cold start, display page 1 once the first sync page arrives.
+        # On cold start, display page 1 once the first sync page arrives, bypassing any cached
+        # empty page and any DB read that's still in progress.
         # Delay _update_db_counts() until after sync, since DB count is not yet accurate.
-        if self._is_cold_start and self.loaded_pages == 1:
+        if self.loaded_pages == 1 and (self._is_cold_start or self.page not in self._page_cache):
+            self._invalidate_page_cache()
             self.load_observations_from_db()
 
     @Slot(Exception)
@@ -283,27 +321,31 @@ class ObservationController(BaseController):
             self.app.threadpool.progress.remove(unfinished)
 
     @Slot()
-    def on_sync_complete_common(self):
-        """Called when the background sync finishes (always-run finalization)."""
-        logger.info('Background observation sync complete')
-        self._sync_in_progress = False
-        self._page_cache.clear()
+    def on_sync_complete_success(self):
+        """Called when all sync pages were received successfully. This is emitted before
+        :py:meth:`on_sync_complete_common`, which does the remaining work.
+        """
+        self._sync_succeeded = True
 
     @Slot()
-    def on_sync_complete_success(self):
-        """Called when the background sync finishes without prior sync errors."""
+    def on_sync_complete_common(self):
+        """Called when the background sync finishes, whether or not it succeeded or was
+        cancelled. On success, also update the sync checkpoint and reload the current page.
+        Otherwise, keep the resume ID and checkpoint so the next sync can resume.
+        """
+        self._sync_in_progress = False
+        self._invalidate_page_cache()
+        if not self._sync_succeeded:
+            logger.info('Background observation sync stopped before completion')
+            return
+
+        logger.info('Background observation sync complete')
         self.app.state.sync_resume_id = None
         self.app.state.set_obs_checkpoint()
         self._update_db_counts()
         self.update_pagination_buttons()
         self.load_observations_from_db()
         self.on_sync_finished.emit()
-
-    @Slot()
-    def on_sync_complete(self):
-        """Backward-compatible combined completion handler."""
-        self.on_sync_complete_common()
-        self.on_sync_complete_success()
 
     @Slot()
     def _on_precache_finished(self):
@@ -326,16 +368,20 @@ class ObservationController(BaseController):
     # ----------------------------------------
 
     # TODO: Handle casual_observations setting?
-    def _get_db_page(self) -> DbPageResult:
+    def _get_db_page(self, page: int, generation: int) -> DbPageResult:
         """Read a single page of observations from the local DB"""
         total_results = self.app.client.observations.count_db()
         if total_results == 0:
-            return DbPageResult([], total_results=0, is_empty=True)
+            return DbPageResult(
+                [], total_results=0, is_empty=True, page=page, generation=generation
+            )
         obs = self.app.client.observations.search_user_db(
             username=self.app.settings.username,
-            page=self.page,
+            page=page,
         )
-        return DbPageResult(obs, total_results=total_results, is_empty=False)
+        return DbPageResult(
+            obs, total_results=total_results, is_empty=False, page=page, generation=generation
+        )
 
     def _update_db_counts(self):
         """Update total_results and total_pages from the DB"""

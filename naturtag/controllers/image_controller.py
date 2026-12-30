@@ -5,6 +5,7 @@ from typing import Optional
 from pyinaturalist import Observation, Taxon
 from PySide6.QtCore import Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QSizePolicy
+from shiboken6 import isValid
 
 from naturtag.controllers import BaseController, ImageGallery, get_app
 from naturtag.metadata import DerivedMetadata, _refresh_tags, tag_images
@@ -42,6 +43,9 @@ class ImageController(BaseController):
         self.selected_taxon_id: Optional[int] = None
         self.selected_observation_id: Optional[int] = None
         self.selected_observation: Optional[Observation] = None
+        # Incremented for each metadata source request (taxon or observation, lookup or direct
+        # selection) and when clearing, so a late lookup can't replace a newer selection
+        self._selection_request = 0
 
         # Selected taxon/observation info
         group_box = QGroupBox('Metadata source')
@@ -137,6 +141,7 @@ class ImageController(BaseController):
 
     def clear(self):
         """Clear all images and input"""
+        self._selection_request += 1
         self.selected_taxon_id = None
         self.selected_observation_id = None
         self.selected_observation = None
@@ -166,29 +171,44 @@ class ImageController(BaseController):
     #   added too much spaghetti
     def select_taxon_by_id(self, taxon_id: int):
         """Load a taxon by ID (pasted or directly entered)"""
+        request_id = self._new_selection_request()
         if self.selected_taxon_id == taxon_id:
             return
+
+        def on_result(taxon: Taxon):
+            if isValid(self) and request_id == self._selection_request:
+                self._apply_taxon(taxon)
 
         app = get_app()
         logger.info(f'Loading taxon {taxon_id}')
         app.threadpool.schedule(
             lambda: app.client.taxa(taxon_id, locale=app.settings.locale),
             priority=QThread.HighPriority,
-            on_result=self.select_taxon,
+            on_result=on_result,
         )
 
     def select_observation_by_id(self, observation_id: int):
         """Load an observation by ID (pasted or directly entered)"""
+        request_id = self._new_selection_request()
         if self.selected_observation_id == observation_id:
             return
+
+        def on_result(observation: Observation):
+            if isValid(self) and request_id == self._selection_request:
+                self._apply_observation(observation)
 
         app = get_app()
         logger.info(f'Loading observation {observation_id}')
         app.threadpool.schedule(
             lambda: app.client.observations(observation_id, taxonomy=True),
             priority=QThread.HighPriority,
-            on_result=self.select_observation,
+            on_result=on_result,
         )
+
+    def _new_selection_request(self) -> int:
+        """Supersede any pending taxon or observation lookups"""
+        self._selection_request += 1
+        return self._selection_request
 
     @property
     def has_selection(self) -> bool:
@@ -196,7 +216,11 @@ class ImageController(BaseController):
 
     @Slot(Taxon)
     def select_taxon(self, taxon: Taxon):
-        """Update metadata info from a taxon object"""
+        """Update metadata info from a taxon object, superseding any pending lookups"""
+        self._new_selection_request()
+        self._apply_taxon(taxon)
+
+    def _apply_taxon(self, taxon: Taxon):
         if self.selected_taxon_id == taxon.id:
             return
 
@@ -217,7 +241,11 @@ class ImageController(BaseController):
 
     @Slot(Observation)
     def select_observation(self, observation: Observation):
-        """Update input info from an observation object"""
+        """Update input info from an observation object, superseding any pending lookups"""
+        self._new_selection_request()
+        self._apply_observation(observation)
+
+    def _apply_observation(self, observation: Observation):
         if self.selected_observation_id == observation.id:
             return
 

@@ -159,12 +159,19 @@ def mock_app(qapp, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _mock_set_pixmap(request):
-    """Prevent sync and async pixmap loading in app tests."""
+    """Prevent sync and async pixmap loading in app tests. Helpers are patched where each caller
+    looks them up. Use ``@pytest.mark.real_pixmap`` to test the actual image helpers.
+    """
+    if request.node.get_closest_marker('real_pixmap'):
+        yield
+        return
     with (
         patch('naturtag.widgets.images.set_pixmap_async'),
         patch('naturtag.widgets.images.set_pixmap'),
         patch('naturtag.widgets.taxon_images.set_pixmap'),
         patch('naturtag.widgets.observation_images.set_pixmap'),
+        patch('naturtag.controllers.taxon_view.set_pixmap_async'),
+        patch('naturtag.controllers.observation_view.set_pixmap_async'),
     ):
         yield
 

@@ -110,7 +110,7 @@ def test_cold_start(controller, mock_app):
     """When DB count is 0: _is_cold_start=True, returns empty list, title shows 'loading...'."""
     mock_app.client.observations.count_db.return_value = 0
 
-    result = controller._get_db_page()
+    result = controller._get_db_page(page=1, generation=controller._cache_generation)
 
     assert result.is_empty is True
     assert result.observations == []
@@ -127,7 +127,7 @@ def test_warm_start(controller, mock_app):
     mock_app.client.observations.count_db.return_value = 75
     mock_app.client.observations.search_user_db.return_value = [_make_obs(id=i) for i in range(50)]
 
-    result = controller._get_db_page()
+    result = controller._get_db_page(page=1, generation=controller._cache_generation)
 
     assert result.is_empty is False
     assert result.total_results == 75
@@ -218,19 +218,24 @@ def test_on_sync_error_received__cleans_up_progress_bar(controller, mock_app):
 
 
 def test_on_sync_complete(controller, mock_app):
+    """After a successful sync (on_complete followed by on_finished), the checkpoint is updated
+    and the current page is reloaded
+    """
     mock_app._futures.clear()
     controller._sync_in_progress = True
-    controller.on_sync_complete()
+    controller.on_sync_complete_success()
+    controller.on_sync_complete_common()
 
     assert controller._sync_in_progress is False
     assert mock_app.state.sync_resume_id is None
     mock_app.state.set_obs_checkpoint.assert_called_once()
-    assert len(mock_app._futures) >= 1  # load_observations_from_db was called
+    assert len(_db_reads(controller, mock_app)) == 1
 
 
 def test_on_sync_complete__error_path_runs_common_finalization_only(controller, mock_app):
     """on_sync_complete_common handles shared finalization without success-only side effects."""
     controller._sync_in_progress = True
+    controller._sync_succeeded = False
     controller._page_cache[1] = [_make_obs(id=1)]
     mock_app.state.sync_resume_id = 99
     mock_app._futures.clear()
@@ -310,7 +315,7 @@ def test_page_cache__lru_eviction(controller, mock_app):
     """Page cache evicts least-recently-used pages when exceeding max size."""
     for p in range(1, 21):
         controller.page = p
-        result = DbPageResult([_make_obs(id=p)], total_results=100, is_empty=False)
+        result = DbPageResult([_make_obs(id=p)], total_results=100, is_empty=False, page=p)
         controller.on_db_page_loaded(result)
 
     # Access page 1 to make it recently used
@@ -319,7 +324,7 @@ def test_page_cache__lru_eviction(controller, mock_app):
 
     # Add page 21 — should evict page 2
     controller.page = 21
-    result = DbPageResult([_make_obs(id=21)], total_results=100, is_empty=False)
+    result = DbPageResult([_make_obs(id=21)], total_results=100, is_empty=False, page=21)
     controller.on_db_page_loaded(result)
 
     assert 2 not in controller._page_cache
@@ -328,7 +333,8 @@ def test_page_cache__lru_eviction(controller, mock_app):
 
 def test_on_sync_complete__clears_cache(controller, mock_app):
     controller._page_cache[1] = [_make_obs(id=1)]
-    controller.on_sync_complete()
+    controller.on_sync_complete_success()
+    controller.on_sync_complete_common()
     assert len(controller._page_cache) == 0
 
 
@@ -449,6 +455,7 @@ def test_start_precache_thumbnails__skips_when_no_urls(controller, mock_app):
 def test_on_sync_page_received__precache_setting(controller, mock_app, enabled, should_schedule):
     """on_sync_page_received schedules per-page precache only when setting is enabled."""
     mock_app.settings.precache_thumbnails = enabled
+    controller.loaded_pages = 1  # Not the first sync page, so no DB reload is needed
     mock_app.threadpool.schedule.reset_mock()
     observations = [_make_obs(id=i) for i in range(3)]
 
@@ -497,3 +504,222 @@ def test_start_precache_when_ready__during_sync(controller, mock_app):
     controller.on_sync_finished.emit()
 
     mock_app.threadpool.schedule_paginator.assert_called_once()
+
+
+# --- Stale DB reads and sync completion ---
+
+
+def _db_reads(controller, mock_app) -> list[dict]:
+    """Get kwargs for each scheduled DB page read"""
+    return [
+        c.kwargs
+        for c in mock_app.threadpool.schedule.call_args_list
+        if c.args and c.args[0] == controller._get_db_page
+    ]
+
+
+def _page_result(page: int, generation: int, n_obs: int = 3, total: int = 150) -> DbPageResult:
+    observations = [_make_obs(id=page * 100 + i) for i in range(n_obs)]
+    return DbPageResult(
+        observations,
+        total_results=total if n_obs else 0,
+        is_empty=not n_obs,
+        page=page,
+        generation=generation,
+    )
+
+
+def _displayed_ids(controller) -> list[int]:
+    """Get IDs of displayed observation cards (excluding removed cards pending deletion)"""
+    return [card.card_id for card in controller.user_observations.root.widgets]
+
+
+@pytest.fixture
+def warm_controller(controller, mock_app):
+    """Controller with page 1 loaded from the DB, and 3 pages available"""
+    controller.on_db_page_loaded(_page_result(1, controller._cache_generation))
+    mock_app.threadpool.schedule.reset_mock()
+    return controller
+
+
+def test_db_pages__out_of_order(warm_controller, mock_app):
+    """If reads for pages 2 and 3 finish in reverse order, page 3 stays displayed, and both
+    pages are cached
+    """
+    controller = warm_controller
+    controller.next_page()
+    controller.next_page()
+    reads = _db_reads(controller, mock_app)
+    assert [r['page'] for r in reads] == [2, 3]
+
+    controller.on_db_page_loaded(_page_result(3, reads[1]['generation']))
+    controller.on_db_page_loaded(_page_result(2, reads[0]['generation']))
+
+    assert controller.page == 3
+    assert _displayed_ids(controller) == [300, 301, 302]
+    assert controller._page_cache[2][0].id == 200
+    assert controller._page_cache[3][0].id == 300
+    assert controller.page_label.text() == 'Page 3 / 3'
+
+
+def test_db_pages__stale_generation_after_refresh(warm_controller, mock_app):
+    """An empty read from before a refresh, delivered last, doesn't change any state"""
+    controller = warm_controller
+    controller._sync_in_progress = False
+    stale_generation = controller._cache_generation
+    controller.refresh()
+    fresh_read = _db_reads(controller, mock_app)[-1]
+    assert fresh_read['generation'] != stale_generation
+    controller.on_db_page_loaded(_page_result(1, fresh_read['generation']))
+    title = controller.user_obs_group_box.box.title()
+    cache = dict(controller._page_cache)
+
+    controller.on_db_page_loaded(_page_result(1, stale_generation, n_obs=0))
+
+    assert _displayed_ids(controller) == [100, 101, 102]
+    assert controller._page_cache == cache
+    assert controller.user_obs_group_box.box.title() == title
+    assert controller.total_results == 150
+    assert controller._is_cold_start is False
+    assert controller.loaded_pages == 3
+    assert controller.next_button.isEnabled()
+
+
+@pytest.mark.parametrize('pre_sync_read_done', [True, False], ids=['cached_empty', 'pending'])
+def test_cold_start__first_sync_page_bypasses_empty_read(controller, mock_app, pre_sync_read_done):
+    """On cold start, the first sync page triggers a fresh read, bypassing a cached empty page or
+    an empty read that's still in progress
+    """
+    controller.load_observations_from_db()
+    pre_sync_read = _db_reads(controller, mock_app)[-1]
+    if pre_sync_read_done:
+        controller.on_db_page_loaded(_page_result(1, pre_sync_read['generation'], n_obs=0))
+        assert controller._is_cold_start is True
+
+    controller.on_sync_page_received([_make_obs(id=i) for i in range(3)])
+    reads = _db_reads(controller, mock_app)
+    assert len(reads) == 2
+    fresh_read = reads[-1]
+    assert fresh_read['generation'] != pre_sync_read['generation']
+
+    # A late pre-sync read is ignored, and the fresh read is displayed
+    if not pre_sync_read_done:
+        controller.on_db_page_loaded(_page_result(1, pre_sync_read['generation'], n_obs=0))
+    controller.on_db_page_loaded(_page_result(1, fresh_read['generation']))
+    assert _displayed_ids(controller) == [100, 101, 102]
+    assert controller._is_cold_start is False
+
+
+def _start_sync(controller, mock_app):
+    """Start a sync and return its signals, which are emitted in worker order by the test"""
+    mock_app._futures.clear()
+    controller.start_background_sync()
+    return mock_app._futures[-1]
+
+
+@pytest.mark.parametrize('warm_cache', [True, False], ids=['warm_cache', 'cache_miss'])
+def test_sync__success_signal_sequence(controller, mock_app, warm_cache):
+    """With the actual worker signal order (on_complete, then on_finished), a successful sync
+    does exactly one fresh read afterward, and its result is accepted
+    """
+    if warm_cache:
+        controller.on_db_page_loaded(_page_result(1, controller._cache_generation))
+    mock_app.state.sync_resume_id = None
+    signals = _start_sync(controller, mock_app)
+    signals.on_result.emit([_make_obs(id=999)])
+    assert mock_app.state.sync_resume_id == 999
+    mock_app.threadpool.schedule.reset_mock()
+    on_sync_finished = MagicMock()
+    controller.on_sync_finished.connect(on_sync_finished)
+
+    signals.on_complete.emit()
+    signals.on_finished.emit()
+
+    reads = _db_reads(controller, mock_app)
+    assert len(reads) == 1
+    assert reads[0]['generation'] == controller._cache_generation
+    controller.on_db_page_loaded(_page_result(1, reads[0]['generation']))
+    assert _displayed_ids(controller) == [100, 101, 102]
+    assert controller._page_cache[1][0].id == 100
+    assert mock_app.state.sync_resume_id is None
+    mock_app.state.set_obs_checkpoint.assert_called_once()
+    on_sync_finished.assert_called_once()
+    assert controller._sync_in_progress is False
+
+
+@pytest.mark.parametrize('error', [True, False], ids=['error', 'cancelled'])
+def test_sync__error_or_cancelled(controller, mock_app, error):
+    """A failed or cancelled sync keeps the resume ID and checkpoint, and doesn't reload"""
+    signals = _start_sync(controller, mock_app)
+    signals.on_result.emit([_make_obs(id=999)])
+    mock_app.threadpool.schedule.reset_mock()
+    on_sync_finished = MagicMock()
+    controller.on_sync_finished.connect(on_sync_finished)
+    on_message = MagicMock()
+    controller.on_message.connect(on_message)
+
+    if error:
+        signals.on_error.emit(RuntimeError('network down'))
+    signals.on_finished.emit()
+
+    assert mock_app.state.sync_resume_id == 999
+    mock_app.state.set_obs_checkpoint.assert_not_called()
+    assert _db_reads(controller, mock_app) == []
+    on_sync_finished.assert_not_called()
+    assert controller._sync_in_progress is False
+    if error:
+        on_message.assert_any_call('Observation sync failed: network down')
+
+
+# --- Stale observation lookups ---
+
+
+def _lookup_signals(mock_app) -> list:
+    return [
+        signals
+        for c, signals in zip(
+            mock_app.threadpool.schedule.call_args_list, mock_app._futures, strict=False
+        )
+        if c.kwargs.get('priority') == QThread.HighPriority
+    ]
+
+
+def test_display_observation_by_id__out_of_order(controller, mock_app):
+    """If lookups for A and B finish in reverse order, B stays displayed"""
+    mock_app._futures.clear()
+    mock_app.threadpool.schedule.reset_mock()
+    controller.display_observation_by_id(1)
+    controller.display_observation_by_id(2)
+    lookup_a, lookup_b = _lookup_signals(mock_app)
+
+    lookup_b.on_result.emit(_make_obs(id=2))
+    lookup_a.on_result.emit(_make_obs(id=1))
+
+    assert controller.displayed_observation.id == 2
+
+
+def test_display_observation_by_id__reselect_displayed(controller, mock_app):
+    """Showing B, selecting A, then B again: A's late result doesn't replace B"""
+    controller.display_observation(_make_obs(id=2))
+    mock_app._futures.clear()
+    mock_app.threadpool.schedule.reset_mock()
+    controller.display_observation_by_id(1)
+    controller.display_observation_by_id(2)
+    (lookup_a,) = _lookup_signals(mock_app)
+
+    lookup_a.on_result.emit(_make_obs(id=1))
+
+    assert controller.displayed_observation.id == 2
+
+
+def test_display_observation__supersedes_lookup(controller, mock_app):
+    """A direct display (e.g. from another tab) supersedes a pending lookup"""
+    mock_app._futures.clear()
+    mock_app.threadpool.schedule.reset_mock()
+    controller.display_observation_by_id(1)
+    (lookup_a,) = _lookup_signals(mock_app)
+    controller.display_observation(_make_obs(id=3))
+
+    lookup_a.on_result.emit(_make_obs(id=1))
+
+    assert controller.displayed_observation.id == 3

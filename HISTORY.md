@@ -19,6 +19,7 @@
 * Fix rank filters after changing the "all ranks" setting, and other leftover widgets
 * Fix app not exiting when the settings menu or a fullscreen image is still open
 * Fix fullscreen image viewer ignoring EXIF orientation (rotated photos)
+* Fix out-of-date thumbnails, observation pages, taxa, and observations occasionally replacing newer ones when loaded out of order
 
 ## 0.9.2 (Unreleased)
 

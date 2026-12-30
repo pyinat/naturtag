@@ -33,6 +33,8 @@ class TaxonController(BaseController):
         self.root = HorizontalLayout(self)
         self.root.setAlignment(Qt.AlignLeft)
         self.selected_taxon: Taxon = None
+        # Incremented for each taxon display request, to reject superseded lookups
+        self._taxon_request = 0
 
         # Search inputs
         self.search = TaxonSearch()
@@ -72,9 +74,17 @@ class TaxonController(BaseController):
         separate thread, return to main thread, and then display info will be loaded from a separate
         thread.
         """
-        # Don't need to do anything if this taxon is already selected
+        # Supersede any pending lookups, even if this taxon is already selected. Results are
+        # matched by request rather than by ID, since the API may return a different ID (for
+        # merged or synonym taxa).
+        self._taxon_request += 1
+        request_id = self._taxon_request
         if self.selected_taxon and self.selected_taxon.id == taxon_id:
             return
+
+        def on_result(taxon: Taxon):
+            if isValid(self) and request_id == self._taxon_request:
+                self._apply_taxon(taxon)
 
         # Fetch taxon record
         self.info(f'Loading taxon {taxon_id}')
@@ -85,11 +95,16 @@ class TaxonController(BaseController):
             lambda: client.taxa(taxon_id, locale=self.app.settings.locale),
             priority=QThread.HighPriority,
             group='taxonomy',
-            on_result=self.display_taxon,
+            on_result=on_result,
         )
 
     @Slot(Taxon)
     def display_taxon(self, taxon: Taxon, notify: bool = True):
+        """Display a taxon, superseding any pending lookups"""
+        self._taxon_request += 1
+        self._apply_taxon(taxon, notify)
+
+    def _apply_taxon(self, taxon: Taxon, notify: bool = True):
         self.selected_taxon = taxon
         if notify:
             self.on_select.emit(taxon)

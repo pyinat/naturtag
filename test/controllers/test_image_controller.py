@@ -260,3 +260,82 @@ def test_update_metadata__removed_image(controller):
     controller.update_metadata(metadata)
 
     remaining.update_metadata.assert_not_called()
+
+
+# --- Stale metadata source lookups ---
+
+
+def _lookup(controller, mock_app, source: str, source_id: int):
+    """Request a taxon or observation by ID, and return the signals for the scheduled lookup"""
+    mock_app._futures.clear()
+    with patch('naturtag.controllers.image_controller.get_app', return_value=mock_app):
+        getattr(controller, f'select_{source}_by_id')(source_id)
+    return mock_app._futures[-1] if mock_app._futures else None
+
+
+def _make_source(source: str, source_id: int):
+    return _make_taxon(id=source_id) if source == 'taxon' else _make_obs(id=source_id)
+
+
+def _selected(controller) -> tuple[str | None, int | None]:
+    if controller.selected_taxon_id:
+        return 'taxon', controller.selected_taxon_id
+    if controller.selected_observation_id:
+        return 'observation', controller.selected_observation_id
+    return None, None
+
+
+@pytest.mark.parametrize(
+    'first, second',
+    [
+        ('taxon', 'taxon'),
+        ('observation', 'observation'),
+        ('taxon', 'observation'),
+        ('observation', 'taxon'),
+    ],
+)
+def test_select_by_id__out_of_order(controller, mock_app, first, second):
+    """If two lookups (of the same or different types) finish in reverse order, the second one
+    stays selected
+    """
+    lookup_1 = _lookup(controller, mock_app, first, 1)
+    lookup_2 = _lookup(controller, mock_app, second, 2)
+
+    lookup_2.on_result.emit(_make_source(second, 2))
+    lookup_1.on_result.emit(_make_source(first, 1))
+
+    assert _selected(controller) == (second, 2)
+
+
+@pytest.mark.parametrize('source', ['taxon', 'observation'])
+def test_select_by_id__direct_selection_while_pending(controller, mock_app, source):
+    """A direct selection made while a lookup is pending isn't replaced by the late result"""
+    lookup = _lookup(controller, mock_app, source, 1)
+    controller.select_taxon(_make_taxon(id=3))
+
+    lookup.on_result.emit(_make_source(source, 1))
+
+    assert _selected(controller) == ('taxon', 3)
+
+
+@pytest.mark.parametrize('source', ['taxon', 'observation'])
+def test_select_by_id__reselect_current(controller, mock_app, source):
+    """Showing B, looking up A, then B again: A's late result doesn't replace B"""
+    getattr(controller, f'select_{source}')(_make_source(source, 2))
+    lookup_a = _lookup(controller, mock_app, source, 1)
+    assert _lookup(controller, mock_app, source, 2) is None  # Already selected; no lookup
+
+    lookup_a.on_result.emit(_make_source(source, 1))
+
+    assert _selected(controller) == (source, 2)
+
+
+@pytest.mark.parametrize('source', ['taxon', 'observation'])
+def test_select_by_id__clear_then_late_result(controller, mock_app, source):
+    """A lookup that finishes after Clear doesn't restore a metadata source"""
+    lookup = _lookup(controller, mock_app, source, 1)
+    controller.clear()
+
+    lookup.on_result.emit(_make_source(source, 1))
+
+    assert _selected(controller) == (None, None)
