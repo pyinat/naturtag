@@ -22,7 +22,9 @@
   <url type="help">https://naturtag.readthedocs.io</url>
   <launchable type="desktop-id">org.pyinat.naturtag.desktop</launchable>
   <icon type="stock">org.pyinat.naturtag</icon>
-  <developer><name>Jordan Cook</name></developer>
+  <developer id="org.pyinat">
+    <name>Jordan Cook</name>
+  </developer>
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
   <content_rating type="oars-1.1"/>
@@ -36,15 +38,15 @@
   <screenshots>
     <screenshot type="default">
       <caption>Photo tagger: select and tag observation photos</caption>
-      <image>https://raw.githubusercontent.com/pyinat/naturtag/main/assets/screenshots/image-selector.png</image>
+      <image>https://raw.githubusercontent.com/pyinat/naturtag/v@VERSION@/assets/screenshots/image-selector.png</image>
     </screenshot>
     <screenshot>
       <caption>Taxon search: browse and search the taxonomy tree</caption>
-      <image>https://raw.githubusercontent.com/pyinat/naturtag/main/assets/screenshots/taxon-search.png</image>
+      <image>https://raw.githubusercontent.com/pyinat/naturtag/v@VERSION@/assets/screenshots/taxon-search.png</image>
     </screenshot>
     <screenshot>
       <caption>Observation browser: browse synced iNaturalist observations</caption>
-      <image>https://raw.githubusercontent.com/pyinat/naturtag/main/assets/screenshots/observation-browser.png</image>
+      <image>https://raw.githubusercontent.com/pyinat/naturtag/v@VERSION@/assets/screenshots/observation-browser.png</image>
     </screenshot>
   </screenshots>
 

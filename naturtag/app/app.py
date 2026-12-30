@@ -1,5 +1,6 @@
 """Main Qt app window and entry point"""
 
+import os
 import sys
 import traceback
 import webbrowser
@@ -61,6 +62,8 @@ class NaturtagApp(QApplication):
         self.setApplicationName('Naturtag')
         self.setApplicationVersion(get_version())
         self.setOrganizationName('pyinat')
+        # Used as the Wayland app ID; must match the installed .desktop file name
+        self.setDesktopFileName(os.environ.get('FLATPAK_ID', 'naturtag'))
         self.setWindowIcon(QIcon(QPixmap(str(APP_ICON))))
 
     def post_init(self):

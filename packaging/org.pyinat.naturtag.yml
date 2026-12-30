@@ -1,6 +1,6 @@
 app-id: org.pyinat.naturtag
 runtime: org.freedesktop.Platform
-runtime-version: '24.08'
+runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
 command: naturtag
 
@@ -11,16 +11,20 @@ finish-args:
   - --device=dri          # GPU acceleration
   - --share=network       # iNaturalist API calls
   - --filesystem=home     # Read/write user photo files
+  - --filesystem=/media   # Photos on external/removable drives
+  - --filesystem=/run/media
+  - --filesystem=/mnt
 
 modules:
   - name: naturtag
     buildsystem: simple
     build-commands:
       # Unpack the pre-built PyInstaller bundle (tarball contains flat contents, no top-level dir)
-      - install -d /app/bin
-      - tar -xf naturtag-linux.tar.gz -C /app/bin
-      # Desktop integration: adjust Exec= and Path= for Flatpak environment
-      - sed 's|^Exec=.*|Exec=naturtag|; s|^Path=.*||' naturtag.desktop > naturtag-flatpak.desktop
+      - install -d /app/lib/naturtag /app/bin
+      - tar -xf naturtag-linux.tar.gz -C /app/lib/naturtag
+      - ln -s ../lib/naturtag/naturtag /app/bin/naturtag
+      # Desktop integration: adjust Exec=, Icon=, and Path= for Flatpak environment
+      - sed 's|^Exec=.*|Exec=naturtag|; s|^Icon=.*|Icon=org.pyinat.naturtag|; /^Path=/d' naturtag.desktop > naturtag-flatpak.desktop
       - install -Dm644 naturtag-flatpak.desktop /app/share/applications/org.pyinat.naturtag.desktop
       - install -Dm644 logo.svg /app/share/icons/hicolor/scalable/apps/org.pyinat.naturtag.svg
       - install -Dm644 org.pyinat.naturtag.metainfo.xml /app/share/metainfo/org.pyinat.naturtag.metainfo.xml

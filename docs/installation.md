@@ -58,6 +58,14 @@ and run:
 chmod +x naturtag.AppImage
 ./naturtag.AppImage
 ```
+
+A Flatpak bundle is also available. Download
+[naturtag.flatpak](https://github.com/pyinat/naturtag/releases/latest/download/naturtag.flatpak)
+and run:
+```
+flatpak install --user naturtag.flatpak
+flatpak run org.pyinat.naturtag
+```
 :::
 
 :::{tab-item} macOS
