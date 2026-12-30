@@ -27,7 +27,6 @@ from naturtag.widgets.images import (
     PixmapLabel,
     SwappableIcon,
     fetch_image_async,
-    set_pixmap,
     set_pixmap_async,
 )
 from naturtag.widgets.inputs import IdInput

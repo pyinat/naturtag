@@ -14,7 +14,6 @@ from naturtag.widgets.images import (
     InfoCard,
     InfoCardList,
     RemoteImageWindow,
-    set_pixmap,
 )
 from naturtag.widgets.layouts import HorizontalLayout
 
@@ -43,13 +42,10 @@ class ObservationPhoto(HoverPhoto):
 class ObservationInfoCard(InfoCard):
     """Card containing an observation thumbnail and basic info"""
 
-    def __init__(self, obs: Observation, delayed_load: bool = True):
+    def __init__(self, obs: Observation):
         super().__init__(card_id=obs.id)
         self.setFixedHeight(100)
         self.observation = obs
-
-        if not delayed_load:
-            set_pixmap(self.thumbnail, url=obs.default_photo.thumbnail_url)
 
         # Title: Taxon name
         if obs.taxon:
@@ -167,11 +163,6 @@ class ObservationImageWindow(RemoteImageWindow):
             return
 
         self.observation = obs
-        self.selected_photo = obs.photos[idx] if obs.photos else Photo()  # TODO
         self.photos = obs.photos
         self.image_paths = [photo.original_url for photo in self.photos]
-        self.set_photo(self.selected_photo)
-        self.showFullScreen()
-
-    def set_photo(self, photo: Photo):
-        set_pixmap(self.image, url=photo.original_url)
+        self.open_photo(obs.photos[idx] if obs.photos else Photo())  # TODO

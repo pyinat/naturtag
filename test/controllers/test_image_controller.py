@@ -74,6 +74,21 @@ def test_select_taxon(controller):
     assert controller.selected_observation is None
 
 
+@pytest.mark.parametrize('source', ['taxon', 'observation'])
+def test_select__source_card_thumbnail(controller, source):
+    """The selected taxon or observation card requests its thumbnail asynchronously, once"""
+    with patch('naturtag.controllers.image_controller.set_pixmap_async') as mock_set_pixmap:
+        if source == 'taxon':
+            item = _make_taxon(id=42)
+            controller.select_taxon(item)
+        else:
+            item = _make_obs(id=99)
+            controller.select_observation(item)
+
+    mock_set_pixmap.assert_called_once()
+    assert mock_set_pixmap.call_args.kwargs['url'] == item.default_photo.thumbnail_url
+
+
 def test_select_taxon__clears_selected_observation(controller):
     """Selecting a taxon clears a previously stored observation object."""
     controller.selected_observation = _make_obs(id=99)

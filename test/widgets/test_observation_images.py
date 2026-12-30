@@ -3,9 +3,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pyinaturalist import Observation, Photo, Taxon
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QImage, QPixmap
 
-from naturtag.widgets.observation_images import ObservationInfoCard, ObservationList
+from naturtag.widgets.observation_images import (
+    ObservationImageWindow,
+    ObservationInfoCard,
+    ObservationList,
+    ObservationPhoto,
+)
 
 THUMB_URL = 'https://static.inaturalist.org/photos/10/square.jpg'
 
@@ -42,7 +48,7 @@ def observation():
 
 @pytest.fixture
 def obs_card(qtbot, observation):
-    card = ObservationInfoCard(observation, delayed_load=True)
+    card = ObservationInfoCard(observation)
     qtbot.addWidget(card)
     return card
 
@@ -68,7 +74,7 @@ def test_obs_info_card__title__without_common_name(qtbot):
     obs = _make_obs(
         taxon=Taxon(id=2, name='Fungus sp.', rank='genus', preferred_common_name=None),
     )
-    card = ObservationInfoCard(obs, delayed_load=True)
+    card = ObservationInfoCard(obs)
     qtbot.addWidget(card)
     title = card.title.text()
     assert 'Fungus sp.' in title
@@ -88,13 +94,13 @@ def test_obs_info_card__tooltip(obs_card):
 def test_obs_info_card__details__quality_grade_icons(grade):
     """Different quality grades should produce cards without errors"""
     obs = _make_obs(quality_grade=grade)
-    card = ObservationInfoCard(obs, delayed_load=True)
+    card = ObservationInfoCard(obs)
     assert card.card_id == 100
 
 
 def test_obs_info_card__details__with_sounds(qtbot):
     obs = _make_obs(sounds=[{'id': 1}])
-    card = ObservationInfoCard(obs, delayed_load=True)
+    card = ObservationInfoCard(obs)
     qtbot.addWidget(card)
     # Should have a sound icon row; card should construct without errors
     assert card.card_id == 100
@@ -171,3 +177,28 @@ def test_obs_list__set_observations(mock_set_pixmap, obs_list):
 def test_obs_list__set_observations__skips_none(mock_set_pixmap, obs_list):
     obs_list.set_observations([_make_obs(id=1), None, _make_obs(id=2)])
     assert obs_list.root.count() == 2
+
+
+# --- ObservationImageWindow ---
+
+
+def test_obs_window__first_open_and_original(qtbot, mock_app):
+    """Opening an observation photo shows a placeholder, and then the original once it's loaded"""
+    photos = [
+        Photo(id=i, url=f'https://static.inaturalist.org/photos/{i}/square.jpg') for i in (1, 2)
+    ]
+    obs = _make_obs(photos=photos)
+    window = ObservationImageWindow()
+    qtbot.addWidget(window)
+    old_pixmap = QPixmap(30, 20)
+    window.show_image(old_pixmap, Photo(id=99), 'old caption')
+
+    window.display_observation_fullscreen(ObservationPhoto(observation=obs, idx=1))
+    assert window.displayed_item is None
+    assert window.image._pixmap is not old_pixmap
+
+    original = QImage(40, 40, QImage.Format_RGB32)
+    original.fill(0)
+    mock_app._futures[-1].on_result.emit(original)
+    assert window.displayed_item is photos[1]
+    assert window.image._pixmap.size() == QSize(40, 40)

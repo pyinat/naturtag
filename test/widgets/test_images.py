@@ -1,9 +1,10 @@
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 import shiboken6
 from PIL import Image
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QThread
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QLabel
 
@@ -14,6 +15,7 @@ from naturtag.widgets.images import (
     PixmapLabel,
     SwappableIcon,
     format_int,
+    load_local_image,
     set_pixmap_async,
 )
 from test.conftest import SAMPLE_DATA_DIR, _make_rotated_jpeg
@@ -202,78 +204,174 @@ def test_pixmap_label__on_click(pixmap_label, qtbot, button, expect_called):
 # --- ImageWindow ---
 
 
-def test_image_window__display_image_fullscreen__exif_orientation(image_window, tmp_path):
+def _qimage(width: int, height: int) -> QImage:
+    image = QImage(width, height, QImage.Format_RGB32)
+    image.fill(0)
+    return image
+
+
+def _run_decode(mock_app, idx: int = -1):
+    """Run a scheduled local image decode, like a worker would, and deliver its result"""
+    call = mock_app.threadpool.schedule.call_args_list[idx]
+    mock_app._futures[idx].on_result.emit(call.args[0](path=call.kwargs['path']))
+
+
+def test_image_window__display_image_fullscreen__exif_orientation(image_window, mock_app, tmp_path):
     img_path = _make_rotated_jpeg(tmp_path / 'rotated.jpg')
     image_window.display_image_fullscreen(img_path, [img_path])
+    _run_decode(mock_app)
     assert image_window.image._pixmap.size() == QSize(100, 200)
 
 
-def test_image_window__display_image_fullscreen__non_raw(image_window, tmp_path):
+def test_image_window__display_image_fullscreen__non_raw(image_window, mock_app, tmp_path):
     img_path = tmp_path / 'test.jpg'
     Image.new('RGB', (50, 50), color='red').save(img_path)
 
     image_window.display_image_fullscreen(img_path, [img_path])
+    _run_decode(mock_app)
 
     assert image_window.image._pixmap.size() == QSize(50, 50)
     assert image_window.image.description == str(img_path)
+    assert image_window.displayed_item == img_path
 
 
-def test_image_window__display_image_fullscreen__raw_shows_placeholder_and_schedules(
-    image_window, mock_app
+@pytest.mark.parametrize('raw', [False, True])
+def test_image_window__display_image_fullscreen__first_open_shows_placeholder(
+    image_window, mock_app, raw
 ):
-    """A RAW file should show a placeholder immediately and decode in the background,
-    rather than blocking the GUI thread"""
-    raw_path = SAMPLE_DATA_DIR / 'raw_without_sidecar.ORF'
+    """On first open, the previous image and caption are cleared, and the image is decoded at
+    high priority in a separate thread
+    """
+    path = SAMPLE_DATA_DIR / 'IMG20210310_120958.ORF' if raw else Path('img.jpg')
+    old_pixmap = QPixmap(30, 20)
+    image_window.show_image(old_pixmap, Path('old.jpg'), 'old.jpg')
 
-    image_window.display_image_fullscreen(raw_path, [raw_path])
+    image_window.display_image_fullscreen(path, [path])
 
-    # Real decode is scheduled rather than run synchronously, so the only pixmap that could be
-    # showing at this point is the immediate placeholder
+    assert image_window.image.description is None
+    assert image_window.displayed_item is None
+    assert image_window.image._pixmap is not old_pixmap
     assert not image_window.image._pixmap.isNull()
     assert len(mock_app._futures) == 1
+    call = mock_app.threadpool.schedule.call_args
+    assert call.args[0] is load_local_image
+    assert call.kwargs['priority'] == QThread.HighPriority
+    assert call.kwargs['group'] == image_window.group
 
 
-def test_image_window__display_image_fullscreen__raw_applies_result_on_completion(
-    image_window, mock_app
-):
+def test_image_window__raw_applies_result_on_completion(image_window, mock_app):
     raw_path = SAMPLE_DATA_DIR / 'raw_without_sidecar.ORF'
     image_window.display_image_fullscreen(raw_path, [raw_path])
 
-    mock_app._futures[-1].on_result.emit(QPixmap(30, 20))
+    mock_app._futures[-1].on_result.emit(_qimage(30, 20))
 
     assert image_window.image._pixmap.size() == QSize(30, 20)
+    assert image_window.displayed_item == raw_path
 
 
-def test_image_window__display_image_fullscreen__raw_decode_failure_shows_placeholder(
-    image_window, mock_app
-):
-    """A null pixmap result (e.g. RAW decode failure) should fall back to a newly-generated
-    placeholder, not just leave the initial pre-decode placeholder in place"""
-    raw_path = SAMPLE_DATA_DIR / 'raw_without_sidecar.ORF'
-    image_window.display_image_fullscreen(raw_path, [raw_path])
-    initial_placeholder = image_window.image._pixmap
+@pytest.mark.parametrize('failure', ['null', 'error'])
+def test_image_window__decode_failure_shows_error_placeholder(image_window, mock_app, failure):
+    """A failed or null decode shows an error placeholder with the requested path"""
+    path = Path('broken.jpg')
+    image_window.display_image_fullscreen(path, [path])
+    loading_placeholder = image_window.image._pixmap
 
-    mock_app._futures[-1].on_result.emit(QPixmap())
+    if failure == 'null':
+        mock_app._futures[-1].on_result.emit(QImage())
+    else:
+        mock_app._futures[-1].on_error.emit(OSError('unreadable'))
 
-    assert image_window.image._pixmap is not initial_placeholder
+    assert image_window.image._pixmap is not loading_placeholder
     assert not image_window.image._pixmap.isNull()
+    assert image_window.image.description == str(path)
+    assert image_window.displayed_item == path
 
 
-def test_image_window__select_image_idx__stale_raw_result_ignored(image_window, mock_app):
-    """A late-arriving decode for a since-navigated-away-from image should be ignored"""
-    raw_path_1 = SAMPLE_DATA_DIR / 'raw_without_sidecar.ORF'
-    raw_path_2 = SAMPLE_DATA_DIR / 'IMG20210310_120958.ORF'
+def test_image_window__navigation_keeps_previous_until_ready(image_window, mock_app):
+    """While navigating, the previous image and its caption stay until the next one is ready, and
+    a late result for a previously selected image is ignored
+    """
+    path_1, path_2, path_3 = Path('1.jpg'), Path('2.jpg'), Path('3.jpg')
+    image_window.display_image_fullscreen(path_1, [path_1, path_2, path_3])
+    mock_app._futures[-1].on_result.emit(_qimage(10, 10))
 
-    image_window.display_image_fullscreen(raw_path_1, [raw_path_1, raw_path_2])
+    image_window.select_next_image()
+    future_2 = mock_app._futures[-1]
+    image_window.select_next_image()
+    future_3 = mock_app._futures[-1]
+    assert image_window.selected_path == path_3
+    assert image_window.displayed_item == path_1
+    assert image_window.image.description == str(path_1)
+    assert image_window.image._pixmap.size() == QSize(10, 10)
+
+    future_2.on_result.emit(_qimage(20, 20))
+    future_2.on_error.emit(OSError('stale'))
+    assert image_window.displayed_item == path_1
+    assert image_window.image._pixmap.size() == QSize(10, 10)
+
+    future_3.on_result.emit(_qimage(30, 30))
+    assert image_window.displayed_item == path_3
+    assert image_window.image.description == str(path_3)
+    assert image_window.image._pixmap.size() == QSize(30, 30)
+
+
+def test_image_window__stale_result_after_close_and_reopen(image_window, mock_app):
+    """Closing cancels queued requests, and a result from before closing is ignored, even after
+    reopening at the same path
+    """
+    path = Path('1.jpg')
+    image_window.display_image_fullscreen(path, [path])
     stale_future = mock_app._futures[-1]
 
-    image_window.select_image_idx(1)
-    assert image_window.selected_path == raw_path_2
-    pixmap_before_stale_result = image_window.image._pixmap
+    image_window.close()
+    mock_app.threadpool.cancel.assert_called_with(image_window.group)
+    image_window.display_image_fullscreen(path, [path])
+    stale_future.on_result.emit(_qimage(30, 20))
 
-    stale_future.on_result.emit(QPixmap(30, 20))
+    assert image_window.displayed_item is None
 
-    assert image_window.image._pixmap is pixmap_before_stale_result
+    mock_app._futures[-1].on_result.emit(_qimage(40, 20))
+    assert image_window.image._pixmap.size() == QSize(40, 20)
+
+
+def test_image_window__remove_image(image_window, mock_app):
+    """Delete is ignored while the next image is still loading, and otherwise removes only the
+    displayed image
+    """
+    path_1, path_2, path_3 = Path('1.jpg'), Path('2.jpg'), Path('3.jpg')
+    on_remove = MagicMock()
+    image_window.on_remove.connect(on_remove)
+    image_window.display_image_fullscreen(path_1, [path_1, path_2, path_3])
+
+    # Nothing displayed yet
+    image_window.remove_image()
+    on_remove.assert_not_called()
+
+    mock_app._futures[-1].on_result.emit(_qimage(10, 10))
+    image_window.select_next_image()
+    # Path 2 selected, but path 1 still displayed
+    image_window.remove_image()
+    on_remove.assert_not_called()
+
+    mock_app._futures[-1].on_result.emit(_qimage(10, 10))
+    image_window.remove_image()
+    on_remove.assert_called_once_with(path_2)
+    assert image_window.image_paths == [path_1, path_3]
+    assert image_window.selected_path == path_3
+
+
+@pytest.mark.parametrize('raw', [False, True])
+def test_load_local_image(raw, tmp_path):
+    if raw:
+        path = SAMPLE_DATA_DIR / 'IMG20210310_120958.ORF'
+    else:
+        path = tmp_path / 'test.png'
+        Image.new('RGB', (30, 20)).save(path)
+
+    image = load_local_image(path)
+
+    assert isinstance(image, QImage)
+    assert not image.isNull()
 
 
 # --- InfoCard ---

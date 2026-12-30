@@ -10,6 +10,7 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import QGroupBox, QPushButton, QWidget
 
 from naturtag.constants import SIZE_SM
+from naturtag.controllers import get_app
 from naturtag.storage import AppState
 from naturtag.widgets import (
     HorizontalLayout,
@@ -124,6 +125,11 @@ class TaxonInfoSection(StylableWidget):
         self.image_window = TaxonImageWindow()
         self.image.on_click.connect(self.image_window.display_taxon_fullscreen)
 
+    @property
+    def thumbnail_group(self) -> str:
+        """Thread pool group for additional thumbnails"""
+        return f'images-{id(self)}'
+
     def load(self, taxon: Taxon):
         """Load default photo + additional thumbnails"""
         if self.displayed_taxon and taxon.id == self.displayed_taxon.id:
@@ -152,13 +158,14 @@ class TaxonInfoSection(StylableWidget):
         )
         self._update_buttons()
 
-        # Load additional thumbnails
+        # Load additional thumbnails, and drop any queued requests for previous ones
+        get_app().threadpool.cancel(self.thumbnail_group)
         self.thumbnails.clear()
         for i, photo in enumerate(taxon.taxon_photos[1:11] if taxon.taxon_photos else []):
             thumb = TaxonPhoto(taxon=taxon, idx=i + 1, rounded=True)
             thumb.setFixedSize(*SIZE_SM)
             thumb.on_click.connect(self.image_window.display_taxon_fullscreen)
-            set_pixmap_async(thumb, photo=photo, size='thumbnail')
+            set_pixmap_async(thumb, photo=photo, size='thumbnail', group=self.thumbnail_group)
             self.thumbnails.addWidget(thumb)
 
     def prev(self):

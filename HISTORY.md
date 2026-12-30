@@ -20,6 +20,8 @@
 * Fix app not exiting when the settings menu or a fullscreen image is still open
 * Fix fullscreen image viewer ignoring EXIF orientation (rotated photos)
 * Fix out-of-date thumbnails, observation pages, taxa, and observations occasionally replacing newer ones when loaded out of order
+* Improve responsiveness: taxon search, fullscreen images, and iconic taxon icons now load without freezing the UI, thumbnail pre-caching runs separately from other work, and navigating during an observation sync no longer waits for the sync to finish
+* Show a cached preview while loading fullscreen observation and taxon photos, and a placeholder for images that can't be loaded
 
 ## 0.9.2 (Unreleased)
 

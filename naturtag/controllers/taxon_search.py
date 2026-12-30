@@ -1,12 +1,13 @@
 """Components for searching for taxa"""
 
 from logging import getLogger
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from pyinaturalist import IconPhoto, Taxon
-from PySide6.QtCore import QSize, Qt, Signal, Slot
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import QSize, Qt, QThread, Signal, Slot
+from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QWidget
+from shiboken6 import isValid
 
 from naturtag.constants import COMMON_RANKS, RANKS, SELECTABLE_ICONIC_TAXA
 from naturtag.controllers import get_app
@@ -14,25 +15,31 @@ from naturtag.widgets import (
     CollapsiblePanel,
     GridLayout,
     HorizontalLayout,
-    PixmapLabel,
     TaxonAutocomplete,
     ToggleSwitch,
+    fetch_image_async,
 )
 from naturtag.widgets.images import FAIcon
 from naturtag.widgets.style import fa_icon
 
+if TYPE_CHECKING:
+    from naturtag.storage import iNatDbClient
+
 logger = getLogger(__name__)
 
 CONTENT_WIDTH = 400
+SEARCH_GROUP = 'taxon_search'
 
 
 class TaxonSearch(CollapsiblePanel):
     on_results = Signal(list)  #: New search results were loaded
     on_reset = Signal()  #: Input fields were reset
+    on_message = Signal(str)  #: Forward a message to status bar
 
     def __init__(self):
         super().__init__(content_width=CONTENT_WIDTH)
         self.selected_taxon: Taxon = None
+        self._search_request = 0
 
         # Taxon name autocomplete
         self.autocomplete = TaxonAutocomplete()
@@ -91,29 +98,52 @@ class TaxonSearch(CollapsiblePanel):
         self.content_layout.addLayout(button_layout)
 
     def search(self):
-        """Search for taxa with the currently selected filters"""
-        client = QApplication.instance().client
+        """Search for taxa with the currently selected filters, in a separate thread. Only the
+        results of the latest search are shown.
+        """
+        app = get_app()
         taxon_ids = self.iconic_taxon_filters.selected_iconic_taxa
         if self.search_children_switch.isChecked() and self.selected_taxon:
             taxon_ids.append(self.selected_taxon.id)
 
-        settings = get_app().settings
-        taxa = client.taxa.search(
+        request_id = self._new_search_request()
+
+        def on_result(taxa: list[Taxon]):
+            if request_id == self._search_request:
+                logger.debug('\n'.join([str(t) for t in taxa[:10]]))
+                self.on_results.emit(taxa)
+
+        def on_error(exc: Exception):
+            if request_id == self._search_request:
+                logger.warning(f'Taxon search failed: {exc}')
+                self.on_message.emit('Taxon search failed')
+
+        app.threadpool.schedule(
+            _search_taxa,
+            client=app.client,
+            priority=QThread.HighPriority,
+            group=SEARCH_GROUP,
+            on_result=on_result,
+            on_error=on_error,
             q=self.autocomplete.text(),
             taxon_id=taxon_ids,
             rank=self.exact_rank.text,
             min_rank=self.min_rank.text,
             max_rank=self.max_rank.text,
-            preferred_place_id=settings.preferred_place_id,
-            locale=settings.locale,
+            preferred_place_id=app.settings.preferred_place_id,
+            locale=app.settings.locale,
             limit=30,
-        ).all()
+        )
 
-        logger.debug('\n'.join([str(t) for t in taxa[:10]]))
-        self.on_results.emit(taxa)
+    def _new_search_request(self) -> int:
+        """Supersede any previous search, and drop it if it hasn't started yet"""
+        self._search_request += 1
+        get_app().threadpool.cancel(SEARCH_GROUP)
+        return self._search_request
 
     def reset(self):
-        """Reset all search filters"""
+        """Reset all search filters, and ignore results from any search in progress"""
+        self._new_search_request()
         self.autocomplete.setText('')
         self.iconic_taxon_filters.reset()
         self.reset_ranks()
@@ -131,6 +161,10 @@ class TaxonSearch(CollapsiblePanel):
     def set_taxon(self, taxon: Taxon):
         self.selected_taxon = taxon
         self.search_children_desc.setText(f'Search within children of <b><i>{taxon.name}</i></b>')
+
+
+def _search_taxa(client: 'iNatDbClient', **params) -> list[Taxon]:
+    return client.taxa.search(**params).all()
 
 
 class IconicTaxonFilters(QWidget):
@@ -178,14 +212,25 @@ class IconicTaxonButton(QPushButton):
         self.name = name
 
         photo = IconPhoto.from_iconic_taxon(name)
-        img = PixmapLabel(url=photo.thumbnail_url)
-        self.setIcon(QIcon(img.pixmap()))
         self.setIconSize(QSize(45, 45))
+        fetch_image_async(self._set_icon, url=photo.thumbnail_url, on_error=self._set_fallback_text)
 
         self.setCheckable(True)
         self.setFixedSize(50, 50)
         self.setContentsMargins(0, 0, 0, 0)
         self.setToolTip(name)
+
+    def _set_icon(self, image: QImage):
+        if not isValid(self):
+            return
+        if image.isNull():
+            self._set_fallback_text()
+        else:
+            self.setIcon(QIcon(QPixmap.fromImage(image)))
+
+    def _set_fallback_text(self, exc: Optional[Exception] = None):
+        if isValid(self):
+            self.setText(self.name[:4])
 
 
 class RankList(HorizontalLayout):

@@ -4,7 +4,7 @@ from datetime import datetime
 from unittest.mock import patch
 
 import pytest
-from pyinaturalist import Comment, Identification, Taxon, User
+from pyinaturalist import Comment, Identification, Photo, Taxon, User
 
 from naturtag.controllers.observation_view import (
     CommentCard,
@@ -212,3 +212,22 @@ def test_obs_info_load__resets_history_observation(obs_info):
 
     assert obs_info.history_observation is None
     assert not hasattr(obs_info, 'history_taxon')
+
+
+def test_obs_info_load__thumbnail_group(obs_info, mock_app):
+    """Loading a new observation drops queued thumbnail requests for the previous one, and
+    requests new thumbnails in this section's own group
+    """
+    photos = [
+        Photo(id=i, url=f'https://static.inaturalist.org/photos/{i}/square.jpg') for i in range(3)
+    ]
+    with patch('naturtag.controllers.observation_view.set_pixmap_async') as mock_set_pixmap:
+        obs_info.load(_make_obs(id=1, photos=photos))
+
+    mock_app.threadpool.cancel.assert_called_once_with(obs_info.thumbnail_group)
+    thumbnail_groups = [
+        c.kwargs.get('group')
+        for c in mock_set_pixmap.call_args_list
+        if c.kwargs.get('size') == 'thumbnail'
+    ]
+    assert thumbnail_groups == [obs_info.thumbnail_group] * 2

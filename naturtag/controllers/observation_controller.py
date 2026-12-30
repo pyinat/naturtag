@@ -162,6 +162,7 @@ class ObservationController(BaseController):
             self._sync_observations,
             priority=QThread.LowPriority,
             total_results=self.total_results or None,
+            yield_between_pages=True,
             on_result=self.on_sync_page_received,
             on_finished=self.on_sync_complete_common,
             on_complete=self.on_sync_complete_success,
@@ -191,13 +192,15 @@ class ObservationController(BaseController):
         self.start_background_sync()
 
     def _start_precache_thumbnails(self, observations: list[Observation]):
-        """Schedule thumbnail pre-caching for a single sync page as a low-priority worker."""
-        urls = [url for obs in observations for url in self._get_obs_image_urls(obs)]
-        if urls:
-            self.app.threadpool.schedule(
-                lambda: self.app.img_fetcher.precache_image(urls),
-                priority=QThread.LowPriority,
-            )
+        """Schedule thumbnail pre-caching for a single sync page on the background pool"""
+        if not any(self._get_obs_image_urls(obs) for obs in observations):
+            return
+        self.app.threadpool.schedule_paginator(
+            self._precache_observations,
+            priority=QThread.LowPriority,
+            background=True,
+            observations=observations,
+        )
 
     def _start_precache_all_thumbnails(self):
         """Start background pre-caching of all observation thumbnails.
@@ -214,6 +217,7 @@ class ObservationController(BaseController):
             self._precache_thumbnails,
             priority=QThread.LowPriority,
             total_results=total or None,
+            background=True,
             on_finished=self._on_precache_finished,
         )
 
@@ -315,10 +319,6 @@ class ObservationController(BaseController):
         if self._is_cold_start:
             self.user_obs_group_box.set_title('My Observations')
         self.info(f'Observation sync failed: {exc}')
-        # Remove unfinished progress bar units
-        unfinished = max(0, (self.total_results or 1) - self.loaded_obs - 1)
-        if unfinished > 0:
-            self.app.threadpool.progress.remove(unfinished)
 
     @Slot()
     def on_sync_complete_success(self):
@@ -416,14 +416,17 @@ class ObservationController(BaseController):
         return urls
 
     def _precache_thumbnails(self):
-        """Fetch and cache thumbnails for all observations in the DB. Yields after each page.
-
-        Yields the count of observations processed on each page. This allows the PaginatedWorker
-        to check for cancellation between pages, providing graceful shutdown during pre-cache.
-        """
+        """Fetch and cache thumbnails for all observations in the DB"""
         username = self.app.settings.username
         for obs_page in self.app.client.observations.search_user_db_paginated(username=username):
-            urls = [url for obs in obs_page for url in self._get_obs_image_urls(obs)]
-            self.app.img_fetcher.precache_image(urls)
-            # Yield after each page to allow cancellation checks in worker
-            yield obs_page
+            yield from self._precache_observations(obs_page)
+
+    def _precache_observations(self, observations: list[Observation]):
+        """Fetch and cache thumbnails for the given observations.
+
+        Yields each observation after its thumbnails are cached, as a single-item page. This allows
+        the PaginatedWorker to check for cancellation between observations, for a quick shutdown.
+        """
+        for obs in observations:
+            self.app.img_fetcher.precache_image(self._get_obs_image_urls(obs))
+            yield [obs]

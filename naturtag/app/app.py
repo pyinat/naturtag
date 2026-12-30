@@ -235,7 +235,7 @@ class MainWindow(QMainWindow):
         one is closed.
         """
         self.app.threadpool.cancel()
-        self.app.threadpool.waitForDone(5000)
+        self.app.threadpool.wait_for_done(2000)
         self.app.settings.write()
         self.app.state.write()
         for widget in QApplication.topLevelWidgets():

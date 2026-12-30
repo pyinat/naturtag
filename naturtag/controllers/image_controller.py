@@ -16,6 +16,7 @@ from naturtag.widgets import (
     ObservationInfoCard,
     TaxonInfoCard,
     VerticalLayout,
+    set_pixmap_async,
 )
 from naturtag.widgets.images import FAIcon
 
@@ -231,7 +232,8 @@ class ImageController(BaseController):
         self.input_taxon_id.clear()
         self.data_source_card.clear()
 
-        card = TaxonInfoCard(taxon=taxon, delayed_load=False)
+        card = TaxonInfoCard(taxon=taxon)
+        set_pixmap_async(card.thumbnail, url=taxon.default_photo.thumbnail_url)
         card.on_click.connect(self.on_view_taxon_id)
         self.data_source_card.addWidget(card)
         pending = {'taxon', 'tags'}
@@ -256,7 +258,8 @@ class ImageController(BaseController):
         self.input_taxon_id.clear()
         self.data_source_card.clear()
 
-        card = ObservationInfoCard(obs=observation, delayed_load=False)
+        card = ObservationInfoCard(obs=observation)
+        set_pixmap_async(card.thumbnail, url=observation.default_photo.thumbnail_url)
         card.on_click.connect(self.on_view_observation_id)
         self.data_source_card.addWidget(card)
         pending = {'taxon', 'observation', 'tags'}

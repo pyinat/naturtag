@@ -3,7 +3,6 @@ Includes plain images, cards, scrollable lists, and fullscreen image views.
 """
 
 import itertools
-from abc import abstractmethod
 from logging import getLogger
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, Optional, TypeAlias, Union
@@ -106,16 +105,6 @@ def set_pixmap_async(
             logger.debug(f'Failed to load image: {exc}')
 
     return fetch_image_async(on_image, priority=priority, group=group, on_error=on_error, **kwargs)
-
-
-def set_pixmap(pixmap_label: QLabel, *args, **kwargs):
-    """Fetch an image from either a local path or remote URL."""
-    from naturtag.controllers import get_app
-
-    app = get_app()
-    pixmap = app.img_fetcher.get_pixmap(*args, **kwargs)
-    _new_pixmap_request(pixmap_label)
-    pixmap_label.setPixmap(pixmap)
 
 
 class FAIcon(QLabel):
@@ -222,8 +211,6 @@ class PixmapLabel(ClickableMixin, QLabel):
         self,
         parent: Optional[QWidget] = None,
         pixmap: Optional[QPixmap] = None,
-        path: Optional[PathOrStr] = None,
-        url: Optional[str] = None,
         description: Optional[str] = None,
         resample: bool = True,
         rounded: bool = False,
@@ -245,8 +232,6 @@ class PixmapLabel(ClickableMixin, QLabel):
         self._smooth_resize_timer.setInterval(50)
         self._smooth_resize_timer.timeout.connect(self._apply_smooth_scale)
         self.setPixmap(pixmap)
-        if path or url:
-            set_pixmap(self, path=path, url=url)
 
     def setPixmap(self, pixmap: QPixmap):
         self._pixmap = pixmap
@@ -504,8 +489,23 @@ class InfoCardList(StylableWidget):
         return False
 
 
+def load_local_image(path: Path) -> QImage:
+    """Decode a local image file for display (thread-safe). RAW files use their embedded preview.
+
+    Raises:
+        Exception: If the image can't be decoded
+    """
+    if is_raw_path(path):
+        return generate_preview(path)
+    return read_qimage(path)
+
+
 class ImageWindow(StylableWidget):
     """Display local images in fullscreen as a separate window
+
+    Images are loaded in a separate thread. While the next image is loading, the previous one
+    (and its caption) stays on screen. ``selected_path`` is the most recently requested image, and
+    ``displayed_item`` is the one currently shown.
 
     Keyboard shortcuts: Escape to close window, Left and Right to cycle through images
     """
@@ -516,6 +516,8 @@ class ImageWindow(StylableWidget):
         super().__init__()
         self.image_paths: list[Path] = []
         self.selected_path = Path('.')
+        self.displayed_item: Union[Path, Photo, None] = None
+        self._request_id = 0
         self.setWindowTitle('Naturtag')
 
         self.image = FullscreenPhoto()
@@ -540,17 +542,21 @@ class ImageWindow(StylableWidget):
         """The index of the currently selected image"""
         return self.image_paths.index(self.selected_path)
 
+    @property
+    def group(self) -> str:
+        """Thread pool group for this window's image requests"""
+        return f'fullscreen-{id(self)}'
+
     def display_image_fullscreen(self, selected_path: Path, image_paths: list[Path]):
         """Open window to a selected image, and save other available image paths for navigation"""
-        self.selected_path = selected_path
         self.image_paths = image_paths
-        self.set_pixmap_path(self.selected_path)
+        self.show_loading()
+        self.set_pixmap_path(selected_path)
         self.showFullScreen()
 
     def select_image_idx(self, idx: int):
         """Select an image by index"""
-        self.selected_path = self.image_paths[idx]
-        self.set_pixmap_path(self.selected_path)
+        self.set_pixmap_path(self.image_paths[idx])
 
     def select_next_image(self):
         self.select_image_idx(self.wrap_idx(1))
@@ -559,46 +565,73 @@ class ImageWindow(StylableWidget):
         self.select_image_idx(self.wrap_idx(-1))
 
     def set_pixmap_path(self, path: PathOrStr):
-        path = Path(path)
-        self.image.description = str(path)
-        if is_raw_path(path):
-            self.image.setPixmap(self._make_placeholder(self.size()))
-            self._load_raw_preview_async(path)
-        else:
-            pixmap = QPixmap.fromImage(read_qimage(path))
-            if pixmap.isNull():
-                pixmap = self._make_placeholder(self.size())
-            self.image.setPixmap(pixmap)
-
-    def _load_raw_preview_async(self, path: Path):
-        """Load a RAW preview image in a background thread, and apply it if still selected"""
+        """Load a local image in a separate thread, and display it if it's still selected"""
         from naturtag.controllers import get_app
 
-        app = get_app()
+        path = Path(path)
+        self.selected_path = path
+        request_id = self.new_request()
 
-        def _apply(pixmap: QPixmap):
-            if isValid(self) and isValid(self.image) and self.selected_path == path:
-                if pixmap.isNull():
-                    pixmap = self._make_placeholder(self.size())
-                self.image.setPixmap(pixmap)
+        def on_image(image: QImage):
+            if not self.is_current(request_id):
+                return
+            if image.isNull():
+                self.show_error(path, str(path))
+            else:
+                self.show_image(QPixmap.fromImage(image), path, str(path))
 
-        app.threadpool.schedule(self._get_raw_preview, path=path, on_result=_apply)
+        def on_error(exc: Exception):
+            if self.is_current(request_id):
+                logger.warning(f'Failed to load image: {path}: {exc}')
+                self.show_error(path, str(path))
+
+        get_app().threadpool.schedule(
+            load_local_image,
+            path=path,
+            priority=QThread.HighPriority,
+            group=self.group,
+            on_result=on_image,
+            on_error=on_error,
+        )
+
+    def new_request(self) -> int:
+        """Start a new image request, superseding any previous ones and cancelling queued work"""
+        from naturtag.controllers import get_app
+
+        self._request_id += 1
+        get_app().threadpool.cancel(self.group)
+        return self._request_id
+
+    def is_current(self, request_id: int) -> bool:
+        """Check if an image request is still the latest one for a window that still exists"""
+        return isValid(self) and isValid(self.image) and self._request_id == request_id
+
+    def show_loading(self):
+        """Clear the previous image and caption, and show a placeholder until a new one is ready"""
+        self.displayed_item = None
+        self.image.description = None
+        self.image.setPixmap(self._make_placeholder(self.size(), icon_str=None))
+
+    def show_image(self, pixmap: QPixmap, item: Union[Path, Photo], caption: Optional[str]):
+        """Display an image together with its caption and identity"""
+        self.displayed_item = item
+        self.image.description = caption
+        self.image.setPixmap(pixmap)
+
+    def show_error(self, item: Union[Path, Photo], caption: Optional[str]):
+        """Display an error placeholder for an image that couldn't be loaded"""
+        self.show_image(self._make_placeholder(self.size()), item, caption)
 
     @staticmethod
-    def _get_raw_preview(path: Path) -> QPixmap:
-        try:
-            return QPixmap.fromImage(generate_preview(path))
-        except Exception:
-            logger.warning(f'Failed to load RAW preview: {path}', exc_info=True)
-            return QPixmap()
-
-    @staticmethod
-    def _make_placeholder(size: QSize) -> QPixmap:
-        """Create a placeholder pixmap for images that can't be loaded (e.g., RAW files)"""
+    def _make_placeholder(size: QSize, icon_str: Optional[str] = 'ph.camera-slash') -> QPixmap:
+        """Create a placeholder pixmap for images that are loading or can't be loaded"""
         pixmap = QPixmap(size)
         pixmap.fill(QColor(60, 60, 60))
+        if not icon_str:
+            return pixmap
+
         icon_size = min(size.width(), size.height()) // 4
-        icon_pixmap = fa_icon('ph.camera-slash').pixmap(icon_size, icon_size)
+        icon_pixmap = fa_icon(icon_str).pixmap(icon_size, icon_size)
         painter = QPainter(pixmap)
         painter.drawPixmap(
             (size.width() - icon_size) // 2,
@@ -608,9 +641,18 @@ class ImageWindow(StylableWidget):
         painter.end()
         return pixmap
 
+    def closeEvent(self, event):
+        self.new_request()
+        super().closeEvent(event)
+
     def remove_image(self):
-        """Remove the current image from the list"""
-        remove_path = self.selected_path
+        """Remove the current image from the list. This only applies to the displayed image, so
+        it's ignored while a different one is still loading.
+        """
+        remove_path = self.displayed_item
+        if not isinstance(remove_path, Path) or remove_path != self.selected_path:
+            return
+
         if len(self.image_paths) > 1:
             self.select_next_image()
             self.image_paths.remove(remove_path)
@@ -630,7 +672,11 @@ class ImageWindow(StylableWidget):
 
 
 class RemoteImageWindow(ImageWindow):
-    """Base for fullscreen windows displaying remote photos"""
+    """Base for fullscreen windows displaying remote photos.
+
+    For each photo, a cached smaller size is shown as a preview (if available) while the original
+    size is downloading.
+    """
 
     def __init__(self):
         super().__init__()
@@ -642,17 +688,70 @@ class RemoteImageWindow(ImageWindow):
         """The index of the currently selected image"""
         return self.photos.index(self.selected_photo)
 
+    def open_photo(self, photo: Photo):
+        """Open the window to a photo, without showing any previous photo while it loads"""
+        self.show_loading()
+        self.set_photo(photo)
+        self.showFullScreen()
+
     def select_image_idx(self, idx: int):
         """Select an image by index"""
-        self.selected_photo = self.photos[idx]
-        self.set_photo(self.selected_photo)
+        self.set_photo(self.photos[idx])
 
     def remove_image(self):
         pass
 
-    @abstractmethod
     def set_photo(self, photo: Photo):
-        pass
+        """Load a cached preview and the original size of a photo in separate threads.
+        The original replaces the preview; if the original fails, the preview is kept.
+        """
+        from naturtag.controllers import get_app
+
+        self.selected_photo = photo
+        request_id = self.new_request()
+        caption = self.photo_caption(photo)
+        pending = {'preview', 'original'}
+        shown: set[str] = set()
+
+        def on_loaded(source: str, image: Optional[QImage]):
+            if not self.is_current(request_id):
+                return
+            pending.discard(source)
+            usable = image is not None and not image.isNull()
+            if usable and 'original' not in shown:
+                self.show_image(QPixmap.fromImage(image), photo, caption)
+                shown.add(source)
+            elif not pending and not shown:
+                self.show_error(photo, caption)
+
+        def on_failed(source: str, exc: Exception):
+            if self.is_current(request_id):
+                logger.debug(f'Failed to load {source} image for photo {photo.id}: {exc}')
+            on_loaded(source, None)
+
+        threadpool = get_app().threadpool
+        img_fetcher = get_app().img_fetcher
+        threadpool.schedule(
+            img_fetcher.get_cached_qimage,
+            photo=photo,
+            priority=QThread.HighPriority,
+            group=self.group,
+            on_result=lambda image: on_loaded('preview', image),
+            on_error=lambda exc: on_failed('preview', exc),
+        )
+        threadpool.schedule(
+            img_fetcher.get_qimage,
+            photo=photo,
+            size='original',
+            priority=QThread.HighPriority,
+            group=self.group,
+            on_result=lambda image: on_loaded('original', image),
+            on_error=lambda exc: on_failed('original', exc),
+        )
+
+    def photo_caption(self, photo: Photo) -> Optional[str]:
+        """Text to display over a photo"""
+        return None
 
 
 def format_int(value: int) -> str:

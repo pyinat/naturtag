@@ -4,10 +4,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pyinaturalist import TaxonCount
-from PySide6.QtCore import QSize
-from PySide6.QtGui import QResizeEvent
+from PySide6.QtCore import QSize, QThread
+from PySide6.QtGui import QImage, QResizeEvent
 
 from naturtag.controllers.taxon_controller import TaxonController, TaxonTabs
+from naturtag.controllers.taxon_search import IconicTaxonButton, _search_taxa
 from test.conftest import _make_taxon
 
 
@@ -75,21 +76,114 @@ def test_display_taxon(controller, notify, expected_signal_count):
     assert on_select.call_count == expected_signal_count
 
 
+def _start_search(controller, mock_app):
+    """Start a search, and return its scheduled call and signals"""
+    controller.search.search()
+    call = mock_app.threadpool.schedule.call_args
+    assert call.args[0] is _search_taxa
+    return call, mock_app._futures[-1]
+
+
+def _run_search(call):
+    """Run a scheduled search callback with its arguments, like a worker would"""
+    handler_args = {'priority', 'group', 'on_result', 'on_error', 'on_finished'}
+    return call.args[0](**{k: v for k, v in call.kwargs.items() if k not in handler_args})
+
+
 def test_search_children(controller, mock_app):
     taxon = _make_taxon(id=99)
     controller.search.selected_taxon = taxon
     controller.search.search_children_switch.setChecked(True)
-    controller.search.search()
+    call, _ = _start_search(controller, mock_app)
+
+    _run_search(call)
 
     call_kwargs = mock_app.client.taxa.search.call_args.kwargs
     assert 99 in call_kwargs['taxon_id']
+    assert call.kwargs['priority'] == QThread.HighPriority
 
 
 def test_search_children__no_taxon_selected(controller, mock_app):
     """Searching with 'search children' checked but no taxon selected should not raise."""
     assert controller.search.selected_taxon is None
     controller.search.search_children_switch.setChecked(True)
-    controller.search.search()
+    call, _ = _start_search(controller, mock_app)
+    _run_search(call)
+
+
+def test_search__only_latest_results(controller, mock_app):
+    """When searching repeatedly, queued searches are cancelled, and only the latest search
+    publishes results or errors
+    """
+    on_results = MagicMock()
+    on_message = MagicMock()
+    controller.search.on_results.connect(on_results)
+    controller.search.on_message.connect(on_message)
+    _, first = _start_search(controller, mock_app)
+    _, second = _start_search(controller, mock_app)
+
+    mock_app.threadpool.cancel.assert_called_with('taxon_search')
+    first.on_result.emit([_make_taxon(id=1)])
+    first.on_error.emit(RuntimeError('stale'))
+    on_results.assert_not_called()
+    on_message.assert_not_called()
+
+    second.on_result.emit([_make_taxon(id=2)])
+    assert [t.id for t in on_results.call_args.args[0]] == [2]
+
+
+@pytest.mark.parametrize('outcome', ['result', 'error'])
+def test_search__reset_ignores_pending_search(controller, mock_app, outcome):
+    on_results = MagicMock()
+    on_message = MagicMock()
+    controller.search.on_results.connect(on_results)
+    controller.search.on_message.connect(on_message)
+    _, signals = _start_search(controller, mock_app)
+
+    controller.search.reset()
+    if outcome == 'result':
+        signals.on_result.emit([_make_taxon()])
+    else:
+        signals.on_error.emit(RuntimeError('offline'))
+
+    on_results.assert_not_called()
+    on_message.assert_not_called()
+
+
+def test_search__error_shows_message(controller, mock_app):
+    on_message = MagicMock()
+    controller.on_message.connect(on_message)
+    _, signals = _start_search(controller, mock_app)
+
+    signals.on_error.emit(RuntimeError('offline'))
+
+    on_message.assert_called_once_with('Taxon search failed')
+
+
+@pytest.mark.parametrize(
+    'outcome, expect_icon',
+    [('image', True), ('null_image', False), ('error', False)],
+)
+def test_iconic_taxon_button__icon_or_fallback_text(qtbot, outcome, expect_icon):
+    """The iconic taxon icon is loaded asynchronously, with text from the name if it fails"""
+    with patch('naturtag.controllers.taxon_search.fetch_image_async') as mock_fetch:
+        button = IconicTaxonButton(3, 'Aves')
+    qtbot.addWidget(button)
+    on_image = mock_fetch.call_args.args[0]
+    on_error = mock_fetch.call_args.kwargs['on_error']
+
+    if outcome == 'image':
+        image = QImage(10, 10, QImage.Format_RGB32)
+        image.fill(0)
+        on_image(image)
+    elif outcome == 'null_image':
+        on_image(QImage())
+    else:
+        on_error(RuntimeError('offline'))
+
+    assert (not button.icon().isNull()) is expect_icon
+    assert button.text() == ('' if expect_icon else 'Aves')
+    assert button.toolTip() == 'Aves'
 
 
 def test_set_search_results(controller):

@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import QGroupBox, QLabel, QPushButton, QScrollArea, QWidget
 
 from naturtag.constants import SIZE_SM
+from naturtag.controllers import get_app
 from naturtag.widgets import (
     GEOPRIVACY_ICONS,
     QUALITY_GRADE_ICONS,
@@ -144,6 +145,11 @@ class ObservationInfoSection(StylableWidget):
         self.image_window = ObservationImageWindow()
         self.image.on_click.connect(self.image_window.display_observation_fullscreen)
 
+    @property
+    def thumbnail_group(self) -> str:
+        """Thread pool group for additional thumbnails"""
+        return f'images-{id(self)}'
+
     def load(self, obs: Observation):
         """Load default photo + additional thumbnails"""
         if self.selected_observation and obs.id == self.selected_observation.id:
@@ -172,13 +178,14 @@ class ObservationInfoSection(StylableWidget):
         )
         self._update_buttons()
 
-        # Load additional thumbnails
+        # Load additional thumbnails, and drop any queued requests for previous ones
+        get_app().threadpool.cancel(self.thumbnail_group)
         self.thumbnails.clear()
         for i, photo in enumerate(obs.photos[1:11] if obs.photos else []):
             thumb = ObservationPhoto(observation=obs, idx=i + 1, rounded=True)
             thumb.setFixedSize(*SIZE_SM)
             thumb.on_click.connect(self.image_window.display_observation_fullscreen)
-            set_pixmap_async(thumb, photo=photo, size='thumbnail')
+            set_pixmap_async(thumb, photo=photo, size='thumbnail', group=self.thumbnail_group)
             self.thumbnails.addWidget(thumb)
 
         # Load observation details

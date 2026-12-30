@@ -159,7 +159,7 @@ def mock_app(qapp, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _mock_set_pixmap(request):
-    """Prevent sync and async pixmap loading in app tests. Helpers are patched where each caller
+    """Prevent async image loading in app tests. Helpers are patched where each caller
     looks them up. Use ``@pytest.mark.real_pixmap`` to test the actual image helpers.
     """
     if request.node.get_closest_marker('real_pixmap'):
@@ -167,9 +167,8 @@ def _mock_set_pixmap(request):
         return
     with (
         patch('naturtag.widgets.images.set_pixmap_async'),
-        patch('naturtag.widgets.images.set_pixmap'),
-        patch('naturtag.widgets.taxon_images.set_pixmap'),
-        patch('naturtag.widgets.observation_images.set_pixmap'),
+        patch('naturtag.controllers.image_controller.set_pixmap_async'),
+        patch('naturtag.controllers.taxon_search.fetch_image_async'),
         patch('naturtag.controllers.taxon_view.set_pixmap_async'),
         patch('naturtag.controllers.observation_view.set_pixmap_async'),
     ):
@@ -189,6 +188,6 @@ def thread_pool(qtbot):
     pool = ThreadPool()
     qtbot.addWidget(pool.progress)
     yield pool
-    pool.waitForDone(5000)
+    pool.wait_for_done(5000)
     qtbot.wait(10)  # Flush queued signals while pool is still alive
     pool.progress.reset_timer.stop()

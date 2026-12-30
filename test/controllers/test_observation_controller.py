@@ -205,18 +205,6 @@ def test_on_sync_error_received__warm_start_keeps_title(controller, mock_app):
     assert '42' in controller.user_obs_group_box.box.title()
 
 
-def test_on_sync_error_received__cleans_up_progress_bar(controller, mock_app):
-    """on_sync_error_received removes unaccounted progress bar units."""
-    controller._sync_in_progress = True
-    controller.total_results = 100
-    controller.loaded_obs = 10  # 10 obs + 1 reserved slot = 11 advanced; 89 unaccounted
-    mock_app.threadpool.progress = MagicMock()
-
-    controller.on_sync_error_received(RuntimeError('timeout'))
-
-    mock_app.threadpool.progress.remove.assert_called_once_with(89)
-
-
 def test_on_sync_complete(controller, mock_app):
     """After a successful sync (on_complete followed by on_finished), the checkpoint is updated
     and the current page is reloaded
@@ -418,37 +406,45 @@ def test_precache_thumbnails__calls_precache_with_urls(controller, mock_app):
 
 
 def test_precache_thumbnails__pagination(controller, mock_app):
-    """_precache_thumbnails (DB path) yields one page at a time until exhausted."""
+    """_precache_thumbnails (DB path) yields one observation at a time across all DB pages, so
+    cancellation can be checked between observations
+    """
     obs_page1 = [_make_obs(id=i) for i in range(1, 4)]
     obs_page2 = [_make_obs(id=i) for i in range(4, 7)]
     mock_app.client.observations.search_user_db_paginated.return_value = [obs_page1, obs_page2]
 
     pages = list(controller._precache_thumbnails())
 
-    assert sum(len(p) for p in pages) == 6  # Total observations across both pages
-    assert mock_app.img_fetcher.precache_image.call_count == 2  # Once per page
+    assert [[obs.id for obs in page] for page in pages] == [[1], [2], [3], [4], [5], [6]]
+    assert mock_app.img_fetcher.precache_image.call_count == 6
 
 
 def test_start_precache_thumbnails__schedules_worker(controller, mock_app):
-    """_start_precache_thumbnails schedules a low-priority worker when there are URLs."""
+    """_start_precache_thumbnails schedules low-priority work on the background pool, one
+    observation at a time
+    """
     observations = [_make_obs(id=i) for i in range(3)]
-    mock_app.threadpool.schedule.reset_mock()
+    mock_app.threadpool.schedule_paginator.reset_mock()
 
     controller._start_precache_thumbnails(observations)
 
-    mock_app.threadpool.schedule.assert_called_once_with(
-        mock_app.threadpool.schedule.call_args[0][0],
+    mock_app.threadpool.schedule_paginator.assert_called_once_with(
+        controller._precache_observations,
         priority=QThread.LowPriority,
+        background=True,
+        observations=observations,
     )
+    pages = list(controller._precache_observations(observations))
+    assert [[obs.id for obs in page] for page in pages] == [[0], [1], [2]]
 
 
 def test_start_precache_thumbnails__skips_when_no_urls(controller, mock_app):
     """_start_precache_thumbnails skips scheduling when observations have no photos."""
-    mock_app.threadpool.schedule.reset_mock()
+    mock_app.threadpool.schedule_paginator.reset_mock()
 
     controller._start_precache_thumbnails([_make_obs(photos=[], id=1)])
 
-    mock_app.threadpool.schedule.assert_not_called()
+    mock_app.threadpool.schedule_paginator.assert_not_called()
 
 
 @pytest.mark.parametrize('enabled, should_schedule', [(True, True), (False, False)])
@@ -456,15 +452,17 @@ def test_on_sync_page_received__precache_setting(controller, mock_app, enabled, 
     """on_sync_page_received schedules per-page precache only when setting is enabled."""
     mock_app.settings.precache_thumbnails = enabled
     controller.loaded_pages = 1  # Not the first sync page, so no DB reload is needed
-    mock_app.threadpool.schedule.reset_mock()
+    mock_app.threadpool.schedule_paginator.reset_mock()
     observations = [_make_obs(id=i) for i in range(3)]
 
     controller.on_sync_page_received(observations)
 
-    if should_schedule:
-        mock_app.threadpool.schedule.assert_called()
-    else:
-        mock_app.threadpool.schedule.assert_not_called()
+    precache_calls = [
+        c
+        for c in mock_app.threadpool.schedule_paginator.call_args_list
+        if c.args[0] == controller._precache_observations
+    ]
+    assert len(precache_calls) == (1 if should_schedule else 0)
 
 
 def test_precache_thumbnails__in_progress(controller, mock_app):
@@ -477,6 +475,24 @@ def test_precache_thumbnails__in_progress(controller, mock_app):
 
     controller._on_precache_finished()
     assert controller._precache_in_progress is False
+
+
+def test_scheduling__precache_in_background_and_sync_in_foreground(controller, mock_app):
+    """Thumbnail pre-caching runs on the background pool. Sync stays on the interactive pool, but
+    fetches each page in a separate task so it doesn't hold up other interactive work.
+    """
+    mock_app.threadpool.schedule_paginator.reset_mock()
+    controller._sync_in_progress = False
+
+    controller._start_precache_all_thumbnails()
+    controller.start_background_sync()
+
+    precache_call, sync_call = mock_app.threadpool.schedule_paginator.call_args_list
+    assert precache_call.args[0] == controller._precache_thumbnails
+    assert precache_call.kwargs['background'] is True
+    assert sync_call.args[0] == controller._sync_observations
+    assert sync_call.kwargs.get('background', False) is False
+    assert sync_call.kwargs['yield_between_pages'] is True
 
 
 def test_start_precache_when_ready__no_sync(controller, mock_app):

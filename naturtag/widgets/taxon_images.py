@@ -17,7 +17,6 @@ from naturtag.widgets import (
     InfoCard,
     InfoCardList,
     RemoteImageWindow,
-    set_pixmap,
 )
 
 if TYPE_CHECKING:
@@ -39,12 +38,10 @@ class TaxonPhoto(HoverPhoto):
 class TaxonInfoCard(InfoCard):
     """Card containing a taxon thumbnail, name, common name, and rank"""
 
-    def __init__(self, taxon: Taxon, user_observations_count: int = 0, delayed_load: bool = True):
+    def __init__(self, taxon: Taxon, user_observations_count: int = 0):
         super().__init__(card_id=taxon.id)
         self.setFixedHeight(90)
         self.taxon = taxon
-        if not delayed_load:
-            set_pixmap(self.thumbnail, url=taxon.default_photo.thumbnail_url)
 
         # Details
         self.title.setText(f'{taxon.rank.title()}: <i>{taxon.name}</i>')
@@ -115,17 +112,14 @@ class TaxonImageWindow(RemoteImageWindow):
             return
 
         self.taxon = taxon
-        self.selected_photo = taxon.taxon_photos[idx] if taxon.taxon_photos else taxon.default_photo
         self.photos = taxon.taxon_photos
         self.image_paths = [photo.original_url for photo in self.photos]
-        self.set_photo(self.selected_photo)
-        self.showFullScreen()
+        self.open_photo(taxon.taxon_photos[idx] if taxon.taxon_photos else taxon.default_photo)
 
-    def set_photo(self, photo: Photo):
-        set_pixmap(self.image, url=photo.original_url)
+    def photo_caption(self, photo: Photo) -> str:
         attribution = (
             ATTRIBUTION_STRIP_PATTERN.sub('', photo.attribution or '')
             .replace('(c)', '©')
             .replace('CC ', 'CC-')
         )
-        self.image.description = f'{self.taxon.full_name}\n{attribution}'
+        return f'{self.taxon.full_name}\n{attribution}'
