@@ -1,10 +1,17 @@
 """Tests for naturtag.widgets.layouts"""
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QWidget
 from shiboken6 import isValid
 
-from naturtag.widgets.layouts import GroupBoxLayout, HorizontalLayout, VerticalLayout
+from naturtag.widgets.layouts import (
+    CollapsiblePanel,
+    GroupBoxLayout,
+    HorizontalLayout,
+    StylableWidget,
+    VerticalLayout,
+)
 
 
 def _add_nested_items(layout) -> list[QLabel]:
@@ -38,3 +45,17 @@ def test_clear__nested_layouts(qtbot, layout_cls):
     qtbot.waitUntil(lambda: not any(isValid(label) for label in labels), timeout=1000)
     assert layout.count() == 0
     assert parent.findChildren(QLabel) == []
+
+
+@pytest.mark.parametrize('widget_class', [StylableWidget, CollapsiblePanel])
+def test_style_mixin__styled_background(qtbot, widget_class):
+    widget = widget_class()
+    qtbot.addWidget(widget)
+    assert widget.testAttribute(Qt.WA_StyledBackground)
+
+
+def test_style_mixin__positional_parent(qtbot):
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    child = StylableWidget(parent)
+    assert child.parent() is parent

@@ -833,3 +833,16 @@ def test_page_chain__cancel_between_pages(thread_pool, qtbot):
     on_complete.assert_not_called()
     on_finished.assert_called_once()
     assert thread_pool._live_chains == set()
+
+
+def test_progress_bar__opacity_effect_only_while_faded(progress_bar, qtbot):
+    """The opacity effect is only enabled while fading out (or faded out), and while fading in"""
+    assert not progress_bar.op_effect.isEnabled()
+    progress_bar.add(1)
+    assert not progress_bar.op_effect.isEnabled()
+
+    progress_bar.advance(1)
+    assert progress_bar.op_effect.isEnabled()
+
+    progress_bar.add(1)
+    qtbot.waitUntil(lambda: not progress_bar.op_effect.isEnabled(), timeout=2000)

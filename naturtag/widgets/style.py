@@ -2,11 +2,12 @@ from logging import getLogger
 from typing import Union
 
 import qdarktheme
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtCore import QSize
+from PySide6.QtGui import QColor, QIcon, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication
 from qtawesome import icon
 
-from naturtag.constants import QSS_PATH
+from naturtag.constants import QSS_PATH, IconDimensions
 
 CustomPalette = dict[QPalette.ColorRole, Union[str, tuple]]
 
@@ -29,6 +30,9 @@ RED = '#e53935'
 
 logger = getLogger(__name__)
 
+#: Rendered icon pixmaps, keyed by icon name, size, mode, pixel ratio, and color
+_icon_pixmaps: dict[tuple, QPixmap] = {}
+
 
 def fa_icon(icon_name, secondary: bool = False, color=None, **kwargs):
     """Get a FontAwesome icon, using a primary, secondary, or arbitrary color.
@@ -37,15 +41,50 @@ def fa_icon(icon_name, secondary: bool = False, color=None, **kwargs):
     Secondary: palette link color
     color: explicit color; skips palette lookup
     """
-    if color is None:
-        palette = QApplication.instance().palette()
-        color = palette.link().color() if secondary else palette.highlight().color()
+    color = _resolve_color(secondary, color)
     return icon(
         icon_name,
         color=color,
         color_disabled='gray',
         **kwargs,
     )
+
+
+def fa_pixmap(
+    icon_name: str,
+    size: IconDimensions,
+    *,
+    secondary: bool = False,
+    color=None,
+    mode: QIcon.Mode = QIcon.Mode.Normal,
+    dpr: float = 1.0,
+) -> QPixmap:
+    """Get a rendered FontAwesome icon pixmap. Pixmaps are cached, so widgets that show the same
+    icon (or switch back and forth between icons) don't need to render it again.
+
+    Args:
+        icon_name: Icon name
+        size: Icon size in device-independent pixels
+        secondary: Use secondary color instead of primary color (see :py:func:`fa_icon`)
+        color: Explicit color
+        mode: Icon mode (normal, disabled, etc.)
+        dpr: Device pixel ratio of the widget the icon will be shown on
+    """
+    width, height = (size, size) if isinstance(size, int) else size
+    color = QColor(_resolve_color(secondary, color))
+    key = (icon_name, width, height, color.name(QColor.HexArgb), mode, dpr)
+    if (pixmap := _icon_pixmaps.get(key)) is None:
+        pixmap = fa_icon(icon_name, color=color).pixmap(QSize(width, height), dpr, mode)
+        _icon_pixmaps[key] = pixmap
+    return pixmap
+
+
+def _resolve_color(secondary: bool = False, color=None):
+    """Get an explicit color, or the palette color for primary or secondary icons"""
+    if color is not None:
+        return color
+    palette = QApplication.instance().palette()
+    return palette.link().color() if secondary else palette.highlight().color()
 
 
 def set_theme(dark_mode: bool = True):
@@ -58,6 +97,8 @@ def set_theme(dark_mode: bool = True):
         palette = mod_dark_palette(palette)
     else:
         palette = mod_light_palette(palette)
+    # Free icons rendered with the previous theme's colors
+    _icon_pixmaps.clear()
     app.setPalette(palette)
 
     base_stylesheet = qdarktheme.load_stylesheet(theme=theme_str)

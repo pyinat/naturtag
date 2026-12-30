@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import prettyprinter
 import pytest
 from pyinaturalist import Observation, Photo, Taxon
+from PySide6.QtGui import QPixmapCache
 from PySide6.QtWidgets import QMenu, QWidget
 
 from naturtag.app.threadpool import ProgressBar, ThreadPool, WorkerSignals
@@ -173,6 +174,13 @@ def _mock_set_pixmap(request):
         patch('naturtag.controllers.observation_view.set_pixmap_async'),
     ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _clear_pixmap_cache():
+    """Don't share in-memory image cache entries between tests"""
+    yield
+    QPixmapCache.clear()
 
 
 @pytest.fixture

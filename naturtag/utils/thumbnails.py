@@ -3,7 +3,7 @@
 from io import BytesIO, IOBase
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 from PIL import Image
 from PIL.ImageOps import exif_transpose, flip
@@ -36,8 +36,12 @@ def generate_thumbnail(
     """
     logger.debug(f'Thumbnails: Generating {target_size} thumbnail for {path}')
 
-    # Resize if necessary, or just copy the image to the cache if it's already thumbnail size
-    image = _get_orientated_image(path, default_flip=default_flip)
+    # Resize if necessary, or just copy the image to the cache if it's already thumbnail size.
+    # Use a square draft size so the short edge (kept by the square crop) stays sharp.
+    draft_edge = max(target_size)
+    image = _get_orientated_image(
+        path, default_flip=default_flip, draft_size=(draft_edge, draft_edge)
+    )
     image = _crop_square(image)
     if image.size[0] > target_size[0] or image.size[1] > target_size[1]:
         image.thumbnail(target_size)
@@ -50,41 +54,77 @@ def generate_thumbnail(
     return ImageQt(image).copy()
 
 
-def generate_preview(path: PathOrStr) -> 'QImage':
-    """Load a full-size, orientation-corrected preview image (RAW-aware, uncropped)"""
+def generate_preview(path: PathOrStr, max_size: Optional[Dimensions] = None) -> 'QImage':
+    """Load an orientation-corrected preview image (RAW-aware, uncropped)
+
+    Args:
+        path: Image file path
+        max_size: Fit the preview within these dimensions, preserving aspect ratio. Smaller
+            images are not enlarged.
+    """
     from PIL.ImageQt import ImageQt
 
-    image = _get_orientated_image(Path(path))
+    # The image may be rotated after decoding, so request a square draft size that covers both
+    # orientations
+    draft_size = (max(max_size), max(max_size)) if max_size else None
+    image = _get_orientated_image(Path(path), draft_size=draft_size)
+    if max_size:
+        image.thumbnail(max_size)
     return ImageQt(image).copy()
 
 
-def read_qimage(path: PathOrStr) -> 'QImage':
+def read_qimage(path: PathOrStr, max_size: Optional[Dimensions] = None) -> 'QImage':
     """Read a local (non-RAW) image file, with EXIF orientation applied (thread-safe)
 
     Args:
         path: Image file path
+        max_size: Decode at a reduced size that fits within these dimensions, preserving aspect
+            ratio. Smaller images are not enlarged.
 
     Returns:
         The decoded image, or a null QImage if it can't be read
     """
-    from PySide6.QtGui import QImageReader
+    from PySide6.QtCore import QSize, Qt
+    from PySide6.QtGui import QImageIOHandler, QImageReader
 
     reader = QImageReader(str(path))
     reader.setAutoTransform(True)
+    if max_size:
+        # The scaled size applies before the EXIF transform, so fit the stored image into a
+        # rotated box if the transform will rotate it
+        box = QSize(*max_size)
+        if reader.transformation() & QImageIOHandler.TransformationRotate90:
+            box = box.transposed()
+        source_size = reader.size()
+        if source_size.isValid() and (
+            source_size.width() > box.width() or source_size.height() > box.height()
+        ):
+            reader.setScaledSize(source_size.scaled(box, Qt.KeepAspectRatio))
     image = reader.read()
     if image.isNull():
         logger.warning(f'Failed to read image {path}: {reader.errorString()}')
     return image
 
 
-def _get_orientated_image(source, default_flip: bool = True) -> Image.Image:
+def _get_orientated_image(
+    source, default_flip: bool = True, draft_size: Optional[Dimensions] = None
+) -> Image.Image:
     """Load and rotate/transpose image according to EXIF orientation, if any.
     If missing orientation and the image was fetched from iNat, it will be vertically mirrored.
+
+    Args:
+        draft_size: For JPEGs (including JPEG previews embedded in RAW files), decode at a reduced
+            scale where each side is still at least this size
     """
     if isinstance(source, Path) and is_raw_path(source):
         image = _open_raw_image(source)
     else:
         image = Image.open(source)
+
+    if draft_size and image.format == 'JPEG':
+        # Mode None keeps the original mode, which avoids conversion issues with grayscale and
+        # CMYK images
+        image.draft(None, draft_size)
 
     exif = image.getexif()
 

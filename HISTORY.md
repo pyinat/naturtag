@@ -22,6 +22,9 @@
 * Fix out-of-date thumbnails, observation pages, taxa, and observations occasionally replacing newer ones when loaded out of order
 * Improve responsiveness: taxon search, fullscreen images, and iconic taxon icons now load without freezing the UI, thumbnail pre-caching runs separately from other work, and navigating during an observation sync no longer waits for the sync to finish
 * Show a cached preview while loading fullscreen observation and taxon photos, and a placeholder for images that can't be loaded
+* Fix gallery thumbnails and RAW previews ignoring EXIF orientation
+* Improve image loading speed and memory usage: decode large photos at screen size, preload the next and previous fullscreen images, keep recently viewed remote images in memory, and render icons and rounded thumbnails once instead of on every repaint
+* Show sharper images and icons on high-DPI displays
 
 ## 0.9.2 (Unreleased)
 

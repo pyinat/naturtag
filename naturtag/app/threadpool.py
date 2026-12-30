@@ -543,10 +543,13 @@ class ProgressBar(QProgressBar):
 
         self.reset_timer = QTimer()
         self.reset_timer.timeout.connect(self.reset)
+        # The opacity effect makes the bar render offscreen, so it's only enabled while fading
         self.op_effect = QGraphicsOpacityEffect(self)
+        self.op_effect.setEnabled(False)
         self.setGraphicsEffect(self.op_effect)
         self.anim = QPropertyAnimation(self.op_effect, b'opacity')
         self.anim.setEasingCurve(QEasingCurve.InOutCubic)
+        self.anim.finished.connect(self._on_fade_finished)
 
     @Slot(int)
     def add(self, amount: int = 1):
@@ -590,17 +593,23 @@ class ProgressBar(QProgressBar):
 
     def fadeout(self):
         self.anim.stop()
+        self.op_effect.setEnabled(True)
         self.anim.setEndValue(0)
         self.anim.setDuration(2000)
         self.anim.start()
 
     def fadein(self):
-        if self.anim.currentValue() != 1 or self.reset_timer.isActive():
+        if self.op_effect.isEnabled() or self.reset_timer.isActive():
             self.reset_timer.stop()
             self.anim.stop()
             self.anim.setEndValue(1)
             self.anim.setDuration(500)
             self.anim.start()
+
+    def _on_fade_finished(self):
+        """Disable the opacity effect once fully faded in"""
+        if self.anim.endValue() == 1:
+            self.op_effect.setEnabled(False)
 
     # def show(self):
     #     self.reset_timer.stop()

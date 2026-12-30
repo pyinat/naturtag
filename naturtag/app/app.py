@@ -8,7 +8,14 @@ from datetime import datetime
 from logging import getLogger
 
 from PySide6.QtCore import QEvent, QEventLoop, QObject, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import (
+    QDesktopServices,
+    QIcon,
+    QKeySequence,
+    QPixmap,
+    QPixmapCache,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QLineEdit,
@@ -82,6 +89,8 @@ class NaturtagApp(QApplication):
         self.img_fetcher = ImageFetcher(cache_path=self.settings.image_cache_path)
         self.threadpool = ThreadPool(num_workers=self.settings.num_workers)
         self.user_dirs = UserDirs(self.settings)
+        # In-memory cache for remote images (in KB)
+        QPixmapCache.setCacheLimit(64 * 1024)
         install_excepthook()
 
 

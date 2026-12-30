@@ -3,21 +3,41 @@ Includes plain images, cards, scrollable lists, and fullscreen image views.
 """
 
 import itertools
+from collections import OrderedDict
+from dataclasses import dataclass
 from logging import getLogger
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, Optional, TypeAlias, Union
 
 from pyinaturalist import Photo
-from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QImage, QPainter, QPixmap
+from PySide6.QtCore import QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPixmap,
+    QPixmapCache,
+)
 from PySide6.QtWidgets import QLabel, QLayout, QScrollArea, QSizePolicy, QWidget
 from shiboken6 import isValid
 
-from naturtag.constants import SIZE_ICON, SIZE_ICON_SM, SIZE_SM, IconDimensions, IntOrStr, PathOrStr
+from naturtag.constants import (
+    SIZE_ICON,
+    SIZE_ICON_SM,
+    SIZE_SM,
+    Dimensions,
+    IconDimensions,
+    IntOrStr,
+    PathOrStr,
+)
+from naturtag.storage.remote_images import resolve_url
 from naturtag.utils import generate_preview, is_raw_path, read_qimage
 from naturtag.widgets import StylableWidget, VerticalLayout
 from naturtag.widgets.layouts import GridLayout, HorizontalLayout
-from naturtag.widgets.style import fa_icon
+from naturtag.widgets.style import fa_icon, fa_pixmap
 
 if TYPE_CHECKING:
     from naturtag.app.threadpool import WorkerSignals
@@ -79,17 +99,57 @@ def _new_pixmap_request(pixmap_label: QLabel) -> int:
     return request_id
 
 
+def _pixmap_cache_key(
+    photo: Optional[Photo] = None,
+    url: Optional[str] = None,
+    size: Optional[str] = None,
+    **kwargs,
+) -> Optional[str]:
+    """Get the in-memory cache key for a remote image request, or ``None`` for local images.
+    Equivalent requests (e.g. ``photo=`` with ``size=``, or the same URL) get the same key.
+    """
+    if kwargs.get('path'):
+        return None
+    resolved_url = resolve_url(photo, url, size)
+    return f'naturtag:{resolved_url}' if resolved_url else None
+
+
+def get_cached_pixmap(**kwargs) -> Optional[QPixmap]:
+    """Get a remote image from the in-memory pixmap cache, if available (GUI thread only).
+    Takes the same arguments as :py:meth:`.ImageFetcher.get_qimage`.
+    """
+    if not (key := _pixmap_cache_key(**kwargs)):
+        return None
+    pixmap = QPixmapCache.find(key)
+    return pixmap if pixmap and not pixmap.isNull() else None
+
+
+def _cache_pixmap(pixmap: QPixmap, **kwargs):
+    """Add a remote image to the in-memory pixmap cache (GUI thread only)"""
+    if not pixmap.isNull() and (key := _pixmap_cache_key(**kwargs)):
+        QPixmapCache.insert(key, pixmap)
+
+
 def set_pixmap_async(
     pixmap_label: QLabel,
     priority: QThread.Priority = QThread.NormalPriority,
     group: str = 'images',
     **kwargs,
-) -> 'WorkerSignals':
+) -> Optional['WorkerSignals']:
     """Fetch an image from a separate thread, and render it in the main thread when complete.
     If another image is requested for the same label in the meantime, or the label is deleted,
     the result is ignored.
+
+    If the image is already in the in-memory cache, it's applied immediately, and no work is
+    scheduled.
+
+    Returns:
+        Signals for the scheduled work, or ``None`` if the image was already cached
     """
     request_id = _new_pixmap_request(pixmap_label)
+    if (cached := get_cached_pixmap(**kwargs)) is not None:
+        pixmap_label.setPixmap(cached)
+        return None
 
     def is_current() -> bool:
         return (
@@ -97,8 +157,10 @@ def set_pixmap_async(
         )
 
     def on_image(image: QImage):
+        pixmap = QPixmap.fromImage(image)
+        _cache_pixmap(pixmap, **kwargs)
         if is_current():
-            pixmap_label.setPixmap(QPixmap.fromImage(image))
+            pixmap_label.setPixmap(pixmap)
 
     def on_error(exc: Exception):
         if is_current():
@@ -122,32 +184,44 @@ class FAIcon(QLabel):
         super().__init__(parent)
         x = size if isinstance(size, int) else size[0]
         y = size if isinstance(size, int) else size[1]
-        self.icon = fa_icon(icon_str, secondary=secondary, color=color)
+        self.icon_str = icon_str
+        self.secondary = secondary
+        self.color = color
         self.icon_size = QSize(x, y)
-        self.setPixmap(self.icon.pixmap(x, y, mode=QIcon.Mode.Normal))
+        self._primary = False
+        self._mode: Optional[QIcon.Mode] = None
+        self._update_pixmap(primary=False, mode=QIcon.Mode.Normal)
         if align:
             self.setAlignment(align)
 
     def set_enabled(self, enabled: bool = True):
+        mode = QIcon.Mode.Normal if enabled else QIcon.Mode.Disabled
+        self._update_pixmap(self._primary, mode)
+
+    def _update_pixmap(self, primary: bool, mode: QIcon.Mode):
+        """Show the icon in either its own color or the primary color, if it has changed"""
+        if (primary, mode) == (self._primary, self._mode):
+            return
+        self._primary = primary
+        self._mode = mode
         self.setPixmap(
-            self.icon.pixmap(
-                self.icon_size,
-                mode=QIcon.Mode.Normal if enabled else QIcon.Mode.Disabled,
-            ),
+            fa_pixmap(
+                self.icon_str,
+                (self.icon_size.width(), self.icon_size.height()),
+                secondary=False if primary else self.secondary,
+                color=None if primary else self.color,
+                mode=mode,
+                dpr=self.devicePixelRatioF(),
+            )
         )
 
 
 class SwappableIcon(FAIcon):
     """An FAIcon that can switch between secondary (written) and primary (pending) colors."""
 
-    def __init__(self, icon_str: str, **kwargs):
-        super().__init__(icon_str, **kwargs)
-        self._primary_icon = fa_icon(icon_str)
-
     def set_primary(self, primary: bool):
         """Swap between primary (highlight) and secondary (link) color."""
-        target = self._primary_icon if primary else self.icon
-        self.setPixmap(target.pixmap(self.icon_size, mode=QIcon.Mode.Normal))
+        self._update_pixmap(primary, QIcon.Mode.Normal)
 
 
 class IconLabel(QWidget):
@@ -200,12 +274,33 @@ class IconLabelList(QWidget):
         self.grid.clear()
 
 
+def rounded_pixmap(pixmap: QPixmap, radius: float) -> QPixmap:
+    """Get a copy of a pixmap with rounded corners. The radius is in device-independent pixels."""
+    if pixmap.isNull():
+        return pixmap
+    dpr = pixmap.devicePixelRatio()
+    result = QPixmap(pixmap.size())
+    result.setDevicePixelRatio(dpr)
+    result.fill(Qt.transparent)
+
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0, 0, pixmap.width() / dpr, pixmap.height() / dpr), radius, radius)
+    painter = QPainter(result)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setClipPath(path)
+    painter.drawPixmap(0, 0, pixmap)
+    painter.end()
+    return result
+
+
 class PixmapLabel(ClickableMixin, QLabel):
     """A QLabel containing a pixmap that preserves its aspect ratio when resizing, with optional
     description text
     """
 
     on_click = Signal(QLabel)
+    corner_radius = 6
+    _description_font: Optional[QFont] = None
 
     def __init__(
         self,
@@ -247,27 +342,22 @@ class PixmapLabel(ClickableMixin, QLabel):
             return self.height()
 
     def paintEvent(self, event):
-        """Optionally draw rounded corners and/or image description text"""
+        """Optionally draw image description text"""
         super().paintEvent(event)
-        if self.rounded:
-            self._draw_rounded_corners()
         if self.description:
             self._draw_description_text()
 
-    def _draw_rounded_corners(self):
-        if not self._pixmap or self._pixmap.isNull():
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        brush = QBrush(self._pixmap)
-        painter.setBrush(brush)
-        painter.drawRoundedRect(self._pixmap.rect(), 6, 6)
+    @classmethod
+    def description_font(cls) -> QFont:
+        # Created on first use, since fonts require a running application
+        if cls._description_font is None:
+            cls._description_font = QFont()
+            cls._description_font.setPixelSize(16)
+        return cls._description_font
 
     def _draw_description_text(self):
         painter = QPainter(self)
-        font = QFont()
-        font.setPixelSize(16)
-        painter.setFont(font)
+        painter.setFont(self.description_font())
 
         # Get text dimensions
         lines = self.description.split('\n')
@@ -285,22 +375,31 @@ class PixmapLabel(ClickableMixin, QLabel):
     def resizeEvent(self, _):
         if self._pixmap:
             # Use fast scaling during active resize; schedule smooth scaling after resize stops
-            super().setPixmap(
-                self._pixmap.scaled(self.size(), Qt.KeepAspectRatio, Qt.FastTransformation)
-            )
+            super().setPixmap(self.scaledPixmap(Qt.FastTransformation))
             self._smooth_resize_timer.start()
 
     def _apply_smooth_scale(self):
         if self._pixmap:
             super().setPixmap(self.scaledPixmap())
 
-    def scaledPixmap(self) -> QPixmap:
+    def scaledPixmap(self, transform: Optional[Qt.TransformationMode] = None) -> QPixmap:
+        """Get the pixmap to display: scaled to fit the label at the screen's full resolution
+        (if ``scale`` is set), and with rounded corners (if ``rounded`` is set)
+        """
         if self._pixmap is None:
             self._pixmap = QPixmap()
             return self._pixmap
-        elif self._pixmap.isNull() or not self.scale:
+        elif self._pixmap.isNull():
             return self._pixmap
-        return self._pixmap.scaled(self.size(), Qt.KeepAspectRatio, self.xform)
+
+        pixmap = self._pixmap
+        if self.scale:
+            dpr = self.devicePixelRatioF()
+            pixmap = pixmap.scaled(self.size() * dpr, Qt.KeepAspectRatio, transform or self.xform)
+            pixmap.setDevicePixelRatio(dpr)
+        if self.rounded:
+            pixmap = rounded_pixmap(pixmap, self.corner_radius)
+        return pixmap
 
     def sizeHint(self) -> QSize:
         return QSize(self.width(), self.heightForWidth(self.width()))
@@ -489,15 +588,53 @@ class InfoCardList(StylableWidget):
         return False
 
 
-def load_local_image(path: Path) -> QImage:
+def load_local_image(path: Path, max_size: Optional[Dimensions] = None) -> QImage:
     """Decode a local image file for display (thread-safe). RAW files use their embedded preview.
+
+    Args:
+        path: Image file path
+        max_size: Fit the image within these dimensions, without enlarging smaller images
 
     Raises:
         Exception: If the image can't be decoded
     """
     if is_raw_path(path):
-        return generate_preview(path)
-    return read_qimage(path)
+        return generate_preview(path, max_size)
+    return read_qimage(path, max_size)
+
+
+@dataclass(frozen=True)
+class FrameKey:
+    """Identifies a decoded fullscreen image: a version of an image file, at a target size in
+    physical pixels
+    """
+
+    path: Path
+    mtime_ns: int
+    file_size: int
+    target_size: Dimensions
+
+
+def load_local_frame(
+    path: Path, target_size: Dimensions, cached: frozenset[FrameKey] = frozenset()
+) -> tuple[FrameKey, Optional[QImage]]:
+    """Get the current version of an image file, and decode it to fit within the target size
+    (thread-safe).
+
+    Args:
+        path: Image file path
+        target_size: Maximum image size, in physical pixels
+        cached: Frames that are already decoded. If the current version is one of these, it's not
+            decoded again.
+
+    Returns:
+        The frame key, and the decoded image (or ``None`` if it's already cached)
+    """
+    stat = path.stat()
+    key = FrameKey(path, stat.st_mtime_ns, stat.st_size, target_size)
+    if key in cached:
+        return key, None
+    return key, load_local_image(path, target_size)
 
 
 class ImageWindow(StylableWidget):
@@ -511,6 +648,7 @@ class ImageWindow(StylableWidget):
     """
 
     on_remove = Signal(Path)  #: Request for image to be removed from list
+    max_cached_frames = 3  #: Number of decoded images to keep (current, next, and previous)
 
     def __init__(self):
         super().__init__()
@@ -518,6 +656,7 @@ class ImageWindow(StylableWidget):
         self.selected_path = Path('.')
         self.displayed_item: Union[Path, Photo, None] = None
         self._request_id = 0
+        self._frames: OrderedDict[FrameKey, QPixmap] = OrderedDict()
         self.setWindowTitle('Naturtag')
 
         self.image = FullscreenPhoto()
@@ -565,34 +704,114 @@ class ImageWindow(StylableWidget):
         self.select_image_idx(self.wrap_idx(-1))
 
     def set_pixmap_path(self, path: PathOrStr):
-        """Load a local image in a separate thread, and display it if it's still selected"""
-        from naturtag.controllers import get_app
-
+        """Load a local image in a separate thread, and display it if it's still selected.
+        Then preload the next and previous images.
+        """
         path = Path(path)
         self.selected_path = path
         request_id = self.new_request()
+        target_size, dpr = self.target_size()
+        self._load_frame(path, target_size, dpr, request_id)
+        self._preload_neighbors(target_size, dpr)
 
-        def on_image(image: QImage):
-            if not self.is_current(request_id):
+    def target_size(self) -> tuple[Dimensions, float]:
+        """Get the size to decode fullscreen images at (in physical pixels), and the screen's
+        device pixel ratio
+        """
+        screen = self.screen()
+        dpr = screen.devicePixelRatio()
+        size = screen.size()
+        return (round(size.width() * dpr), round(size.height() * dpr)), dpr
+
+    def _load_frame(
+        self,
+        path: Path,
+        target_size: Dimensions,
+        dpr: float,
+        request_id: Optional[int] = None,
+        cached: Optional[frozenset[FrameKey]] = None,
+    ):
+        """Load an image in a separate thread. If it's for the current request, display it;
+        otherwise (``request_id=None``), just preload it into the frame cache.
+        """
+        from naturtag.controllers import get_app
+
+        display = request_id is not None
+
+        def should_display() -> bool:
+            return display and self.is_current(request_id)  # type: ignore[arg-type]
+
+        def on_frame(result: tuple[FrameKey, Optional[QImage]]):
+            if not isValid(self):
                 return
-            if image.isNull():
+            key, image = result
+            if image is None and key not in self._frames:
+                # Removed from the cache since this was requested; decode it again
+                if should_display():
+                    self._load_frame(path, target_size, dpr, request_id, cached=frozenset())
+                return
+
+            pixmap = self._get_frame(key, image, dpr)
+            if not should_display():
+                return
+            if pixmap.isNull():
                 self.show_error(path, str(path))
             else:
-                self.show_image(QPixmap.fromImage(image), path, str(path))
+                self.show_image(pixmap, path, str(path))
 
         def on_error(exc: Exception):
-            if self.is_current(request_id):
+            if should_display():
                 logger.warning(f'Failed to load image: {path}: {exc}')
                 self.show_error(path, str(path))
 
         get_app().threadpool.schedule(
-            load_local_image,
+            load_local_frame,
             path=path,
-            priority=QThread.HighPriority,
+            target_size=target_size,
+            cached=frozenset(self._frames) if cached is None else cached,
+            priority=QThread.HighPriority if display else QThread.LowPriority,
             group=self.group,
-            on_result=on_image,
+            on_result=on_frame,
             on_error=on_error,
         )
+
+    def _get_frame(self, key: FrameKey, image: Optional[QImage], dpr: float) -> QPixmap:
+        """Get a decoded image as a pixmap: from the frame cache if ``image`` is ``None``, or
+        otherwise from a newly decoded image, which is added to the cache. A null image gives a
+        null pixmap.
+        """
+        if image is None:
+            self._frames.move_to_end(key)
+            return self._frames[key]
+        pixmap = QPixmap.fromImage(image)
+        if not pixmap.isNull():
+            pixmap.setDevicePixelRatio(dpr)
+            self._add_frame(key, pixmap)
+        return pixmap
+
+    def _preload_neighbors(self, target_size: Dimensions, dpr: float):
+        """Preload the next and previous images, if they're different from the selected one"""
+        if len(self.image_paths) < 2:
+            return
+        neighbors = dict.fromkeys(
+            [self.image_paths[self.wrap_idx(1)], self.image_paths[self.wrap_idx(-1)]]
+        )
+        for path in neighbors:
+            if path != self.selected_path:
+                self._load_frame(path, target_size, dpr)
+
+    def _add_frame(self, key: FrameKey, pixmap: QPixmap):
+        """Add a decoded image to the frame cache, replacing any other versions or sizes of the
+        same file. Frames decoded for a previous screen size are discarded.
+        """
+        if key.target_size != self.target_size()[0]:
+            return
+        for old_key in [k for k in self._frames if k.path == key.path and k != key]:
+            del self._frames[old_key]
+        self._frames[key] = pixmap
+        self._frames.move_to_end(key)
+        while len(self._frames) > self.max_cached_frames:
+            self._frames.popitem(last=False)
 
     def new_request(self) -> int:
         """Start a new image request, superseding any previous ones and cancelling queued work"""
@@ -643,6 +862,7 @@ class ImageWindow(StylableWidget):
 
     def closeEvent(self, event):
         self.new_request()
+        self._frames.clear()
         super().closeEvent(event)
 
     def remove_image(self):

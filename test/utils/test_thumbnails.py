@@ -243,3 +243,76 @@ def test_read_qimage__invalid_file(tmp_path, qapp):
     path = tmp_path / 'invalid.jpg'
     path.write_bytes(b'not an image')
     assert read_qimage(path).isNull()
+
+
+def _save_image(path: Path, size: tuple[int, int], orientation: int | None = None) -> Path:
+    image = Image.new('RGB', size)
+    exif = image.getexif()
+    if orientation:
+        exif[0x0112] = orientation
+    image.save(path, exif=exif)
+    return path
+
+
+# Each case: stored size, EXIF orientation, max size, expected decoded size
+SIZED_DECODE_CASES = [
+    ((4000, 3000), 1, (800, 450), (600, 450)),
+    ((4000, 3000), 6, (800, 450), (338, 450)),
+    ((3000, 4000), 1, (450, 800), (450, 600)),
+    ((4000, 3000), 6, (450, 800), (450, 600)),
+    ((100, 50), 6, (800, 450), (50, 100)),
+]
+SIZED_DECODE_IDS = ['landscape', 'rotated', 'portrait', 'rotated_to_fit', 'no_enlargement']
+
+
+@pytest.mark.parametrize('ext', ['jpg', 'png'])
+@pytest.mark.parametrize(
+    'stored_size, orientation, max_size, expected_size', SIZED_DECODE_CASES, ids=SIZED_DECODE_IDS
+)
+def test_read_qimage__max_size(
+    tmp_path, qapp, ext, stored_size, orientation, max_size, expected_size
+):
+    """read_qimage() decodes at a reduced size that fits within max_size after EXIF orientation is
+    applied, without enlarging small images
+    """
+    path = _save_image(tmp_path / f'image.{ext}', stored_size, orientation)
+    qimage = read_qimage(path, max_size)
+    width, height = qimage.width(), qimage.height()
+
+    assert width <= max_size[0] and height <= max_size[1]
+    # PNG doesn't store EXIF orientation in a way Qt applies, so only check bounds for PNG
+    if ext == 'jpg':
+        assert abs(width - expected_size[0]) <= 1 and abs(height - expected_size[1]) <= 1
+
+
+@pytest.mark.parametrize(
+    'stored_size, orientation, max_size, expected_size', SIZED_DECODE_CASES, ids=SIZED_DECODE_IDS
+)
+def test_generate_preview__max_size(
+    tmp_path, qapp, stored_size, orientation, max_size, expected_size
+):
+    path = _save_image(tmp_path / 'image.jpg', stored_size, orientation)
+    preview = generate_preview(path, max_size)
+    assert abs(preview.width() - expected_size[0]) <= 1
+    assert abs(preview.height() - expected_size[1]) <= 1
+
+
+@pytest.mark.parametrize(
+    'thumb_data, thumb_format',
+    [
+        (_make_jpeg_bytes((4000, 3000)), 'JPEG'),
+        (np.zeros((3000, 4000, 3), dtype=np.uint8), 'BITMAP'),
+    ],
+)
+def test_generate_preview__max_size__raw(mock_rawpy, qapp, thumb_data, thumb_format):
+    """Both embedded RAW preview formats are fit within max_size"""
+    _setup_rawpy_mock(mock_rawpy, thumb_data, mock_rawpy.ThumbFormat[thumb_format])
+    preview = generate_preview(Path('test.ORF'), (800, 450))
+    assert (preview.width(), preview.height()) == (600, 450)
+
+
+def test_generate_thumbnail__large_jpeg(tmp_path, qapp):
+    """A large JPEG is decoded at a reduced scale, but the square thumbnail is still full size"""
+    path = _save_image(tmp_path / 'image.jpg', (4000, 3000), orientation=6)
+    thumbnail = generate_thumbnail(path, (250, 250))
+    assert (thumbnail.width(), thumbnail.height()) == (250, 250)

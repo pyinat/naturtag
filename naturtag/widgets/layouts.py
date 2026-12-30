@@ -7,7 +7,7 @@ from logging import getLogger
 from typing import TYPE_CHECKING, Callable, Iterator, Optional, TypeAlias
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt
-from PySide6.QtGui import QKeySequence, QPainter, QShortcut
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
@@ -16,8 +16,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QStyle,
-    QStyleOption,
     QVBoxLayout,
     QWidget,
 )
@@ -26,8 +24,10 @@ logger = getLogger(__name__)
 
 if TYPE_CHECKING:
     MIXIN_BASE: TypeAlias = QLayout
+    WIDGET_MIXIN_BASE: TypeAlias = QWidget
 else:
     MIXIN_BASE = object
+    WIDGET_MIXIN_BASE = object
 
 
 def clear_layout(layout: QLayout):
@@ -89,15 +89,12 @@ class ShortcutMixin:
         return shortcut
 
 
-class StyleMixin:
-    def paintEvent(self, event):
-        """Allow custom widgets to be styled with QSS"""
-        super().paintEvent(event)
-        opt = QStyleOption()
-        opt.initFrom(self)
-        painter = QPainter(self)
-        style = self.style()
-        style.drawPrimitive(QStyle.PE_Widget, opt, painter, self)
+class StyleMixin(WIDGET_MIXIN_BASE):
+    """Allow custom widgets to be styled with QSS (backgrounds and borders)"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setAttribute(Qt.WA_StyledBackground, True)
 
 
 class LayoutMixin(GroupMixin, ShortcutMixin, MIXIN_BASE):

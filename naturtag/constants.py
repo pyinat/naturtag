@@ -80,7 +80,7 @@ EXIF_HIDE_PREFIXES = [
     'Exif.OlympusIp.FaceDetectArea',
     'Exif.Photo.MakerNote',
 ]
-EXIF_ORIENTATION_ID = '0x0112'
+EXIF_ORIENTATION_ID = 0x0112
 
 DATE_TAGS = [
     'Exif.Photo.DateTimeOriginal',

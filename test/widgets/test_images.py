@@ -1,23 +1,31 @@
+import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 import shiboken6
 from PIL import Image
+from pyinaturalist import Photo
 from PySide6.QtCore import QSize, Qt, QThread
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import QLabel
 
 from naturtag.widgets.images import (
+    FAIcon,
+    FrameKey,
     ImageWindow,
     InfoCard,
     InfoCardList,
     PixmapLabel,
     SwappableIcon,
     format_int,
+    get_cached_pixmap,
+    load_local_frame,
     load_local_image,
+    rounded_pixmap,
     set_pixmap_async,
 )
+from naturtag.widgets.style import fa_pixmap, set_theme
 from test.conftest import SAMPLE_DATA_DIR, _make_rotated_jpeg
 
 
@@ -210,10 +218,28 @@ def _qimage(width: int, height: int) -> QImage:
     return image
 
 
-def _run_decode(mock_app, idx: int = -1):
-    """Run a scheduled local image decode, like a worker would, and deliver its result"""
-    call = mock_app.threadpool.schedule.call_args_list[idx]
-    mock_app._futures[idx].on_result.emit(call.args[0](path=call.kwargs['path']))
+def _current_request(mock_app) -> tuple:
+    """Get the call and signals for the most recent image request to be displayed (rather than
+    preloaded)
+    """
+    calls = mock_app.threadpool.schedule.call_args_list
+    idx = max(i for i, c in enumerate(calls) if c.kwargs['priority'] == QThread.HighPriority)
+    return calls[idx], mock_app._futures[idx]
+
+
+def _run_decode(mock_app):
+    """Run the current local image decode, like a worker would, and deliver its result"""
+    call, signals = _current_request(mock_app)
+    kwargs = {k: call.kwargs[k] for k in ('path', 'target_size', 'cached')}
+    signals.on_result.emit(call.args[0](**kwargs))
+
+
+def _complete(window, mock_app, image: QImage, signals=None):
+    """Deliver a decoded image for the current request (or other given request signals)"""
+    call, current = _current_request(mock_app)
+    signals = signals or current
+    path = call.kwargs['path'] if signals is current else Path('other')
+    signals.on_result.emit((FrameKey(path, 0, 0, window.target_size()[0]), image))
 
 
 def test_image_window__display_image_fullscreen__exif_orientation(image_window, mock_app, tmp_path):
@@ -254,7 +280,7 @@ def test_image_window__display_image_fullscreen__first_open_shows_placeholder(
     assert not image_window.image._pixmap.isNull()
     assert len(mock_app._futures) == 1
     call = mock_app.threadpool.schedule.call_args
-    assert call.args[0] is load_local_image
+    assert call.args[0] is load_local_frame
     assert call.kwargs['priority'] == QThread.HighPriority
     assert call.kwargs['group'] == image_window.group
 
@@ -263,7 +289,7 @@ def test_image_window__raw_applies_result_on_completion(image_window, mock_app):
     raw_path = SAMPLE_DATA_DIR / 'raw_without_sidecar.ORF'
     image_window.display_image_fullscreen(raw_path, [raw_path])
 
-    mock_app._futures[-1].on_result.emit(_qimage(30, 20))
+    _complete(image_window, mock_app, _qimage(30, 20))
 
     assert image_window.image._pixmap.size() == QSize(30, 20)
     assert image_window.displayed_item == raw_path
@@ -277,9 +303,9 @@ def test_image_window__decode_failure_shows_error_placeholder(image_window, mock
     loading_placeholder = image_window.image._pixmap
 
     if failure == 'null':
-        mock_app._futures[-1].on_result.emit(QImage())
+        _complete(image_window, mock_app, QImage())
     else:
-        mock_app._futures[-1].on_error.emit(OSError('unreadable'))
+        _current_request(mock_app)[1].on_error.emit(OSError('unreadable'))
 
     assert image_window.image._pixmap is not loading_placeholder
     assert not image_window.image._pixmap.isNull()
@@ -293,23 +319,24 @@ def test_image_window__navigation_keeps_previous_until_ready(image_window, mock_
     """
     path_1, path_2, path_3 = Path('1.jpg'), Path('2.jpg'), Path('3.jpg')
     image_window.display_image_fullscreen(path_1, [path_1, path_2, path_3])
-    mock_app._futures[-1].on_result.emit(_qimage(10, 10))
+    _complete(image_window, mock_app, _qimage(10, 10))
 
     image_window.select_next_image()
-    future_2 = mock_app._futures[-1]
+    _, future_2 = _current_request(mock_app)
     image_window.select_next_image()
-    future_3 = mock_app._futures[-1]
     assert image_window.selected_path == path_3
     assert image_window.displayed_item == path_1
     assert image_window.image.description == str(path_1)
     assert image_window.image._pixmap.size() == QSize(10, 10)
 
-    future_2.on_result.emit(_qimage(20, 20))
+    future_2.on_result.emit(
+        (FrameKey(path_2, 0, 0, image_window.target_size()[0]), _qimage(20, 20))
+    )
     future_2.on_error.emit(OSError('stale'))
     assert image_window.displayed_item == path_1
     assert image_window.image._pixmap.size() == QSize(10, 10)
 
-    future_3.on_result.emit(_qimage(30, 30))
+    _complete(image_window, mock_app, _qimage(30, 30))
     assert image_window.displayed_item == path_3
     assert image_window.image.description == str(path_3)
     assert image_window.image._pixmap.size() == QSize(30, 30)
@@ -321,16 +348,18 @@ def test_image_window__stale_result_after_close_and_reopen(image_window, mock_ap
     """
     path = Path('1.jpg')
     image_window.display_image_fullscreen(path, [path])
-    stale_future = mock_app._futures[-1]
+    _, stale_future = _current_request(mock_app)
 
     image_window.close()
     mock_app.threadpool.cancel.assert_called_with(image_window.group)
     image_window.display_image_fullscreen(path, [path])
-    stale_future.on_result.emit(_qimage(30, 20))
+    stale_future.on_result.emit(
+        (FrameKey(path, 1, 1, image_window.target_size()[0]), _qimage(30, 20))
+    )
 
     assert image_window.displayed_item is None
 
-    mock_app._futures[-1].on_result.emit(_qimage(40, 20))
+    _complete(image_window, mock_app, _qimage(40, 20))
     assert image_window.image._pixmap.size() == QSize(40, 20)
 
 
@@ -347,13 +376,13 @@ def test_image_window__remove_image(image_window, mock_app):
     image_window.remove_image()
     on_remove.assert_not_called()
 
-    mock_app._futures[-1].on_result.emit(_qimage(10, 10))
+    _complete(image_window, mock_app, _qimage(10, 10))
     image_window.select_next_image()
     # Path 2 selected, but path 1 still displayed
     image_window.remove_image()
     on_remove.assert_not_called()
 
-    mock_app._futures[-1].on_result.emit(_qimage(10, 10))
+    _complete(image_window, mock_app, _qimage(10, 10))
     image_window.remove_image()
     on_remove.assert_called_once_with(path_2)
     assert image_window.image_paths == [path_1, path_3]
@@ -534,3 +563,253 @@ def test_set_pixmap_async__deleted_label(qtbot, mock_app):
 
     signals.on_result.emit(QImage(20, 10, QImage.Format_RGB32))
     signals.on_error.emit(RuntimeError('failed'))
+
+
+# --- Painting ---
+
+
+@pytest.mark.parametrize('dpr', [1.0, 2.0])
+def test_rounded_pixmap(qapp, dpr):
+    """Rounded corners are transparent, and size and pixel ratio are preserved"""
+    pixmap = QPixmap(100, 60)
+    pixmap.fill(Qt.red)
+    pixmap.setDevicePixelRatio(dpr)
+
+    result = rounded_pixmap(pixmap, 6)
+
+    assert result.size() == QSize(100, 60)
+    assert result.devicePixelRatio() == dpr
+    image = result.toImage()
+    assert image.pixelColor(0, 0).alpha() == 0
+    assert image.pixelColor(50, 30).alpha() == 255
+
+
+@pytest.mark.parametrize('fast', [True, False], ids=['fast', 'smooth'])
+@pytest.mark.parametrize('rounded', [False, True])
+def test_pixmap_label__scaled_at_2x(qtbot, fast, rounded):
+    """Scaled pixmaps keep full physical resolution on a 2x screen, and the label's logical size"""
+    label = PixmapLabel(pixmap=QPixmap(400, 400), rounded=rounded)
+    qtbot.addWidget(label)
+    label.resize(100, 50)
+
+    with patch.object(PixmapLabel, 'devicePixelRatioF', return_value=2.0):
+        scaled = label.scaledPixmap(Qt.FastTransformation if fast else None)
+
+    assert scaled.size() == QSize(100, 100)
+    assert scaled.devicePixelRatio() == 2.0
+    assert scaled.deviceIndependentSize().toSize() == QSize(50, 50)
+
+
+def test_pixmap_label__rounded_without_scaling(qtbot):
+    label = PixmapLabel(pixmap=QPixmap(80, 80), rounded=True, scale=False)
+    qtbot.addWidget(label)
+    assert label.pixmap().toImage().pixelColor(0, 0).alpha() == 0
+
+
+def test_fa_pixmap__cached(qapp):
+    first = fa_pixmap('fa5s.check', 20)
+    assert fa_pixmap('fa5s.check', (20, 20)) is first
+    assert fa_pixmap('fa5s.check', 20, secondary=True) is not first
+    assert fa_pixmap('fa5s.check', 20, mode=QIcon.Mode.Disabled) is not first
+
+
+def test_fa_pixmap__device_pixel_ratio(qapp):
+    pixmap = fa_pixmap('fa5s.check', 20, dpr=2.0)
+    assert pixmap.size() == QSize(40, 40)
+    assert pixmap.devicePixelRatio() == 2.0
+    assert fa_pixmap('fa5s.check', 20, dpr=1.0).size() == QSize(20, 20)
+
+
+def test_set_theme__clears_icon_pixmaps(qapp):
+    first = fa_pixmap('fa5s.check', 20)
+    set_theme(dark_mode=True)
+    assert fa_pixmap('fa5s.check', 20) is not first
+
+
+def test_fa_icon__set_enabled__skips_unchanged(qtbot, mock_app):
+    icon = FAIcon('fa5s.check')
+    qtbot.addWidget(icon)
+    with patch.object(icon, 'setPixmap') as mock_set_pixmap:
+        icon.set_enabled(True)
+        mock_set_pixmap.assert_not_called()
+        icon.set_enabled(False)
+        icon.set_enabled(False)
+        mock_set_pixmap.assert_called_once()
+
+
+# --- In-memory pixmap cache ---
+
+
+PHOTO_1 = Photo(id=1, url='https://static.inaturalist.org/photos/1/square.jpg')
+PHOTO_2 = Photo(id=2, url='https://static.inaturalist.org/photos/2/square.jpg')
+
+
+@pytest.mark.real_pixmap
+@pytest.mark.parametrize(
+    'first_request, second_request, expect_hit',
+    [
+        ({'photo': PHOTO_1, 'size': 'medium'}, {'photo': PHOTO_1, 'size': 'medium'}, True),
+        ({'photo': PHOTO_1, 'size': 'medium'}, {'url': PHOTO_1.url_size('medium')}, True),
+        ({'photo': PHOTO_1, 'size': 'medium'}, {'photo': PHOTO_2, 'size': 'medium'}, False),
+        ({'photo': PHOTO_1, 'size': 'medium'}, {'photo': PHOTO_1, 'size': 'square'}, False),
+    ],
+    ids=['same_request', 'equivalent_url', 'different_photo', 'different_size'],
+)
+def test_set_pixmap_async__memory_cache(qtbot, mock_app, first_request, second_request, expect_hit):
+    """A cached image is applied immediately without scheduling work, and different photos or
+    sizes don't share cache entries
+    """
+    first_label, second_label = PixmapLabel(), PixmapLabel()
+    qtbot.addWidget(first_label)
+    qtbot.addWidget(second_label)
+    mock_app._futures.clear()
+    set_pixmap_async(first_label, **first_request)
+    mock_app._futures[-1].on_result.emit(_qimage(20, 10))
+
+    signals = set_pixmap_async(second_label, **second_request)
+
+    assert (signals is None) is expect_hit
+    assert len(mock_app._futures) == (1 if expect_hit else 2)
+    assert (second_label._pixmap.size() == QSize(20, 10)) is expect_hit
+
+
+@pytest.mark.real_pixmap
+def test_set_pixmap_async__cache_hit_supersedes_pending_request(qtbot, mock_app):
+    label, other_label = PixmapLabel(), PixmapLabel()
+    qtbot.addWidget(label)
+    qtbot.addWidget(other_label)
+    mock_app._futures.clear()
+    set_pixmap_async(other_label, url='https://example.com/cached.jpg')
+    mock_app._futures[-1].on_result.emit(_qimage(20, 10))
+
+    set_pixmap_async(label, url='https://example.com/slow.jpg')
+    slow_request = mock_app._futures[-1]
+    set_pixmap_async(label, url='https://example.com/cached.jpg')
+    slow_request.on_result.emit(_qimage(30, 30))
+
+    assert label._pixmap.size() == QSize(20, 10)
+
+
+@pytest.mark.real_pixmap
+def test_set_pixmap_async__invalid_image_not_cached(qtbot, mock_app):
+    label = PixmapLabel()
+    qtbot.addWidget(label)
+    mock_app._futures.clear()
+    set_pixmap_async(label, url='https://example.com/invalid.jpg')
+    mock_app._futures[-1].on_result.emit(QImage())
+
+    assert get_cached_pixmap(url='https://example.com/invalid.jpg') is None
+    assert set_pixmap_async(label, url='https://example.com/invalid.jpg') is not None
+
+
+# --- Fullscreen frame cache ---
+
+
+def _write_image(path: Path, size: tuple[int, int] = (40, 30)) -> Path:
+    Image.new('RGB', size).save(path)
+    return path
+
+
+def _run_all_decodes(mock_app, start: int = 0):
+    """Run all scheduled frame decodes from the given index, like workers would"""
+    calls = mock_app.threadpool.schedule.call_args_list
+    for call, signals in list(zip(calls, mock_app._futures, strict=False))[start:]:
+        kwargs = {k: call.kwargs[k] for k in ('path', 'target_size', 'cached')}
+        signals.on_result.emit(call.args[0](**kwargs))
+
+
+def test_image_window__preloads_neighbors(image_window, mock_app, tmp_path):
+    """The next and previous images are preloaded at low priority, and then displayed from the
+    cache without decoding them again
+    """
+    paths = [_write_image(tmp_path / f'{i}.jpg') for i in range(4)]
+    image_window.display_image_fullscreen(paths[0], paths)
+
+    calls = mock_app.threadpool.schedule.call_args_list
+    assert [c.kwargs['path'] for c in calls] == [paths[0], paths[1], paths[3]]
+    assert [c.kwargs['priority'] for c in calls] == [
+        QThread.HighPriority,
+        QThread.LowPriority,
+        QThread.LowPriority,
+    ]
+    _run_all_decodes(mock_app)
+    assert len(image_window._frames) == 3
+
+    with patch('naturtag.widgets.images.load_local_image') as mock_load:
+        image_window.select_next_image()
+        _run_decode(mock_app)
+    mock_load.assert_not_called()
+    assert image_window.displayed_item == paths[1]
+    assert image_window.image._pixmap.size() == QSize(40, 30)
+
+
+@pytest.mark.parametrize('n_paths, expected_preloads', [(1, 0), (2, 1), (3, 2)])
+def test_image_window__preloads_distinct_neighbors(
+    image_window, mock_app, n_paths, expected_preloads
+):
+    paths = [Path(f'{i}.jpg') for i in range(n_paths)]
+    image_window.display_image_fullscreen(paths[0], paths)
+    assert len(mock_app._futures) == 1 + expected_preloads
+
+
+def test_image_window__frame_cache_eviction(image_window, mock_app, tmp_path):
+    """Only the most recently used frames are kept"""
+    paths = [_write_image(tmp_path / f'{i}.jpg') for i in range(5)]
+    image_window.image_paths = paths
+    for path in paths:
+        image_window.set_pixmap_path(path)
+        _run_decode(mock_app)
+
+    assert [key.path for key in image_window._frames] == paths[-3:]
+
+
+def test_image_window__file_replaced(image_window, mock_app, tmp_path):
+    """If an image file changes, it's decoded again, and the old frame is discarded"""
+    path = _write_image(tmp_path / 'image.jpg', (40, 30))
+    image_window.display_image_fullscreen(path, [path])
+    _run_decode(mock_app)
+
+    _write_image(path, (60, 20))
+    os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns + 1_000_000))
+    image_window.set_pixmap_path(path)
+    _run_decode(mock_app)
+
+    assert image_window.image._pixmap.size() == QSize(60, 20)
+    assert len(image_window._frames) == 1
+
+
+def test_image_window__screen_change(image_window, mock_app, tmp_path):
+    """Frames decoded for a different screen size are discarded"""
+    path = _write_image(tmp_path / 'image.jpg')
+    image_window.display_image_fullscreen(path, [path])
+    with patch.object(ImageWindow, 'target_size', return_value=((10, 10), 1.0)):
+        _run_decode(mock_app)
+
+    assert image_window.displayed_item == path
+    assert len(image_window._frames) == 0
+
+
+def test_image_window__evicted_frame_decoded_again(image_window, mock_app, tmp_path):
+    """If a cached frame is evicted before a request for it completes, it's decoded again"""
+    path = _write_image(tmp_path / 'image.jpg')
+    image_window.display_image_fullscreen(path, [path])
+    _run_decode(mock_app)
+    image_window.set_pixmap_path(path)
+    image_window._frames.clear()
+
+    _run_decode(mock_app)
+    assert image_window.displayed_item == path
+    assert len(mock_app._futures) == 3
+    _run_decode(mock_app)
+    assert len(image_window._frames) == 1
+
+
+def test_image_window__close_cancels_preloads(image_window, mock_app, tmp_path):
+    paths = [_write_image(tmp_path / f'{i}.jpg') for i in range(3)]
+    image_window.display_image_fullscreen(paths[0], paths)
+    mock_app.threadpool.cancel.reset_mock()
+
+    image_window.close()
+
+    mock_app.threadpool.cancel.assert_called_once_with(image_window.group)
+    assert len(image_window._frames) == 0
