@@ -174,14 +174,25 @@ class ImageGallery(BaseController):
             card.set_pending_icons(pending)
 
     def dragEnterEvent(self, event):
-        event.acceptProposedAction()
+        """Accept only drags that contain URLs (files or directories)"""
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
     def dragMoveEvent(self, event):
-        event.acceptProposedAction()
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
     def dropEvent(self, event: QDropEvent):
+        urls = event.mimeData().urls()
+        if not urls:
+            event.ignore()
+            return
         event.acceptProposedAction()
-        self.load_images(event.mimeData().text().splitlines())
+        self.load_images([Path(url.toLocalFile()) for url in urls if url.isLocalFile()])
 
     @Slot(str)
     def remove_image(self, image_path: Path):
@@ -379,8 +390,7 @@ class MetaThumbnail(HoverMixin, PixmapLabel):
         """Generate a photo thumbnail and read its metadata from a separate thread, and render it
         in the main thread when complete
         """
-        future = threadpool.schedule(self.get_pixmap_meta, path=path)
-        future.on_result.connect(self.set_pixmap_meta)
+        threadpool.schedule(self.get_pixmap_meta, path=path, on_result=self.set_pixmap_meta)
 
     def set_pixmap_meta(self, image_meta: tuple[QImage | None, DerivedMetadata, str | None]):
         if not isValid(self):

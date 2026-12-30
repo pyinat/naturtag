@@ -1,12 +1,18 @@
 """Tests for MainWindow."""
 
 import sys
+import threading
+import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QWindow
+from PySide6.QtWidgets import QLineEdit, QMessageBox, QWidget
 
-from naturtag.app.app import MainWindow, install_excepthook, main
+from naturtag.app.app import MainWindow, install_excepthook, main, wait_for_expose
+from naturtag.app.controls import UserDirs
 from naturtag.controllers import ObservationController
 from naturtag.storage import Settings
 
@@ -197,3 +203,236 @@ def test_excepthook__passthrough_for_keyboard_interrupt():
     hook(KeyboardInterrupt, exc, None)
 
     mock_default.assert_called_once_with(KeyboardInterrupt, exc, None)
+
+
+# --- Settings ---
+
+
+def test_show_settings__reloads_in_place(window, mock_app):
+    """show_settings() keeps the same Settings object, and picks up changes made on disk"""
+    settings = mock_app.settings
+    on_disk = Settings(path=settings.path)
+    on_disk.username = 'changed_on_disk'
+    on_disk.write()
+
+    window.show_settings()
+
+    assert mock_app.settings is settings
+    assert settings.username == 'changed_on_disk'
+    window.settings_menu.hide()
+
+
+def test_show_settings__already_open(window, mock_app):
+    """Showing settings while already open keeps the same editor and unsaved values"""
+    mock_app.settings.write()
+    window.show_settings()
+    settings_menu = window.settings_menu
+    username_input = settings_menu.findChildren(QLineEdit)[0]
+    username_input.setText('unsaved_user')
+
+    window.show_settings()
+
+    assert window.settings_menu is settings_menu
+    assert username_input.text() == 'unsaved_user'
+    assert mock_app.settings.username == 'unsaved_user'
+    settings_menu.hide()
+
+
+@pytest.fixture
+def user_dirs(qapp, tmp_path):
+    settings = Settings(path=tmp_path / 'settings.yml')
+    settings.favorite_image_dirs = [tmp_path / 'fav']
+    settings.recent_image_dirs = [tmp_path / 'recent']
+    settings.write()
+    return UserDirs(Settings.read(settings.path))
+
+
+def _count_writes(settings: Settings):
+    """Count settings writes, while still writing to disk"""
+    return patch.object(Settings, 'write', autospec=True, side_effect=Settings.write)
+
+
+def _assert_dirs(user_dirs: UserDirs, favorites: list[Path], recent: list[Path]):
+    """Check menus, settings in memory, and settings on disk"""
+    settings = user_dirs.settings
+    assert list(user_dirs.favorite_dirs) == favorites
+    assert set(user_dirs.recent_dirs) == set(recent)
+    assert settings.favorite_image_dirs == favorites
+    assert settings.recent_image_dirs == recent
+    assert settings.path is not None
+    on_disk = Settings.read(settings.path)
+    assert on_disk.favorite_image_dirs == favorites
+    assert on_disk.recent_image_dirs == recent
+
+
+def test_user_dirs__init_does_not_write(qapp, tmp_path):
+    settings = Settings(path=tmp_path / 'settings.yml')
+    settings.recent_image_dirs = [tmp_path / 'a', tmp_path / 'b']
+    with _count_writes(settings) as mock_write:
+        UserDirs(settings)
+    mock_write.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    'method, arg, expected_favorites, expected_recent',
+    [
+        ('add_favorite_dir', 'new', ['fav', 'new'], ['recent']),
+        ('add_recent_dir', 'new', ['fav'], ['new', 'recent']),
+        ('remove_favorite_dir', 'fav', [], ['recent']),
+        ('remove_recent_dir', 'recent', ['fav'], []),
+    ],
+)
+def test_user_dirs__standalone_changes(
+    user_dirs, tmp_path, method, arg, expected_favorites, expected_recent
+):
+    """Each standalone directory change is written to disk once"""
+    with _count_writes(user_dirs.settings) as mock_write:
+        getattr(user_dirs, method)(tmp_path / arg)
+
+    assert mock_write.call_count == 1
+    _assert_dirs(
+        user_dirs,
+        [tmp_path / d for d in expected_favorites],
+        [tmp_path / d for d in expected_recent],
+    )
+
+
+def test_user_dirs__add_recent_dirs(user_dirs, tmp_path):
+    """A batch of recent directories is written to disk once"""
+    paths = [tmp_path / 'a', tmp_path / 'b']
+    with _count_writes(user_dirs.settings) as mock_write:
+        user_dirs.add_recent_dirs(paths)
+
+    assert mock_write.call_count == 1
+    assert set(Settings.read(user_dirs.settings.path).recent_image_dirs) == {
+        tmp_path / 'a',
+        tmp_path / 'b',
+        tmp_path / 'recent',
+    }
+
+
+@pytest.mark.parametrize(
+    'method, image_dir, expected_favorites, expected_recent',
+    [
+        ('open_or_add_favorite_dir', 'recent', ['fav', 'recent'], []),
+        ('open_or_remove_favorite_dir', 'fav', [], ['fav', 'recent']),
+    ],
+    ids=['recent_to_favorite', 'favorite_to_recent'],
+)
+def test_user_dirs__ctrl_click_move(
+    user_dirs, tmp_path, method, image_dir, expected_favorites, expected_recent
+):
+    """Ctrl-clicking moves a directory between Recent and Favorites, with one write"""
+    on_dir_open = MagicMock()
+    user_dirs.on_dir_open.connect(on_dir_open)
+    with (
+        patch(
+            'naturtag.app.controls.QApplication.keyboardModifiers', return_value=Qt.ControlModifier
+        ),
+        _count_writes(user_dirs.settings) as mock_write,
+    ):
+        getattr(user_dirs, method)(tmp_path / image_dir)
+
+    on_dir_open.assert_not_called()
+    assert mock_write.call_count == 1
+    _assert_dirs(
+        user_dirs,
+        [tmp_path / d for d in expected_favorites],
+        [tmp_path / d for d in expected_recent],
+    )
+
+
+# --- Window lifecycle ---
+
+
+def test_close_event__closes_other_windows(window, qtbot):
+    """Closing the main window also closes other open top-level windows"""
+    other_window = QWidget()
+    qtbot.addWidget(other_window)
+    other_window.show()
+
+    with patch.object(Settings, 'write'):
+        window.closeEvent(None)
+
+    assert not other_window.isVisible()
+
+
+def test_excepthook__reentrant():
+    """An exception raised while the error dialog is open is logged without another dialog"""
+    install_excepthook()
+    hook = sys.excepthook
+    dialogs_shown = []
+
+    def exec_dialog():
+        dialogs_shown.append(True)
+        # Simulate an exception raised from an event handler while the dialog is open
+        try:
+            raise RuntimeError('nested')
+        except RuntimeError:
+            hook(*sys.exc_info())
+
+    with (
+        patch('naturtag.app.app.logger') as mock_logger,
+        patch('naturtag.app.app.QMessageBox') as mock_msgbox,
+    ):
+        mock_msgbox.return_value.exec.side_effect = exec_dialog
+        try:
+            raise RuntimeError('outer')
+        except RuntimeError:
+            hook(*sys.exc_info())
+        # After the dialog is closed, a new exception shows a new dialog
+        try:
+            raise RuntimeError('later')
+        except RuntimeError:
+            hook(*sys.exc_info())
+
+    assert len(dialogs_shown) == 2
+    assert mock_logger.critical.call_count == 4
+
+
+def test_excepthook__worker_thread():
+    """An exception from a non-main thread is only logged"""
+    install_excepthook()
+    hook = sys.excepthook
+
+    def raise_in_thread():
+        try:
+            raise RuntimeError('in thread')
+        except RuntimeError:
+            hook(*sys.exc_info())
+
+    with (
+        patch('naturtag.app.app.logger') as mock_logger,
+        patch('naturtag.app.app.QMessageBox') as mock_msgbox,
+    ):
+        thread = threading.Thread(target=raise_in_thread)
+        thread.start()
+        thread.join()
+
+    mock_logger.critical.assert_called_once()
+    mock_msgbox.assert_not_called()
+
+
+def test_wait_for_expose__already_exposed(qtbot):
+    """wait_for_expose() returns immediately if the window is already exposed"""
+    widget = QWidget()
+    qtbot.addWidget(widget)
+    widget.show()
+
+    with (
+        patch.object(QWindow, 'isExposed', return_value=True),
+        patch('naturtag.app.app.QEventLoop') as mock_loop,
+    ):
+        wait_for_expose(widget, timeout_ms=5000)
+    mock_loop.assert_not_called()
+
+
+def test_wait_for_expose__timeout(qtbot):
+    """wait_for_expose() returns after the timeout if no expose event arrives"""
+    widget = QWidget()
+    qtbot.addWidget(widget)
+    widget.show()
+    with patch.object(QWindow, 'isExposed', return_value=False):
+        start = time.monotonic()
+        wait_for_expose(widget, timeout_ms=50)
+    assert time.monotonic() - start < 2

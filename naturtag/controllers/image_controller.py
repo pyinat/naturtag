@@ -108,14 +108,17 @@ class ImageController(BaseController):
             )[0]
 
         for image_path in image_paths:
-            future = self.app.threadpool.schedule(tag_image, image_path=image_path)
-            future.on_result.connect(self.update_metadata)
+            self.app.threadpool.schedule(
+                tag_image, image_path=image_path, on_result=self.update_metadata
+            )
         self.info(f'{len(image_paths)} images tagged with metadata for {selected_id}')
 
     @Slot(DerivedMetadata)
     def update_metadata(self, metadata: Optional[DerivedMetadata]):
-        if metadata and metadata.image_path:
-            image = self.gallery.images[metadata.image_path]
+        if not (metadata and metadata.image_path):
+            return
+        # The image may have been removed from the gallery while it was being tagged
+        if image := self.gallery.images.get(metadata.image_path):
             image.update_metadata(metadata)
 
     def refresh(self):
@@ -127,10 +130,10 @@ class ImageController(BaseController):
 
         self.info(f'Refreshing tags for {len(images)} images')
         for image in images:
-            future = self.app.threadpool.schedule(
+            self.app.threadpool.schedule(
                 partial(_refresh_tags, image.metadata, self.app.client, self.app.settings),
+                on_result=self.update_metadata,
             )
-            future.on_result.connect(self.update_metadata)
 
     def clear(self):
         """Clear all images and input"""
@@ -168,11 +171,11 @@ class ImageController(BaseController):
 
         app = get_app()
         logger.info(f'Loading taxon {taxon_id}')
-        future = app.threadpool.schedule(
+        app.threadpool.schedule(
             lambda: app.client.taxa(taxon_id, locale=app.settings.locale),
             priority=QThread.HighPriority,
+            on_result=self.select_taxon,
         )
-        future.on_result.connect(self.select_taxon)
 
     def select_observation_by_id(self, observation_id: int):
         """Load an observation by ID (pasted or directly entered)"""
@@ -181,11 +184,11 @@ class ImageController(BaseController):
 
         app = get_app()
         logger.info(f'Loading observation {observation_id}')
-        future = app.threadpool.schedule(
+        app.threadpool.schedule(
             lambda: app.client.observations(observation_id, taxonomy=True),
             priority=QThread.HighPriority,
+            on_result=self.select_observation,
         )
-        future.on_result.connect(self.select_observation)
 
     @property
     def has_selection(self) -> bool:

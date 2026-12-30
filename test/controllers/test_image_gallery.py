@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QMimeData, QObject, Qt, QUrl, Signal
 
 from naturtag.controllers.image_gallery import (
     ImageGallery,
@@ -157,28 +157,57 @@ def test_select_image(gallery, image_files):
     mock_display.assert_called_once_with(image_files[0], list(gallery.images.keys()))
 
 
+def _url_mime_data(paths: list[Path]) -> QMimeData:
+    mime_data = QMimeData()
+    mime_data.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+    return mime_data
+
+
+def _text_mime_data(paths: list[Path]) -> QMimeData:
+    mime_data = QMimeData()
+    mime_data.setText('\n'.join(str(p) for p in paths))
+    return mime_data
+
+
+@pytest.mark.parametrize('handler', ['dragEnterEvent', 'dragMoveEvent'])
 @pytest.mark.parametrize(
-    'handler',
-    ['dragEnterEvent', 'dragMoveEvent'],
-    ids=['drag_enter', 'drag_move'],
+    'make_mime_data, expected_accepted',
+    [(_url_mime_data, True), (_text_mime_data, False)],
+    ids=['urls', 'text_only'],
 )
-def test_drag_event_accepted(gallery, handler):
-    """Drag enter and move events accept the proposed action."""
+def test_drag_event(gallery, image_files, handler, make_mime_data, expected_accepted):
+    """Drag enter and move events accept only drags containing URLs"""
     event = MagicMock()
+    event.mimeData.return_value = make_mime_data(image_files)
     getattr(gallery, handler)(event)
-    event.acceptProposedAction.assert_called_once()
+    assert event.acceptProposedAction.called is expected_accepted
+    assert event.ignore.called is not expected_accepted
 
 
 def test_drop_event(gallery, image_files):
-    """dropEvent loads images from the dropped mime data."""
+    """dropEvent loads local files from dropped URLs, and skips non-local URLs"""
+    mime_data = _url_mime_data(image_files)
+    mime_data.setUrls(mime_data.urls() + [QUrl('https://example.com/photo4.jpg')])
     event = MagicMock()
-    event.mimeData.return_value.text.return_value = '\n'.join(str(p) for p in image_files)
+    event.mimeData.return_value = mime_data
 
     with patch.object(ThumbnailCard, 'load_image_async'):
         gallery.dropEvent(event)
 
     event.acceptProposedAction.assert_called_once()
-    assert len(gallery.images) == 3
+    assert sorted(gallery.images) == sorted(image_files)
+
+
+def test_drop_event__text_only(gallery, image_files):
+    """dropEvent ignores drags with only plain text paths"""
+    event = MagicMock()
+    event.mimeData.return_value = _text_mime_data(image_files)
+
+    with patch.object(ThumbnailCard, 'load_image_async'):
+        gallery.dropEvent(event)
+
+    event.ignore.assert_called_once()
+    assert gallery.images == {}
 
 
 class _PendingSignalEmitter(QObject):

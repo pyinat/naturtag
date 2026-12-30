@@ -190,3 +190,29 @@ def test_resize__narrow(taxon_tabs):
 
     for i in range(taxon_tabs.count()):
         assert taxon_tabs.tabText(i) == ''
+
+
+@pytest.mark.parametrize('all_ranks', [False, True])
+def test_search__reset_ranks(controller, mock_app, all_ranks):
+    """After resetting ranks, the same rank lists are updated in place, and selecting a min/max
+    rank still clears the exact rank (and vice versa)
+    """
+    search = controller.search
+    exact_rank, min_rank = search.exact_rank, search.min_rank
+    exact_rank.dropdown.setCurrentIndex(2)
+    mock_app.settings.all_ranks = all_ranks
+
+    with patch('naturtag.controllers.taxon_search.get_app', return_value=mock_app):
+        search.reset_ranks()
+
+    assert search.exact_rank is exact_rank
+    assert exact_rank.dropdown.currentIndex() == 0
+    assert (exact_rank.dropdown.count() > 20) is all_ranks
+
+    exact_rank.dropdown.setCurrentIndex(2)
+    min_rank.dropdown.activated.emit(1)
+    assert exact_rank.dropdown.currentIndex() == 0
+
+    min_rank.dropdown.setCurrentIndex(2)
+    exact_rank.dropdown.activated.emit(1)
+    assert min_rank.dropdown.currentIndex() == 0

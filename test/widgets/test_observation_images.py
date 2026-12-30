@@ -113,7 +113,7 @@ def test_obs_info_card__on_click(obs_card, qtbot):
 @pytest.fixture
 def obs_list(qtbot):
     lst = ObservationList()
-    qtbot.addWidget(lst)
+    qtbot.addWidget(lst.scroller)  # The list is owned by its scroll area
     return lst
 
 

@@ -18,6 +18,7 @@ from test.conftest import SAMPLE_DATA_DIR
     [
         ('file:///home/user/img.jpg', '/home/user/img.jpg'),
         ('file:///home/user', '/home/user'),
+        ('file:///home/user/My+Photos/img.jpg', '/home/user/My+Photos/img.jpg'),
         ('/home/user/img.jpg', '/home/user/img.jpg'),
     ],
 )
@@ -30,12 +31,17 @@ def test_uri_to_path__posix(input, expected):
     'input, expected',
     [
         (
-            'file:///C:/My%20Pictures/My+Observations/img.jpg',
+            'file:///C:/My%20Pictures/My%20Observations/img.jpg',
             'C:\\My Pictures\\My Observations\\img.jpg',
         ),
         (
-            'file:///C:/My%20Pictures/My+Observations',
+            'file:///C:/My%20Pictures/My%20Observations',
             'C:\\My Pictures\\My Observations',
+        ),
+        # '+' is a literal character in file URIs (RFC 8089), not an encoded space
+        (
+            'file:///C:/My%20Pictures/My+Observations/img.jpg',
+            'C:\\My Pictures\\My+Observations\\img.jpg',
         ),
         ('C:\\My Pictures\\My Observations\\img.jpg', 'C:\\My Pictures\\My Observations\\img.jpg'),
     ],

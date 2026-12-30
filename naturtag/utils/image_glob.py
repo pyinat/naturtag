@@ -6,7 +6,7 @@ from itertools import chain
 from logging import getLogger
 from pathlib import Path, PosixPath, PureWindowsPath
 from typing import Iterator
-from urllib.parse import unquote_plus, urlparse
+from urllib.parse import unquote, urlparse
 
 from pyinaturalist import Iterable
 
@@ -144,7 +144,7 @@ def uri_to_path(path_or_uri) -> Path:
         path = path_or_uri
     elif str(path_or_uri).startswith('file://'):
         parsed = urlparse(str(path_or_uri))
-        path = Path(unquote_plus(parsed.path or parsed.netloc))
+        path = Path(unquote(parsed.path or parsed.netloc))
     else:
         path = Path(path_or_uri)
 

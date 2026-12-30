@@ -112,11 +112,11 @@ class ObservationController(BaseController):
             return
 
         logger.info(f'Loading observation {observation_id}')
-        future = self.app.threadpool.schedule(
+        self.app.threadpool.schedule(
             lambda: self.app.client.observations(observation_id, taxonomy=True, ident_taxa=True),
             priority=QThread.HighPriority,
+            on_result=self.display_observation,
         )
-        future.on_result.connect(self.display_observation)
 
     def load_observations_from_db(self):
         """Read the current page of observations from the local DB and display them"""
@@ -126,22 +126,25 @@ class ObservationController(BaseController):
             self.display_user_observations(cached)
             return
         logger.debug(f'Loading observations from DB (page {self.page})')
-        future = self.app.threadpool.schedule(self._get_db_page, priority=QThread.NormalPriority)
-        future.on_result.connect(self.on_db_page_loaded)
+        self.app.threadpool.schedule(
+            self._get_db_page,
+            priority=QThread.NormalPriority,
+            on_result=self.on_db_page_loaded,
+        )
 
     def start_background_sync(self):
         """Kick off a background worker to fetch all new/updated observations from the API"""
         self._sync_in_progress = True
         logger.info('Starting background observation sync')
-        future = self.app.threadpool.schedule_paginator(
+        self.app.threadpool.schedule_paginator(
             self._sync_observations,
             priority=QThread.LowPriority,
             total_results=self.total_results or None,
+            on_result=self.on_sync_page_received,
+            on_finished=self.on_sync_complete_common,
+            on_complete=self.on_sync_complete_success,
+            on_error=self.on_sync_error_received,
         )
-        future.on_result.connect(self.on_sync_page_received)
-        future.on_finished.connect(self.on_sync_complete_common)
-        future.on_complete.connect(self.on_sync_complete_success)
-        future.on_error.connect(self.on_sync_error_received)
 
     def next_page(self):
         if self.page < min(self.total_pages, self.loaded_pages):
@@ -185,12 +188,12 @@ class ObservationController(BaseController):
         self._precache_in_progress = True
         total = self.total_results or self.app.client.observations.count_db()
         logger.info(f'Starting thumbnail pre-cache for {total} observations')
-        future = self.app.threadpool.schedule_paginator(
+        self.app.threadpool.schedule_paginator(
             self._precache_thumbnails,
             priority=QThread.LowPriority,
             total_results=total or None,
+            on_finished=self._on_precache_finished,
         )
-        future.on_finished.connect(self._on_precache_finished)
 
     def start_precache_when_ready(self):
         """Start thumbnail pre-caching, or defer until sync completes if one is in progress."""

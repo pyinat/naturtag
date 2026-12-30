@@ -4,6 +4,7 @@ from typing import Iterable, Optional
 from pyinaturalist import Taxon, TaxonCount, TaxonCounts
 from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import QTabWidget, QWidget
+from shiboken6 import isValid
 
 from naturtag.constants import MAX_DISPLAY_OBSERVED
 from naturtag.controllers import (
@@ -80,12 +81,12 @@ class TaxonController(BaseController):
         client = self.app.client
         if self.tabs._init_complete:
             self.app.threadpool.cancel(group='taxonomy')
-        future = self.app.threadpool.schedule(
+        self.app.threadpool.schedule(
             lambda: client.taxa(taxon_id, locale=self.app.settings.locale),
             priority=QThread.HighPriority,
             group='taxonomy',
+            on_result=self.display_taxon,
         )
-        future.on_result.connect(self.display_taxon)
 
     @Slot(Taxon)
     def display_taxon(self, taxon: Taxon, notify: bool = True):
@@ -179,17 +180,20 @@ class TaxonTabs(QTabWidget):
                 display_ids, locale=app.settings.locale, accept_partial=True
             ).all()
 
-        future = app.threadpool.schedule(
-            get_recent_taxa, priority=QThread.LowPriority, group='taxonomy'
+        app.threadpool.schedule(
+            get_recent_taxa,
+            priority=QThread.LowPriority,
+            group='taxonomy',
+            on_result=self.display_recent,
+            on_finished=lambda: self._on_init_task_finished('recent') if isValid(self) else None,
         )
-        future.on_result.connect(self.display_recent)
-        future.on_finished.connect(lambda: self._on_init_task_finished('recent'))
-
-        future = app.threadpool.schedule(
-            self.get_user_observed_taxa, priority=QThread.LowPriority, group='taxonomy'
+        app.threadpool.schedule(
+            self.get_user_observed_taxa,
+            priority=QThread.LowPriority,
+            group='taxonomy',
+            on_result=self.display_observed,
+            on_finished=lambda: self._on_init_task_finished('observed') if isValid(self) else None,
         )
-        future.on_result.connect(self.display_observed)
-        future.on_finished.connect(lambda: self._on_init_task_finished('observed'))
 
     @Slot(str)
     def _on_init_task_finished(self, task_name: str):

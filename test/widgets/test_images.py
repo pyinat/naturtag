@@ -47,7 +47,9 @@ def image_window(qtbot, mock_app):
 @pytest.fixture
 def info_card_list(qtbot):
     card_list = InfoCardList()
-    qtbot.addWidget(card_list)
+    # The list is owned by its scroll area, so register the scroll area instead. Otherwise
+    # deleting the list could also free the scroll area, which would delete the list again.
+    qtbot.addWidget(card_list.scroller)
     return card_list
 
 

@@ -51,18 +51,18 @@ def set_pixmap_async(
     from naturtag.controllers import get_app
 
     app = get_app()
-    future = app.threadpool.schedule(
-        app.img_fetcher.get_qimage,
-        priority=priority,
-        group='images',
-        **kwargs,
-    )
 
     def _set_pixmap(image):
         if isValid(pixmap_label):
             pixmap_label.setPixmap(QPixmap.fromImage(image))
 
-    future.on_result.connect(_set_pixmap)
+    app.threadpool.schedule(
+        app.img_fetcher.get_qimage,
+        priority=priority,
+        group='images',
+        on_result=_set_pixmap,
+        **kwargs,
+    )
 
 
 def set_pixmap(pixmap_label: QLabel, *args, **kwargs):
@@ -196,7 +196,7 @@ class PixmapLabel(ClickableMixin, QLabel):
         self.rounded = rounded
         self.scale = scale
         self.xform = Qt.SmoothTransformation if resample else Qt.FastTransformation
-        self._smooth_resize_timer = QTimer()
+        self._smooth_resize_timer = QTimer(self)
         self._smooth_resize_timer.setSingleShot(True)
         self._smooth_resize_timer.setInterval(50)
         self._smooth_resize_timer.timeout.connect(self._apply_smooth_scale)
@@ -531,15 +531,14 @@ class ImageWindow(StylableWidget):
         from naturtag.controllers import get_app
 
         app = get_app()
-        future = app.threadpool.schedule(self._get_raw_preview, path=path)
 
         def _apply(pixmap: QPixmap):
-            if isValid(self.image) and self.selected_path == path:
+            if isValid(self) and isValid(self.image) and self.selected_path == path:
                 if pixmap.isNull():
                     pixmap = self._make_placeholder(self.size())
                 self.image.setPixmap(pixmap)
 
-        future.on_result.connect(_apply)
+        app.threadpool.schedule(self._get_raw_preview, path=path, on_result=_apply)
 
     @staticmethod
     def _get_raw_preview(path: Path) -> QPixmap:

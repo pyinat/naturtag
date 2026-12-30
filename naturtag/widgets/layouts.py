@@ -30,6 +30,17 @@ else:
     MIXIN_BASE = object
 
 
+def clear_layout(layout: QLayout):
+    """Remove and delete all widgets and child layouts from a layout, recursively"""
+    for i in reversed(range(layout.count())):
+        item = layout.takeAt(i)
+        if widget := item.widget():
+            widget.deleteLater()
+        elif child_layout := item.layout():
+            clear_layout(child_layout)
+            child_layout.deleteLater()
+
+
 class GroupBoxLayout(QVBoxLayout):
     """GroupBox with a default layout"""
 
@@ -41,10 +52,7 @@ class GroupBoxLayout(QVBoxLayout):
         self.box.setTitle(title)
 
     def clear(self):
-        for i in reversed(range(self.count())):
-            child = self.takeAt(i)
-            if child.widget():
-                child.widget().deleteLater()
+        clear_layout(self)
 
 
 class GroupMixin(MIXIN_BASE):
@@ -96,10 +104,7 @@ class LayoutMixin(GroupMixin, ShortcutMixin, MIXIN_BASE):
     """Layout mixin with some extra convenience methods"""
 
     def clear(self):
-        for i in reversed(range(self.count())):
-            child = self.takeAt(i)
-            if child.widget():
-                child.widget().deleteLater()
+        clear_layout(self)
 
     @property
     def widgets(self) -> Iterator[QWidget]:

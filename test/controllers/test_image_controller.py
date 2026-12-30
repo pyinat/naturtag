@@ -249,3 +249,14 @@ def test_selection_changed_signal__clear_emits_empty_frozenset(controller):
 
     handler.assert_called_once()
     assert handler.call_args[0][0] == frozenset()
+
+
+def test_update_metadata__removed_image(controller):
+    """A tagging result for an image that was removed from the gallery is ignored"""
+    remaining = MagicMock()
+    controller.gallery.images = {'/tmp/remaining.jpg': remaining}
+    metadata = MagicMock(image_path='/tmp/removed.jpg')
+
+    controller.update_metadata(metadata)
+
+    remaining.update_metadata.assert_not_called()

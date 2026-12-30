@@ -62,10 +62,16 @@ def _make_obs(**kwargs) -> Observation:
 
 
 def _make_schedule_side_effect(futures: list[WorkerSignals]):
-    """Create a side_effect for threadpool.schedule that returns real WorkerSignals."""
+    """Create a side_effect for threadpool.schedule that returns real WorkerSignals, with any
+    handlers passed to the scheduler connected. Emitting a signal from the test then runs its
+    handlers, like a finished worker.
+    """
 
     def side_effect(*args, **kwargs):
         signals = WorkerSignals()
+        for name in ('on_result', 'on_error', 'on_complete', 'on_finished'):
+            if (handler := kwargs.get(name)) is not None:
+                getattr(signals, name).connect(handler)
         futures.append(signals)
         return signals
 

@@ -107,7 +107,7 @@ def user_taxa():
 @pytest.fixture
 def taxon_list(qtbot, user_taxa):
     lst = TaxonList(user_taxa=user_taxa)
-    qtbot.addWidget(lst)
+    qtbot.addWidget(lst.scroller)  # The list is owned by its scroll area
     return lst
 
 

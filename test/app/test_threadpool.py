@@ -1,6 +1,8 @@
 """Tests for naturtag.app.threadpool"""
 
+import gc
 import threading
+import weakref
 from unittest.mock import MagicMock
 
 import pytest
@@ -278,15 +280,12 @@ def test_schedule__group_tracks_worker(thread_pool):
     event.set()
 
 
-# ⚠️ These tests occasionally segfault, particularly in CI
-# @pytest.mark.xfail(strict=False)
-@pytest.mark.skip
 def test_schedule__group_worker_removed_on_completion(thread_pool, qtbot):
-    signals = thread_pool.schedule(lambda: 1, group='g1')
-    qtbot.waitSignal(signals.on_finished, timeout=3000)
-    qtbot.wait(10)
-    # The removal lambda is queued cross-thread; wait for it to execute
-    qtbot.waitUntil(lambda: len(thread_pool._group_workers['g1']) == 0, timeout=3000)
+    on_finished = MagicMock()
+    thread_pool.schedule(lambda: 1, group='g1', on_finished=on_finished)
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+    qtbot.waitUntil(lambda: 'g1' not in thread_pool._group_workers, timeout=3000)
+    assert thread_pool._live_workers == set()
 
 
 def _pages():
@@ -313,12 +312,12 @@ def test_schedule_paginator__results_emitted(thread_pool, qtbot):
     # If on_complete fired, pages were emitted successfully
 
 
-@pytest.mark.skip
 def test_schedule_paginator__group_removed_on_complete(thread_pool, qtbot):
-    signals = thread_pool.schedule_paginator(_pages, group='pg')
-    qtbot.waitSignal(signals.on_finished, timeout=3000)
-    qtbot.wait(10)
-    qtbot.waitUntil(lambda: len(thread_pool._group_workers['pg']) == 0, timeout=3000)
+    on_finished = MagicMock()
+    thread_pool.schedule_paginator(_pages, group='pg', on_finished=on_finished)
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+    qtbot.waitUntil(lambda: 'pg' not in thread_pool._group_workers, timeout=3000)
+    assert thread_pool._live_workers == set()
 
 
 def test_cancel(thread_pool):
@@ -382,3 +381,235 @@ def test_cancel__group_does_not_affect_other_groups(thread_pool):
 def test_cancel__nonexistent_group(thread_pool):
     # Should be a no-op, no error
     thread_pool.cancel(group='does_not_exist')
+
+
+# --- Signal delivery ---
+
+
+def _raise():
+    raise ValueError('boom')
+
+
+def _empty_pages():
+    yield from []
+
+
+class _Recorder:
+    """Records each handler call with its args and the thread it was called from"""
+
+    def __init__(self):
+        self.calls: list[tuple[str, tuple, threading.Thread]] = []
+
+    def handler(self, name: str):
+        def _handler(*args):
+            self.calls.append((name, args, threading.current_thread()))
+
+        return _handler
+
+    def handlers(self, *names: str) -> dict:
+        return {name: self.handler(name) for name in names}
+
+    @property
+    def names(self) -> list[str]:
+        return [name for name, _, _ in self.calls]
+
+
+@pytest.mark.parametrize(
+    'method, callback, handler_names, expected_names',
+    [
+        ('schedule', lambda: 42, ('on_result', 'on_finished'), ['on_result', 'on_finished']),
+        ('schedule', _raise, ('on_error', 'on_finished'), ['on_error', 'on_finished']),
+        (
+            'schedule_paginator',
+            _empty_pages,
+            ('on_result', 'on_complete', 'on_finished'),
+            ['on_complete', 'on_finished'],
+        ),
+    ],
+    ids=['success', 'error', 'empty_pagination'],
+)
+def test_schedule__finished_before_return(
+    thread_pool, qtbot, monkeypatch, method, callback, handler_names, expected_names
+):
+    """Handlers passed to the scheduler receive signals from a worker that finishes before the
+    scheduling method returns
+    """
+
+    # Run the worker synchronously from start(), so it finishes before schedule() returns.
+    # The start gate normally holds a worker until start() returns, so open it first.
+    def start(worker, priority=0):
+        worker.start_gate.set()
+        worker.run()
+
+    monkeypatch.setattr(thread_pool, 'start', start)
+    recorder = _Recorder()
+
+    getattr(thread_pool, method)(callback, **recorder.handlers(*handler_names))
+    qtbot.wait(10)
+
+    assert recorder.names == expected_names
+    assert all(thread is threading.main_thread() for _, _, thread in recorder.calls)
+    assert thread_pool._live_workers == set()
+
+
+@pytest.mark.parametrize(
+    'method, callback, handler_names, expected_names',
+    [
+        ('schedule', lambda: 42, ('on_result', 'on_finished'), ['on_result', 'on_finished']),
+        ('schedule', _raise, ('on_error', 'on_finished'), ['on_error', 'on_finished']),
+        (
+            'schedule_paginator',
+            _pages,
+            ('on_result', 'on_complete', 'on_finished'),
+            ['on_result', 'on_result', 'on_complete', 'on_finished'],
+        ),
+    ],
+    ids=['success', 'error', 'pagination'],
+)
+def test_schedule__fast_job(thread_pool, qtbot, method, callback, handler_names, expected_names):
+    """A real fast job (without a gate) delivers each signal exactly once, on the GUI thread"""
+    recorder = _Recorder()
+    for _ in range(20):
+        getattr(thread_pool, method)(callback, **recorder.handlers(*handler_names))
+
+    qtbot.waitUntil(lambda: recorder.names.count('on_finished') == 20, timeout=3000)
+    qtbot.wait(10)
+    for name in set(expected_names):
+        assert recorder.names.count(name) == expected_names.count(name) * 20
+    assert all(thread is threading.main_thread() for _, _, thread in recorder.calls)
+
+
+# --- Worker lifetime ---
+
+
+class _Payload:
+    pass
+
+
+def _collect(qtbot):
+    """Process queued signals and deferred deletes (via the event loop), then collect garbage"""
+    for _ in range(3):
+        qtbot.wait(10)
+        gc.collect()
+
+
+def _wait_collected(qtbot, refs: list[weakref.ref], timeout: int = 2000):
+    """Wait until all referenced objects are collected. A pool thread deletes a finished runnable
+    shortly after waitForDone() may return, which releases the pool's reference to it.
+    """
+
+    def all_collected() -> bool:
+        _collect(qtbot)
+        return all(ref() is None for ref in refs)
+
+    qtbot.waitUntil(all_collected, timeout=timeout)
+
+
+def _schedule_with_payload(pool, callback_factory, **kwargs) -> tuple[weakref.ref, weakref.ref]:
+    """Schedule a job whose callback holds a payload, and return weak refs to both"""
+    payload = _Payload()
+    before = set(pool._live_workers)
+    pool.schedule(callback_factory(payload), **kwargs)
+    (worker,) = pool._live_workers - before
+    return weakref.ref(worker), weakref.ref(payload)
+
+
+def _block_pool(pool) -> threading.Event:
+    """Occupy the pool's only thread until the returned event is set"""
+    pool.setMaxThreadCount(1)
+    ready, gate = threading.Event(), threading.Event()
+
+    def block():
+        ready.set()
+        gate.wait(timeout=5)
+
+    pool.schedule(block)
+    assert ready.wait(timeout=2)
+    return gate
+
+
+def _returns(payload):
+    return lambda: payload
+
+
+def _raises(payload):
+    def callback():
+        assert payload
+        raise ValueError('boom')
+
+    return callback
+
+
+@pytest.mark.parametrize('callback_factory', [_returns, _raises], ids=['success', 'error'])
+def test_worker_lifetime__finished(thread_pool, qtbot, monkeypatch, callback_factory):
+    """Workers and their payloads are collected after they finish"""
+    # Captured log records would keep error tracebacks (and their frames) alive
+    monkeypatch.setattr('naturtag.app.threadpool.logger', MagicMock())
+    refs = [_schedule_with_payload(thread_pool, callback_factory) for _ in range(5)]
+    assert thread_pool.waitForDone(3000)
+
+    _wait_collected(qtbot, [ref for pair in refs for ref in pair])
+    assert thread_pool._live_workers == set()
+
+
+def test_worker_lifetime__instant_jobs(thread_pool, qtbot):
+    """Jobs that may finish before start() returns are also collected"""
+    refs = [_schedule_with_payload(thread_pool, _returns) for _ in range(100)]
+    assert thread_pool.waitForDone(3000)
+
+    _wait_collected(qtbot, [ref for pair in refs for ref in pair])
+    assert thread_pool._live_workers == set()
+
+
+@pytest.mark.parametrize('group', ['cancel_me', None], ids=['group', 'global'])
+def test_worker_lifetime__cancelled(thread_pool, qtbot, group):
+    """Queued workers and their payloads are collected after group or global cancellation"""
+    gate = _block_pool(thread_pool)
+    on_result = MagicMock()
+    refs = [
+        _schedule_with_payload(thread_pool, _returns, group='cancel_me', on_result=on_result)
+        for _ in range(5)
+    ]
+
+    thread_pool.cancel(group=group)
+    gate.set()
+    assert thread_pool.waitForDone(3000)
+
+    _wait_collected(qtbot, [ref for pair in refs for ref in pair])
+    on_result.assert_not_called()
+    assert thread_pool._live_workers == set()
+    assert thread_pool._group_workers == {}
+
+
+def test_worker_lifetime__running_job_kept_until_complete(thread_pool, qtbot):
+    """A running job survives global cancellation until its final signal is delivered"""
+    thread_pool.setMaxThreadCount(1)
+    started, gate = threading.Event(), threading.Event()
+    on_result, on_finished = MagicMock(), MagicMock()
+
+    def callback_factory(payload):
+        def callback():
+            started.set()
+            gate.wait(timeout=5)
+            return 'done'
+
+        callback.payload = payload  # type: ignore[attr-defined]
+        return callback
+
+    worker_ref, payload_ref = _schedule_with_payload(
+        thread_pool, callback_factory, on_result=on_result, on_finished=on_finished
+    )
+    assert started.wait(timeout=2)
+
+    thread_pool.cancel()
+    _collect(qtbot)
+    assert worker_ref() is not None
+    assert payload_ref() is not None
+
+    gate.set()
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+    assert thread_pool.waitForDone(3000)
+
+    _wait_collected(qtbot, [worker_ref, payload_ref])
+    on_result.assert_called_once_with('done')
+    on_finished.assert_called_once()

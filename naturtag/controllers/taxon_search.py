@@ -47,7 +47,13 @@ class TaxonSearch(CollapsiblePanel):
 
         # Rank inputs
         self.ranks = self.add_group('Rank', self.content_layout, width=CONTENT_WIDTH)
-        self.reset_ranks()
+        all_ranks = get_app().settings.all_ranks
+        self.exact_rank = RankList('Exact', 'fa5s.equals', all_ranks=all_ranks)
+        self.min_rank = RankList('Minimum', 'fa5s.greater-than-equal', all_ranks=all_ranks)
+        self.max_rank = RankList('Maximum', 'fa5s.less-than-equal', all_ranks=all_ranks)
+        self.ranks.addLayout(self.exact_rank)
+        self.ranks.addLayout(self.min_rank)
+        self.ranks.addLayout(self.max_rank)
 
         # Clear exact rank after selecting min or max, and vice versa
         self.min_rank.dropdown.activated.connect(self.exact_rank.reset)
@@ -115,14 +121,11 @@ class TaxonSearch(CollapsiblePanel):
         self.on_reset.emit()
 
     def reset_ranks(self):
-        settings = get_app().settings
-        self.exact_rank = RankList('Exact', 'fa5s.equals', all_ranks=settings.all_ranks)
-        self.min_rank = RankList('Minimum', 'fa5s.greater-than-equal', all_ranks=settings.all_ranks)
-        self.max_rank = RankList('Maximum', 'fa5s.less-than-equal', all_ranks=settings.all_ranks)
-        self.ranks.clear()
-        self.ranks.addLayout(self.exact_rank)
-        self.ranks.addLayout(self.min_rank)
-        self.ranks.addLayout(self.max_rank)
+        """Reset rank selections, and update available ranks from settings"""
+        all_ranks = get_app().settings.all_ranks
+        for rank_list in (self.exact_rank, self.min_rank, self.max_rank):
+            rank_list.set_ranks(all_ranks)
+            rank_list.reset()
 
     @Slot(Taxon)
     def set_taxon(self, taxon: Taxon):
@@ -195,12 +198,17 @@ class RankList(HorizontalLayout):
         self.addWidget(QLabel(label))
         self.addStretch()
 
-        ranks = RANKS if all_ranks else COMMON_RANKS
         self.dropdown = QComboBox()
+        self.set_ranks(all_ranks)
+        self.addWidget(self.dropdown)
+
+    def set_ranks(self, all_ranks: bool = False):
+        """Replace dropdown items with either all ranks or only common ranks"""
+        ranks = RANKS if all_ranks else COMMON_RANKS
+        self.dropdown.clear()
         # Workaround for miscalculated padding in pyqtdarktheme
         #   (which appears to a add a check icon to the left, but doesn't account for its width)
         self.dropdown.addItems([''] + [f'{r}   ' for r in ranks[::-1]])
-        self.addWidget(self.dropdown)
 
     def reset(self):
         self.dropdown.setCurrentIndex(0)
