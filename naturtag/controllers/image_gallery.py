@@ -1,28 +1,51 @@
 # TODO: Placeholder "spinner" for loading images
+import itertools
 import re
 import webbrowser
+from functools import partial
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Iterable, Optional
+from time import monotonic
+from typing import Any, Callable, Iterable, Literal, Optional
 
+from attr import define, field, frozen
 from PySide6.QtCore import (
-    QEasingCurve,
-    QParallelAnimationGroup,
-    QPropertyAnimation,
+    QAbstractListModel,
+    QModelIndex,
+    QObject,
+    QPersistentModelIndex,
+    QPoint,
+    QRect,
+    QRectF,
+    QSize,
     Qt,
+    QTimer,
     QUrl,
     Signal,
     Slot,
 )
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QDropEvent, QImage, QPainter, QPixmap
+from PySide6.QtGui import (
+    QAction,
+    QDesktopServices,
+    QDropEvent,
+    QFont,
+    QHelpEvent,
+    QIcon,
+    QImage,
+    QPainter,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QFileDialog,
-    QGraphicsColorizeEffect,
-    QGraphicsOpacityEffect,
     QLabel,
+    QListView,
     QMenu,
-    QScrollArea,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QToolTip,
     QWidget,
 )
 from shiboken6 import isValid
@@ -31,23 +54,716 @@ from naturtag.constants import IMAGE_FILETYPES, RAW_FILETYPES, SIZE_DEFAULT, Dim
 from naturtag.controllers import BaseController
 from naturtag.metadata import DerivedMetadata
 from naturtag.utils import generate_thumbnail, get_valid_image_paths
-from naturtag.widgets import (
-    FAIcon,
-    FlowLayout,
-    HorizontalLayout,
-    HoverMixin,
-    ImageWindow,
-    PixmapLabel,
-    StylableWidget,
-    SwappableIcon,
-    VerticalLayout,
+from naturtag.utils.tasks import task_group
+from naturtag.widgets import ImageWindow, VerticalLayout
+from naturtag.widgets.images import fill_rounded, rounded_pixmap
+from naturtag.widgets.item_views import ROOT_INDEX
+from naturtag.widgets.style import (
+    CARD_RADIUS,
+    DARK_SHADE_COLOR,
+    PLACEHOLDER_COLOR,
+    RED,
+    SHADE_COLOR,
+    fa_icon,
+    fa_pixmap,
 )
-from naturtag.widgets.style import RED, fa_icon
-
-if TYPE_CHECKING:
-    from naturtag.app.threadpool import ThreadPool
 
 logger = getLogger(__name__)
+
+#: Metadata types shown as icons on each thumbnail, in display order, with their icons
+METADATA_ICONS = {
+    'taxon': 'mdi.bird',
+    'observation': 'fa6s.binoculars',
+    'geo': 'mdi.map-marker',
+    'tags': 'fa6s.tags',
+    'sidecar': 'mdi.xml',
+}
+PENDING_TOOLTIP = 'Pending tags: click Run (Ctrl+R) to apply'
+PULSE_DURATION_MS = 1000
+
+# Custom item data roles
+PathRole = Qt.UserRole + 1  #: Image path
+MetadataRole = Qt.UserRole + 2  #: DerivedMetadata, if loaded
+FlagsRole = Qt.UserRole + 3  #: Available metadata types (frozenset of METADATA_ICONS keys)
+ErrorRole = Qt.UserRole + 4  #: Error message, if the image couldn't be loaded
+PendingRole = Qt.UserRole + 5  #: Pending metadata types not yet written to this image
+PulseRole = Qt.UserRole + 6  #: Progress (0-1) of the 'updated' highlight, if active
+
+# Thumbnail card layout
+CELL_MARGIN = 6
+LABEL_HEIGHT = 44
+META_ICON_SIZE = 20  #: Size of each metadata icon
+META_ICON_SPACING = 6  #: Space between metadata icons
+META_ICON_PADDING = 3  #: Padding around metadata icons, within their background
+
+#: Type of metadata read or write for a gallery row
+OperationKind = Literal['load', 'tag', 'refresh']
+
+
+@frozen
+class MetadataState:
+    """Metadata for an image, plus values derived from it for display. These are computed in a
+    worker thread, so painting and tooltips don't need to do any file I/O.
+    """
+
+    metadata: DerivedMetadata
+    flags: frozenset[str]
+    summary: str
+
+    @classmethod
+    def from_metadata(cls, metadata: DerivedMetadata) -> 'MetadataState':
+        available = {
+            'taxon': metadata.has_taxon,
+            'observation': metadata.has_observation,
+            'geo': metadata.has_coordinates,
+            'tags': metadata.has_any_tags,
+            'sidecar': metadata.has_sidecar,
+        }
+        return cls(
+            metadata=metadata,
+            flags=frozenset(k for k, v in available.items() if v),
+            summary=metadata.summary,
+        )
+
+
+def load_thumbnail_meta(
+    path: Path, size: Dimensions = SIZE_DEFAULT
+) -> tuple[Optional[QImage], MetadataState, Optional[str]]:
+    """Generate a thumbnail and read metadata for an image (thread-safe)
+
+    Returns:
+        Thumbnail (or ``None`` on error), metadata, and error message (if any)
+    """
+    error = None
+    try:
+        image: Optional[QImage] = generate_thumbnail(path, size)
+    except Exception as e:
+        logger.warning(f'Error generating thumbnail for {path}:', exc_info=True)
+        image = None
+        error = str(e)
+    return image, MetadataState.from_metadata(DerivedMetadata(path)), error
+
+
+@frozen
+class MetadataOperation:
+    """Context for a scheduled metadata read or write for a single gallery row
+
+    Args:
+        path: Image path used to look up the current row
+        key: Identity of the row (which changes if an image is removed and added again)
+        number: Operation number for the row, so older results can be ignored
+        kind: Operation type: ``'load'``, ``'tag'``, or ``'refresh'``
+        revision: The pending selection revision when the operation was scheduled
+    """
+
+    path: Path
+    key: int
+    number: int
+    kind: OperationKind
+    revision: int
+
+
+@define(eq=False)
+class GalleryItem:
+    """State for a single gallery row"""
+
+    path: Path
+    key: int
+    thumbnail: Optional[QPixmap] = None
+    state: Optional[MetadataState] = None
+    error: Optional[str] = None
+    loaded: bool = False
+    #: Number of the latest operation scheduled for this row
+    operation: int = 0
+    #: Number of the operation that produced the current metadata (-1 if none)
+    metadata_operation: int = -1
+    #: Pending selection revision that was last successfully written to this image
+    tagged_revision: int = -1
+    label: str = field(init=False)
+
+    def __attrs_post_init__(self) -> None:
+        # Allow word wrapping after separators
+        self.label = re.sub('([_-])', '\\1\u200b', self.path.name)
+
+
+class ImageGalleryModel(QAbstractListModel):
+    """List model for local images, with thumbnails and metadata"""
+
+    on_pulse = Signal()  #: A row's 'updated' highlight was started
+
+    def __init__(self, parent: Optional[QObject] = None):
+        super().__init__(parent)
+        self._items: list[GalleryItem] = []
+        self._rows_by_path: dict[Path, int] = {}
+        self._pulse_starts: dict[Path, float] = {}
+        self._keys = itertools.count(1)
+        self._pending: frozenset[str] = frozenset()
+        # Incremented each time a metadata source is selected (or cleared)
+        self._revision = 0
+
+    # Read access
+    # ----------------------------------------
+
+    @property
+    def paths(self) -> list[Path]:
+        return [item.path for item in self._items]
+
+    @property
+    def is_loading(self) -> bool:
+        """Whether any images are still loading"""
+        return any(not item.loaded for item in self._items)
+
+    def contains(self, path: Path) -> bool:
+        return path in self._rows_by_path
+
+    def metadata(self, path: Path) -> Optional[DerivedMetadata]:
+        item = self.item(path)
+        return item.state.metadata if item and item.state else None
+
+    def item(self, path: Path) -> Optional[GalleryItem]:
+        row = self.row_of(path)
+        return self._items[row] if row is not None else None
+
+    def row_of(self, path: Path) -> Optional[int]:
+        return self._rows_by_path.get(path)
+
+    def rowCount(self, parent: QModelIndex | QPersistentModelIndex = ROOT_INDEX) -> int:
+        return 0 if parent.isValid() else len(self._items)
+
+    def data(self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.DisplayRole) -> Any:
+        if not index.isValid() or not 0 <= index.row() < len(self._items):
+            return None
+        item = self._items[index.row()]
+
+        if role in (Qt.ToolTipRole, MetadataRole, FlagsRole):
+            return self._state_data(item.state, role)
+        elif role == Qt.DisplayRole:
+            return item.label
+        elif role == Qt.DecorationRole:
+            return item.thumbnail
+        elif role == PathRole:
+            return item.path
+        elif role == ErrorRole:
+            return item.error
+        elif role == PendingRole:
+            return self._pending_keys(item)
+        elif role == PulseRole:
+            return self._pulse_progress(item)
+        return None
+
+    @staticmethod
+    def _state_data(state: Optional[MetadataState], role: int) -> Any:
+        """Get data for roles that come from an image's metadata, if it's been loaded"""
+        if state is None:
+            return None
+        elif role == Qt.ToolTipRole:
+            return state.summary
+        elif role == MetadataRole:
+            return state.metadata
+        return state.flags
+
+    def _pending_keys(self, item: GalleryItem) -> frozenset[str]:
+        if self._pending and item.tagged_revision != self._revision:
+            return self._pending
+        return frozenset()
+
+    def _pulse_progress(self, item: GalleryItem) -> Optional[float]:
+        if (start := self._pulse_starts.get(item.path)) is None:
+            return None
+        progress = (monotonic() - start) * 1000 / PULSE_DURATION_MS
+        return progress if progress < 1 else None
+
+    # Changes
+    # ----------------------------------------
+
+    def add_paths(self, paths: Iterable[Path]) -> dict[Path, MetadataOperation]:
+        """Add each new path once, returning its load operation in insertion order"""
+        new_paths = [path for path in dict.fromkeys(paths) if path not in self._rows_by_path]
+        if not new_paths:
+            return {}
+        first = len(self._items)
+        self.beginInsertRows(QModelIndex(), first, first + len(new_paths) - 1)
+        new_items = [GalleryItem(path=path, key=next(self._keys)) for path in new_paths]
+        self._items.extend(new_items)
+        for row, path in enumerate(new_paths, start=first):
+            self._rows_by_path[path] = row
+        self.endInsertRows()
+        return {item.path: self._new_operation(item, 'load') for item in new_items}
+
+    def remove(self, path: Path) -> bool:
+        if (row := self.row_of(path)) is None:
+            return False
+        self.beginRemoveRows(QModelIndex(), row, row)
+        del self._items[row]
+        self._pulse_starts.pop(path, None)
+        self._rows_by_path = {item.path: i for i, item in enumerate(self._items)}
+        self.endRemoveRows()
+        return True
+
+    def clear(self):
+        self.beginResetModel()
+        self._items = []
+        self._rows_by_path.clear()
+        self._pulse_starts.clear()
+        self.endResetModel()
+
+    def begin_operation(self, path: Path, kind: OperationKind) -> Optional[MetadataOperation]:
+        """Get context for a new metadata write for an image, superseding earlier ones"""
+        if (item := self.item(path)) is None:
+            return None
+        return self._new_operation(item, kind)
+
+    def _new_operation(self, item: GalleryItem, kind: OperationKind) -> MetadataOperation:
+        if kind != 'load':
+            item.operation += 1
+        return MetadataOperation(item.path, item.key, item.operation, kind, self._revision)
+
+    def apply_load(
+        self,
+        operation: MetadataOperation,
+        image: Optional[QImage],
+        state: Optional[MetadataState],
+        error: Optional[str],
+    ) -> bool:
+        """Apply the results of an initial image load. If metadata was written to the image since
+        the load was started, the newer metadata is kept. Return False if the row is gone.
+        """
+        if (row := self._operation_row(operation)) is None:
+            return False
+        item = self._items[row]
+        item.loaded = True
+        item.error = error
+        if image is not None and not image.isNull():
+            item.thumbnail = rounded_pixmap(QPixmap.fromImage(image), CARD_RADIUS)
+        if state is not None and item.metadata_operation < operation.number:
+            item.state = state
+            item.metadata_operation = operation.number
+        self._emit_changed(row)
+        return True
+
+    def update_metadata(self, operation: MetadataOperation, state: Optional[MetadataState]) -> bool:
+        """Apply the result of a metadata write, if it's for a current row and newer than the
+        displayed metadata. A successful tag operation for the current selection also clears the
+        row's pending indicators.
+
+        Returns:
+            ``True`` if the result was applied
+        """
+        if state is None or (row := self._operation_row(operation)) is None:
+            return False
+        item = self._items[row]
+        if operation.number <= item.metadata_operation:
+            return False
+
+        item.state = state
+        item.metadata_operation = operation.number
+        if operation.kind == 'tag' and operation.revision == self._revision:
+            item.tagged_revision = operation.revision
+        self._start_pulse(item)
+        self._emit_changed(row)
+        return True
+
+    def set_pending(self, pending: frozenset[str]):
+        """Set the metadata types that will be written by the next tag operation. Each call starts
+        a new selection revision, so all rows become pending again (even with the same types).
+        """
+        self._revision += 1
+        self._pending = frozenset(pending)
+        if self._items:
+            self.dataChanged.emit(self.index(0), self.index(len(self._items) - 1), [PendingRole])
+
+    def pulse(self, path: Path):
+        """Show the 'updated' highlight for an image"""
+        if (row := self.row_of(path)) is not None:
+            self._start_pulse(self._items[row])
+            self._emit_changed(row)
+
+    def _start_pulse(self, item: GalleryItem) -> None:
+        self._pulse_starts[item.path] = monotonic()
+        self.on_pulse.emit()
+
+    def pulsing_rows(self) -> list[int]:
+        """Rows that need repainting for the 'updated' highlight."""
+        return [self._rows_by_path[path] for path in self._pulse_starts]
+
+    def expire_pulses(self) -> None:
+        """End each highlight independently while other images are still being tagged."""
+        cutoff = monotonic() - PULSE_DURATION_MS / 1000
+        for path in [p for p, start in self._pulse_starts.items() if start <= cutoff]:
+            del self._pulse_starts[path]
+
+    def _operation_row(self, operation: MetadataOperation) -> Optional[int]:
+        """Reject results for a path that was removed, even if it was added again."""
+        row = self.row_of(operation.path)
+        if row is None or self._items[row].key != operation.key:
+            return None
+        return row
+
+    def _emit_changed(self, row: int):
+        index = self.index(row)
+        self.dataChanged.emit(index, index)
+
+
+class ThumbnailDelegate(QStyledItemDelegate):
+    """Paints a gallery thumbnail card: the thumbnail, metadata icons, pending and error icons,
+    filename, and 'updated' highlight
+    """
+
+    def __init__(self, parent: Optional[QObject] = None, thumbnail_size: Dimensions = SIZE_DEFAULT):
+        super().__init__(parent)
+        self.thumbnail_size = thumbnail_size
+        self._placeholder: Optional[QPixmap] = None
+        self._label_font: Optional[QFont] = None
+
+    @property
+    def cell_size(self) -> QSize:
+        width, height = self.thumbnail_size
+        return QSize(width + 2 * CELL_MARGIN, height + LABEL_HEIGHT + 3 * CELL_MARGIN)
+
+    def sizeHint(
+        self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex
+    ) -> QSize:
+        return self.cell_size
+
+    # Layout
+    # ----------------------------------------
+
+    def thumbnail_rect(self, cell: QRect) -> QRect:
+        return QRect(cell.left() + CELL_MARGIN, cell.top() + CELL_MARGIN, *self.thumbnail_size)
+
+    def pending_icon_rect(self, cell: QRect) -> QRect:
+        thumb = self.thumbnail_rect(cell)
+        return QRect(thumb.right() - 40, thumb.bottom() - 40, 40, 40)
+
+    def error_icon_rect(self, cell: QRect) -> QRect:
+        thumb = self.thumbnail_rect(cell)
+        return QRect(thumb.center().x() - 64, thumb.center().y() - 64, 128, 128)
+
+    def icons_rect(self, cell: QRect) -> QRect:
+        thumb = self.thumbnail_rect(cell)
+        n_icons = len(METADATA_ICONS)
+        width = n_icons * META_ICON_SIZE + (n_icons - 1) * META_ICON_SPACING + 2 * META_ICON_PADDING
+        height = META_ICON_SIZE + 2
+        return QRect(thumb.left() + 3, thumb.bottom() - height - 2, width, height)
+
+    def label_rect(self, cell: QRect) -> QRect:
+        thumb = self.thumbnail_rect(cell)
+        return QRect(thumb.left(), thumb.bottom() + CELL_MARGIN, thumb.width(), LABEL_HEIGHT)
+
+    # Painting
+    # ----------------------------------------
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex | QPersistentModelIndex,
+    ):
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        dpr = painter.device().devicePixelRatioF()
+        cell = option.rect
+        thumb = self.thumbnail_rect(cell)
+        error = index.data(ErrorRole)
+        pulse = index.data(PulseRole)
+
+        # Thumbnail (or placeholder), with hover overlay
+        thumbnail = index.data(Qt.DecorationRole)
+        painter.drawPixmap(thumb.topLeft(), thumbnail if thumbnail else self._get_placeholder())
+        if option.state & QStyle.State_MouseOver:
+            fill_rounded(painter, QRectF(thumb), SHADE_COLOR, CARD_RADIUS)
+        if option.state & QStyle.State_HasFocus:
+            painter.setPen(option.palette.highlight().color())
+            painter.drawRoundedRect(
+                QRectF(thumb).adjusted(0.5, 0.5, -0.5, -0.5), CARD_RADIUS, CARD_RADIUS
+            )
+
+        # Metadata icons
+        icons_rect = self.icons_rect(cell)
+        fill_rounded(painter, QRectF(icons_rect), DARK_SHADE_COLOR, 4)
+        flags = index.data(FlagsRole) or frozenset()
+        pending = index.data(PendingRole) or frozenset()
+        x = icons_rect.left() + META_ICON_PADDING
+        for key, icon_name in METADATA_ICONS.items():
+            if key in pending:
+                pixmap = fa_pixmap(icon_name, META_ICON_SIZE, dpr=dpr)
+            else:
+                mode = QIcon.Mode.Normal if key in flags else QIcon.Mode.Disabled
+                pixmap = fa_pixmap(icon_name, META_ICON_SIZE, secondary=True, mode=mode, dpr=dpr)
+            painter.drawPixmap(QPoint(x, icons_rect.top() + 1), pixmap)
+            x += META_ICON_SIZE + META_ICON_SPACING
+
+        # Pending and error icons
+        if pending:
+            rect = self.pending_icon_rect(cell)
+            fill_rounded(painter, QRectF(rect), DARK_SHADE_COLOR, 4)
+            painter.drawPixmap(rect.topLeft(), fa_pixmap('fa6s.floppy-disk', 40, dpr=dpr))
+        if error:
+            rect = self.error_icon_rect(cell)
+            painter.drawPixmap(
+                rect.topLeft(), fa_pixmap('fa6s.triangle-exclamation', 128, color=RED, dpr=dpr)
+            )
+
+        # 'Updated' check mark
+        if pulse is not None:
+            painter.setOpacity(1 - pulse**2)
+            check = fa_pixmap('fa5s.check', self.thumbnail_size, secondary=True, dpr=dpr)
+            painter.drawPixmap(thumb.topLeft(), check)
+            painter.setOpacity(1)
+
+        # Filename, with highlight tint while pulsing
+        label_rect = self.label_rect(cell)
+        fill_rounded(painter, QRectF(label_rect), SHADE_COLOR, 4)
+        if pulse is not None:
+            tint = option.palette.highlight().color()
+            tint.setAlphaF((1 - pulse) ** 2)
+            fill_rounded(painter, QRectF(label_rect), tint, 4)
+        painter.setFont(self.label_font(option.font))
+        painter.setPen(option.palette.text().color())
+        painter.drawText(
+            label_rect.adjusted(4, 2, -4, -2),
+            Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap,
+            index.data(Qt.DisplayRole),
+        )
+        painter.restore()
+
+    def helpEvent(self, event: QHelpEvent, view: QAbstractItemView, option, index) -> bool:
+        """Show tooltips for the pending and error icons; otherwise, show the metadata summary"""
+        if event.type() != QHelpEvent.Type.ToolTip or not index.isValid():
+            return super().helpEvent(event, view, option, index)
+        cell = option.rect
+        if (error := index.data(ErrorRole)) and self.error_icon_rect(cell).contains(event.pos()):
+            text = f'Error loading image: {error}'
+        elif index.data(PendingRole) and self.pending_icon_rect(cell).contains(event.pos()):
+            text = PENDING_TOOLTIP
+        else:
+            text = index.data(Qt.ToolTipRole)
+        if text:
+            QToolTip.showText(event.globalPos(), text, view)
+        else:
+            QToolTip.hideText()
+        return True
+
+    def label_font(self, base_font: QFont) -> QFont:
+        if self._label_font is None:
+            self._label_font = QFont(base_font)
+            self._label_font.setPointSize(11)
+        return self._label_font
+
+    def _get_placeholder(self) -> QPixmap:
+        """Placeholder for images that are loading or can't generate a thumbnail"""
+        if self._placeholder is None:
+            width, height = self.thumbnail_size
+            pixmap = QPixmap(width, height)
+            pixmap.fill(PLACEHOLDER_COLOR)
+            painter = QPainter(pixmap)
+            painter.drawPixmap(
+                (width - 64) // 2, (height - 64) // 2, fa_pixmap('ph.camera-slash', 64)
+            )
+            painter.end()
+            self._placeholder = rounded_pixmap(pixmap, CARD_RADIUS)
+        return self._placeholder
+
+
+class ImageGalleryView(QListView):
+    """Grid of local image thumbnails. Mouse and keyboard actions:
+
+    * Left click or Enter: Show full image
+    * Middle click or Delete: Remove image
+    * Right click: Show context menu
+    """
+
+    on_select = Signal(Path)  #: An image was selected to view fullscreen
+    on_remove = Signal(Path)  #: Request for an image to be removed
+
+    def __init__(self, model: ImageGalleryModel, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        model.setParent(self)
+        self.setModel(model)
+        self.delegate = ThumbnailDelegate(self)
+        self.setItemDelegate(self.delegate)
+        self.setViewMode(QListView.IconMode)
+        self.setMovement(QListView.Static)
+        self.setResizeMode(QListView.Adjust)
+        self.setLayoutMode(QListView.Batched)
+        self.setUniformItemSizes(True)
+        self.setGridSize(self.delegate.cell_size)
+        self.setSelectionMode(QAbstractItemView.NoSelection)
+        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.setDragDropMode(QAbstractItemView.NoDragDrop)
+        self.setAcceptDrops(False)
+        self.viewport().setAcceptDrops(False)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setMouseTracking(True)
+        self.viewport().setAttribute(Qt.WA_Hover, True)
+        self.context_menu = ThumbnailContextMenu(self)
+
+        # Help text, shown while there are no images
+        self.help = QLabel(
+            'Select local photos to tag.\n'
+            'Drag and drop files onto the window,\n'
+            'or use the file browser (Ctrl+O).',
+            self.viewport(),
+        )
+        self.help.setContentsMargins(10, 10, 10, 10)
+        self.help.adjustSize()
+        model.rowsInserted.connect(self._update_help)
+        model.rowsRemoved.connect(self._update_help)
+        model.modelReset.connect(self._update_help)
+
+        # Repaint rows that are showing the 'updated' highlight
+        self.pulse_timer = QTimer(self)
+        self.pulse_timer.setInterval(16)
+        self.pulse_timer.timeout.connect(self._repaint_pulsing)
+        model.on_pulse.connect(self._start_pulse_animation)
+
+    def model(self) -> ImageGalleryModel:
+        return super().model()  # type: ignore[return-value]
+
+    def _update_help(self):
+        self.help.setVisible(self.model().rowCount() == 0)
+
+    def _start_pulse_animation(self) -> None:
+        if not self.pulse_timer.isActive():
+            self.pulse_timer.start()
+
+    def _repaint_pulsing(self) -> None:
+        model = self.model()
+        rows = model.pulsing_rows()
+        if not rows:
+            self.pulse_timer.stop()
+            return
+        # Include expired rows for one last repaint to clear their highlights.
+        model.expire_pulses()
+        viewport = self.viewport()
+        visible = viewport.rect()
+        for row in rows:
+            rect = self.visualRect(model.index(row))
+            if visible.intersects(rect):
+                viewport.update(rect)
+
+    def path_at(self, index: QModelIndex) -> Optional[Path]:
+        return index.data(PathRole) if index.isValid() else None
+
+    def select(self, index: QModelIndex):
+        """View an image fullscreen, unless it couldn't be loaded"""
+        if (path := self.path_at(index)) and not index.data(ErrorRole):
+            self.on_select.emit(path)
+
+    def mouseReleaseEvent(self, event):
+        index = self.indexAt(event.position().toPoint())
+        if event.button() == Qt.LeftButton:
+            self.select(index)
+        elif event.button() == Qt.MiddleButton and (path := self.path_at(index)):
+            self.on_remove.emit(path)
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        index = self.currentIndex()
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and index.isValid():
+            self.select(index)
+        elif event.key() == Qt.Key_Delete and (path := self.path_at(index)):
+            self.on_remove.emit(path)
+        else:
+            super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event):
+        if not (path := self.path_at(self.indexAt(event.pos()))):
+            return
+        self.context_menu.refresh_actions(path, self.model().metadata(path))
+        self.context_menu.exec(event.globalPos())
+
+
+class ThumbnailContextMenu(QMenu):
+    """Context menu for local image thumbnails"""
+
+    on_view_taxon_id = Signal(int)  #: A taxon was selected from context menu
+    on_view_observation_id = Signal(int)  #: An observation was selected from context menu
+    on_copy = Signal(Path, str)  #: Tags were copied to the clipboard, with a status message
+    on_remove = Signal(Path)  #: Request for the image to be removed from the gallery
+
+    def refresh_actions(self, path: Path, metadata: Optional[DerivedMetadata]):
+        """Update menu actions for an image. Actions that need metadata are disabled if it's not
+        available.
+        """
+        self.clear()
+        has_taxon = bool(metadata and metadata.has_taxon)
+        has_observation = bool(metadata and metadata.has_observation)
+        taxon_id = metadata.taxon_id if metadata else None
+        observation_id = metadata.observation_id if metadata else None
+
+        self._add_action(
+            icon='fa5s.spider',
+            text='View Taxon',
+            tooltip=f'View taxon {taxon_id} in naturtag',
+            enabled=has_taxon,
+            callback=lambda: self.on_view_taxon_id.emit(taxon_id),
+        )
+        self._add_action(
+            icon='fa5s.spider',
+            text='View Taxon on iNat',
+            tooltip=f'View taxon {taxon_id} on inaturalist.org',
+            enabled=has_taxon,
+            callback=lambda: webbrowser.open(metadata.taxon_url),  # type: ignore[union-attr]
+        )
+        self._add_action(
+            icon='fa6s.binoculars',
+            text='View Observation',
+            tooltip=f'View observation {observation_id} in naturtag',
+            enabled=has_observation,
+            callback=lambda: self.on_view_observation_id.emit(observation_id),
+        )
+        self._add_action(
+            icon='fa6s.binoculars',
+            text='View Observation on iNat',
+            tooltip=f'View observation {observation_id} on inaturalist.org',
+            enabled=has_observation,
+            callback=lambda: webbrowser.open(metadata.observation_url),  # type: ignore[union-attr]
+        )
+        self._add_action(
+            icon='fa5.copy',
+            text='Copy Flickr tags',
+            tooltip='Copy Flickr-compatible taxon tags to clipboard',
+            enabled=has_taxon,
+            callback=lambda: self.copy_flickr_tags(path, metadata),  # type: ignore[arg-type]
+        )
+        self._add_action(
+            icon='fa5s.folder-open',
+            text='Open containing folder',
+            tooltip=f'Open containing folder: {path.parent}',
+            callback=lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))),
+        )
+        self._add_action(
+            icon='ei.remove',
+            text='Remove image',
+            tooltip='Remove this image from the selection',
+            callback=lambda: self.on_remove.emit(path),
+        )
+
+    def copy_flickr_tags(self, path: Path, metadata: DerivedMetadata):
+        QApplication.clipboard().setText(metadata.keyword_meta.flickr_tags)
+        id_str = (
+            f'observation {metadata.observation_id}'
+            if metadata.has_observation
+            else f'taxon {metadata.taxon_id}'
+        )
+        self.on_copy.emit(path, f'Tags for {id_str} copied to clipboard')
+
+    def _add_action(
+        self,
+        icon: str,
+        text: str,
+        tooltip: str,
+        enabled: bool = True,
+        callback: Optional[Callable] = None,
+    ):
+        action = QAction(fa_icon(icon), text, self)
+        action.setStatusTip(tooltip)
+        action.setEnabled(enabled)
+        if callback:
+            action.triggered.connect(callback)
+        self.addAction(action)
 
 
 class ImageGallery(BaseController):
@@ -60,42 +776,49 @@ class ImageGallery(BaseController):
     def __init__(self):
         super().__init__()
         self.setAcceptDrops(True)
-        self.images: dict[Path, ThumbnailCard] = {}
-        self._pending_signal = None
-        self._current_pending: frozenset[str] = frozenset()
         self.image_window = ImageWindow()
         self.image_window.on_remove.connect(self.remove_image)
         root = VerticalLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
 
-        self.scroll_panel = StylableWidget()
-        self.scroll_panel.setObjectName('gallery_scroll_panel')
-        self.flow_layout = FlowLayout(self.scroll_panel)
-        self.flow_layout.setSpacing(0)
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll_area.setWidget(self.scroll_panel)
-        root.addWidget(scroll_area)
+        self.model = ImageGalleryModel()
+        self.view = ImageGalleryView(self.model)
+        self.view.on_select.connect(self.select_image)
+        self.view.on_remove.connect(self.remove_image)
+        menu = self.view.context_menu
+        menu.on_view_taxon_id.connect(self.on_view_taxon_id)
+        menu.on_view_observation_id.connect(self.on_view_observation_id)
+        menu.on_remove.connect(self.remove_image)
+        menu.on_copy.connect(self._on_copy)
+        root.addWidget(self.view)
 
-        # Help text
-        help = QWidget()
-        help.setContentsMargins(5, 10, 5, 10)
-        help_layout = HorizontalLayout(help)
-        help_layout.setAlignment(Qt.AlignLeft)
-        self.flow_layout.addWidget(help)
-        help_msg = QLabel(
-            'Select local photos to tag.\n'
-            'Drag and drop files onto the window,\n'
-            'or use the file browser (Ctrl+O).'
-        )
-        help_layout.addWidget(FAIcon('ei.info-circle'))
-        help_layout.addWidget(help_msg)
+    @property
+    def group(self) -> str:
+        """Thread pool group for loading images"""
+        return task_group(self, 'gallery')
+
+    @property
+    def paths(self) -> list[Path]:
+        return self.model.paths
+
+    @property
+    def is_loading(self) -> bool:
+        return self.model.is_loading
+
+    def get_metadata(self, path: Path) -> Optional[DerivedMetadata]:
+        return self.model.metadata(path)
+
+    def begin_operation(self, path: Path, kind: OperationKind) -> Optional[MetadataOperation]:
+        """Get context for a new metadata write, to pass to :py:meth:`update_metadata`"""
+        return self.model.begin_operation(path, kind)
+
+    def update_metadata(self, operation: MetadataOperation, state: Optional[MetadataState]):
+        self.model.update_metadata(operation, state)
 
     def clear(self):
         """Clear all images from the viewer"""
-        self.images = {}
-        self.flow_layout.clear()
+        self.app.threadpool.cancel(self.group)
+        self.model.clear()
 
     def load_file_dialog(self, start_dir: Optional[PathOrStr] = None):
         """Show a file chooser dialog"""
@@ -110,467 +833,66 @@ class ImageGallery(BaseController):
     def load_images(self, image_paths: Iterable[PathOrStr]):
         """Load multiple images, and ignore any duplicates"""
         images = get_valid_image_paths(image_paths, recursive=True, include_raw=True)
-        new_images = sorted(images - set(self.images.keys()))
-        if not new_images:
+        operations = self.model.add_paths(sorted(p for p in images if p.is_file()))
+        if not operations:
             return
 
-        # Load blank placeholder cards first
-        logger.info(f'Loading {len(new_images)} ({len(images) - len(new_images)} already loaded)')
-        cards = [self.load_image(image_path, delayed_load=True) for image_path in new_images]
+        logger.info(f'Loading {len(operations)} ({len(images) - len(operations)} already loaded)')
+        for path, operation in operations.items():
+            self.app.threadpool.schedule(
+                load_thumbnail_meta,
+                path=path,
+                group=self.group,
+                on_result=partial(self._on_image_loaded, operation),
+                on_error=partial(self._on_image_load_error, operation),
+            )
+        self.on_load_images.emit(list(operations))
 
-        # Then load actual images
-        for thumbnail_card in filter(None, cards):
-            thumbnail_card.load_image_async(self.app.threadpool)
-
-        self.on_load_images.emit(new_images)
-
-    def load_image(self, image_path: Path, delayed_load: bool = False) -> Optional['ThumbnailCard']:
-        """Load an image"""
-        if not image_path.is_file():
-            logger.debug(f'File does not exist: {image_path}')
-            return None
-        elif image_path in self.images:
-            logger.debug(f'Image already loaded: {image_path}')
-            return None
-
-        # Clear initial help text if still present
-        if not self.images:
-            self.flow_layout.clear()
-
-        logger.info(f'Loading {image_path}')
-        thumbnail_card = ThumbnailCard(image_path)
-        thumbnail_card.on_loaded.connect(self._bind_image_actions)
-        thumbnail_card.on_load_error.connect(self.on_message)
-        if self._pending_signal is not None:
-            thumbnail_card.set_pending(bool(self._current_pending))
-            thumbnail_card.set_pending_icons(self._current_pending)
-        self.flow_layout.addWidget(thumbnail_card)
-        self.images[thumbnail_card.image_path] = thumbnail_card
-
-        if not delayed_load:
-            thumbnail_card.load_image()
-        return thumbnail_card
-
-    def _bind_image_actions(self, thumbnail: 'ThumbnailCard'):
-        """Bind actions to an image. If loading failed, only bind on_remove."""
-        thumbnail.on_remove.connect(self.remove_image)
-        if thumbnail.load_error:
-            return
-        thumbnail.on_select.connect(self.select_image)
-        thumbnail.on_copy.connect(self.on_message)
-        thumbnail.context_menu.on_view_taxon_id.connect(self.on_view_taxon_id)
-        thumbnail.context_menu.on_view_observation_id.connect(self.on_view_observation_id)
-        # Note: pending state is sent to all cards via _update_pending_state; no signal needed here
-
-    def connect_pending_signal(self, signal: Signal):
-        """Connect a signal for pending tag state updates to all current and future thumbnails."""
-        self._pending_signal = signal
-        signal.connect(self._update_pending_state)
-
-    def _update_pending_state(self, pending: frozenset[str]):
-        self._current_pending = pending
-        for card in self.images.values():
-            card.set_pending(bool(pending))
-            card.set_pending_icons(pending)
-
-    def dragEnterEvent(self, event):
-        event.acceptProposedAction()
-
-    def dragMoveEvent(self, event):
-        event.acceptProposedAction()
-
-    def dropEvent(self, event: QDropEvent):
-        event.acceptProposedAction()
-        self.load_images(event.mimeData().text().splitlines())
-
-    @Slot(str)
-    def remove_image(self, image_path: Path):
-        logger.debug(f'Removing image {image_path}')
-        thumbnail = self.images.pop(image_path)
-        thumbnail.setParent(None)
-        thumbnail.deleteLater()
-
-    @Slot(str)
-    def select_image(self, image_path: Path):
-        self.image_window.display_image_fullscreen(image_path, list(self.images.keys()))
-
-
-class ThumbnailCard(StylableWidget):
-    """A card that displays a thumbnail for a local image file, along with a title and icons
-    representing its metadata contents. Also adds the following mouse actions:
-
-    * Left click: Show full image
-    * Middle click: Remove image
-    * Right click: Show context menu
-    """
-
-    on_loaded = Signal(object)  #: Image and metadata have been loaded
-    on_copy = Signal(str)  #: Tags were copied to the clipboard
-    on_load_error = Signal(str)  #: Error message when image loading fails
-    on_remove = Signal(Path)  #: Request for the image to be removed from the gallery
-    on_select = Signal(Path)  #: The image was clicked
-
-    def __init__(self, image_path: Path, size: Dimensions = SIZE_DEFAULT):
-        super().__init__()
-        self.image_path = image_path
-        self.metadata: DerivedMetadata = None  # type: ignore
-        self.load_error: str | None = None
-        self.layout = VerticalLayout(self)
-
-        # Image
-        self.image = MetaThumbnail(self, size=size)
-        self.layout.addWidget(self.image)
-
-        self.context_menu = ThumbnailContextMenu(self)
-        self.icons = ThumbnailMetaIcons(self)
-        self.icons.setObjectName('metadata_icons')
-
-        # Filename label
-        text = re.sub('([_-])', '\\1\u200b', self.image_path.name)  # To allow word wrapping
-        self.label = QLabel(text)
-        self.label.setMaximumWidth(SIZE_DEFAULT[0])
-        self.label.setMinimumHeight(40)
-        self.label.setAlignment(Qt.AlignLeft)
-        self.label.setWordWrap(True)
-        self.layout.addWidget(self.label)
-
-        # Icon shown when an image is tagged or updated
-        self.check = FAIcon('fa5s.check', parent=self.image, secondary=True, size=SIZE_DEFAULT)
-        self.check.setVisible(False)
-
-    def load_image(self):
-        """Load thumbnail + metadata in the main thread"""
-        image, metadata, error = self.image.get_pixmap_meta(self.image_path)
-        self.image.setPixmap(QPixmap.fromImage(image) if image else QPixmap())
-        if error:
-            self.set_load_error(error)
-        self.set_metadata(metadata)
-
-    def load_image_async(self, threadpool: 'ThreadPool'):
-        """Load thumbnail + metadata in a separate thread"""
-        self.image.set_pixmap_meta_async(threadpool, self.image_path)
-        self.image.on_load_metadata.connect(self.set_metadata)
-        self.image.on_load_error.connect(self.set_load_error)
-
-    def set_load_error(self, error: str):
-        """Show error icon on thumbnail when image loading fails."""
-        self.load_error = error
-        self.icons.set_error(error)
-        self.on_load_error.emit(error)
-
-    def set_metadata(self, metadata: DerivedMetadata):
-        """Update UI based on new metadata"""
-        logger.debug(f'New metadata: {metadata}')
-        self.metadata = metadata
-        self.context_menu.refresh_actions(self)
-        self.icons.refresh_icons(metadata)
-        self.setToolTip(metadata.summary)
-        self.on_loaded.emit(self)
-
-    def contextMenuEvent(self, e):
-        self.context_menu.exec(e.globalPos())
-
-    def mousePressEvent(self, _):
-        """Placeholder to accept mouse press events"""
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.select()
-        elif event.button() == Qt.MiddleButton:
-            self.remove()
-
-    def copy_flickr_tags(self):
-        QApplication.clipboard().setText(self.metadata.keyword_meta.flickr_tags)
-        id_str = (
-            f'observation {self.metadata.observation_id}'
-            if self.metadata.has_observation
-            else f'taxon {self.metadata.taxon_id}'
-        )
-        self.pulse()
-        self.on_copy.emit(f'Tags for {id_str} copied to clipboard')
-
-    def open_directory(self):
-        QDesktopServices.openUrl(QUrl(self.image_path.parent.as_uri()))
-
-    def pulse(self):
-        """Show a highlight animation to indicate the image has been updated"""
-        if (
-            hasattr(self, 'anim_group')
-            and self.anim_group.state() == QParallelAnimationGroup.Running
-        ):
-            self.anim_group.stop()
-
-        # Color pulse
-        self.color_effect = QGraphicsColorizeEffect()
-        self.color_effect.setColor(self.palette().highlight().color())
-        self.label.setGraphicsEffect(self.color_effect)
-        color_anim = QPropertyAnimation(self.color_effect, b'strength')
-        color_anim.setStartValue(1)
-        color_anim.setEndValue(0)
-        color_anim.setDuration(1000)
-        color_anim.setEasingCurve(QEasingCurve.OutQuad)
-
-        # Check mark icon
-        self.op_effect = QGraphicsOpacityEffect()
-        self.check.setGraphicsEffect(self.op_effect)
-        self.check.setVisible(True)
-        op_anim = QPropertyAnimation(self.op_effect, b'opacity')
-        op_anim.setStartValue(1)
-        op_anim.setEndValue(0)
-        op_anim.setDuration(1000)
-        op_anim.setEasingCurve(QEasingCurve.InQuad)
-
-        # Group animations and start all
-        self.anim_group = QParallelAnimationGroup()
-        self.anim_group.addAnimation(color_anim)
-        self.anim_group.addAnimation(op_anim)
-        self.anim_group.finished.connect(lambda: self.label.setGraphicsEffect(None))
-        self.anim_group.start()
-
-    def remove(self):
-        self.on_remove.emit(self.image_path)
-
-    def select(self):
-        logger.debug(f'Selecting image {self.image_path}')
-        self.on_select.emit(self.image_path)
-
-    def set_pending(self, pending: bool):
-        """Show or hide the pending tags icon."""
-        self.icons.set_pending(pending)
-
-    def set_pending_icons(self, pending: frozenset[str]):
-        """Switch metadata icons to primary color for each pending type."""
-        self.icons.set_pending_icons(pending)
-
-    def update_metadata(self, metadata: DerivedMetadata):
-        """Update UI based on new metadata, and show a highlight animation"""
-        self.icons.set_pending(False)
-        self.pulse()
-        self.set_metadata(metadata)
-
-
-class MetaThumbnail(HoverMixin, PixmapLabel):
-    """Thumbnail for a local image plus metadata"""
-
-    on_load_metadata = Signal(DerivedMetadata)  #: Finished reading image metadata
-    on_load_error = Signal(str)  #: Error message when image loading fails
-    _placeholder_cache: Optional[QImage] = None
-
-    def __init__(self, parent: QWidget, size: Dimensions = SIZE_DEFAULT):
-        # We will generate a thumbnail of final size; no scaling needed
-        super().__init__(parent, rounded=True, scale=False)
-        self.thumbnail_size = size
-        self.setFixedSize(*size)
-
-    def get_pixmap_meta(self, path: PathOrStr) -> tuple[QImage | None, DerivedMetadata, str | None]:
-        """All I/O for loading an image preview (reading metadata, generating thumbnail),
-        to be run from a separate thread. Returns QImage (thread-safe) instead of QPixmap.
-        """
-        error = None
-        try:
-            image = generate_thumbnail(path, self.thumbnail_size)
-        except Exception as e:
-            logger.warning(f'Error generating thumbnail for {path}:', exc_info=True)
-            image = None
-            error = str(e)
-        return image, DerivedMetadata(path), error
-
-    def set_pixmap_meta_async(self, threadpool: 'ThreadPool', path: Optional[PathOrStr] = None):
-        """Generate a photo thumbnail and read its metadata from a separate thread, and render it
-        in the main thread when complete
-        """
-        future = threadpool.schedule(self.get_pixmap_meta, path=path)
-        future.on_result.connect(self.set_pixmap_meta)
-
-    def set_pixmap_meta(self, image_meta: tuple[QImage | None, DerivedMetadata, str | None]):
+    def _on_image_loaded(
+        self,
+        operation: MetadataOperation,
+        result: tuple[Optional[QImage], MetadataState, Optional[str]],
+    ):
         if not isValid(self):
             return
-        image, metadata, error = image_meta
-        if image is None:
-            image = self._get_placeholder()
-        self.setPixmap(QPixmap.fromImage(image) if image else QPixmap())
-        if error:
-            self.on_load_error.emit(error)
-        self.on_load_metadata.emit(metadata)
+        image, state, error = result
+        if self.model.apply_load(operation, image, state, error) and error:
+            self.on_message.emit(error)
 
-    def _get_placeholder(self) -> QImage:
-        """Get a cached placeholder image for images that can't generate a thumbnail"""
-        if MetaThumbnail._placeholder_cache is None:
-            size = self.thumbnail_size
-            image = QImage(size[0], size[1], QImage.Format.Format_ARGB32)
-            image.fill(QColor(60, 60, 60))
-            icon_pixmap = fa_icon('ph.camera-slash').pixmap(64, 64)
-            painter = QPainter(image)
-            painter.drawPixmap((size[0] - 64) // 2, (size[1] - 64) // 2, icon_pixmap)
-            painter.end()
-            MetaThumbnail._placeholder_cache = image
-        return MetaThumbnail._placeholder_cache
+    def _on_image_load_error(self, operation: MetadataOperation, exc: Exception):
+        if isValid(self) and self.model.apply_load(operation, None, None, str(exc)):
+            self.on_message.emit(f'Failed to load image: {exc}')
 
+    def _on_copy(self, path: Path, message: str):
+        self.model.pulse(path)
+        self.on_message.emit(message)
 
-class ThumbnailContextMenu(QMenu):
-    """Context menu for local image thumbnails"""
+    def dragEnterEvent(self, event):
+        """Accept only drags that contain URLs (files or directories)"""
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
-    on_view_taxon_id = Signal(int)  #: A taxon was selected from context menu
-    on_view_observation_id = Signal(int)  #: An observation was selected from context menu
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
-    def refresh_actions(self, thumbnail_card: ThumbnailCard):
-        """Update menu actions based on the available metadata"""
-        self.clear()
-        meta = thumbnail_card.metadata
+    def dropEvent(self, event: QDropEvent):
+        urls = event.mimeData().urls()
+        if not urls:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.load_images([Path(url.toLocalFile()) for url in urls if url.isLocalFile()])
 
-        self._add_action(
-            parent=thumbnail_card,
-            icon='fa5s.spider',
-            text='View Taxon',
-            tooltip=f'View taxon {meta.taxon_id} in naturtag',
-            enabled=meta.has_taxon,
-            callback=lambda: self.on_view_taxon_id.emit(meta.taxon_id),
-        )
-        self._add_action(
-            parent=thumbnail_card,
-            icon='fa5s.spider',
-            text='View Taxon on iNat',
-            tooltip=f'View taxon {meta.taxon_id} on inaturalist.org',
-            enabled=meta.has_taxon,
-            callback=lambda: webbrowser.open(meta.taxon_url),
-        )
-        self._add_action(
-            parent=thumbnail_card,
-            icon='fa6s.binoculars',
-            text='View Observation',
-            tooltip=f'View observation {meta.observation_id} in naturtag',
-            enabled=meta.has_observation,
-            callback=lambda: self.on_view_observation_id.emit(meta.observation_id),
-        )
-        self._add_action(
-            parent=thumbnail_card,
-            icon='fa6s.binoculars',
-            text='View Observation on iNat',
-            tooltip=f'View observation {meta.observation_id} on inaturalist.org',
-            enabled=meta.has_observation,
-            callback=lambda: webbrowser.open(meta.observation_url),
-        )
-        self._add_action(
-            parent=thumbnail_card,
-            icon='fa5.copy',
-            text='Copy Flickr tags',
-            tooltip='Copy Flickr-compatible taxon tags to clipboard',
-            enabled=meta.has_taxon,
-            callback=thumbnail_card.copy_flickr_tags,
-        )
-        self._add_action(
-            parent=thumbnail_card,
-            icon='fa5s.folder-open',
-            text='Open containing folder',
-            tooltip=f'Open containing folder: {thumbnail_card.image_path.parent}',
-            callback=thumbnail_card.open_directory,
-        )
-        self._add_action(
-            parent=thumbnail_card,
-            icon='ei.remove',
-            text='Remove image',
-            tooltip='Remove this image from the selection',
-            callback=thumbnail_card.remove,
-        )
+    @Slot(Path)
+    def remove_image(self, image_path: Path):
+        logger.debug(f'Removing image {image_path}')
+        self.model.remove(image_path)
 
-    def _add_action(
-        self,
-        parent: QWidget,
-        icon: str,
-        text: str,
-        tooltip: str,
-        enabled: bool = True,
-        callback: Optional[Callable] = None,
-    ):
-        action = QAction(fa_icon(icon), text, parent)
-        action.setStatusTip(tooltip)
-        action.setEnabled(enabled)
-        if callback:
-            action.triggered.connect(callback)
-        self.addAction(action)
-
-
-class ThumbnailMetaIcons(QLabel):
-    """Icons overlaid on top of a thumbnail to indicate what types of metadata are available"""
-
-    def __init__(self, parent: ThumbnailCard):
-        super().__init__(parent)
-        img_size = SIZE_DEFAULT
-
-        self.icon_layout = HorizontalLayout(self)
-        self.icon_layout.setAlignment(Qt.AlignLeft)
-        self.icon_layout.setContentsMargins(0, 0, 0, 0)
-        self.setGeometry(9, img_size[0] - 11, 130, 20)
-
-        # Main metadata icons
-        self.taxon_icon = SwappableIcon('mdi.bird', secondary=True, size=20)
-        self.observation_icon = SwappableIcon('fa6s.binoculars', secondary=True, size=20)
-        self.geo_icon = SwappableIcon('mdi.map-marker', secondary=True, size=20)
-        self.tag_icon = SwappableIcon('fa6s.tags', secondary=True, size=20)
-        self.sidecar_icon = SwappableIcon('mdi.xml', secondary=True, size=20)
-        self.icon_layout.addWidget(self.taxon_icon)
-        self.icon_layout.addWidget(self.observation_icon)
-        self.icon_layout.addWidget(self.geo_icon)
-        self.icon_layout.addWidget(self.tag_icon)
-        self.icon_layout.addWidget(self.sidecar_icon)
-
-        # Pending tags indicator — parented to the image widget so coordinates are image-relative
-        self.pending_container, self.pending_icon = self._create_icon_container(
-            parent.image, 'fa6s.floppy-disk', img_size[0] - 40, img_size[1] - 40
-        )
-        self.pending_icon.setToolTip('Pending tags: click Run (Ctrl+R) to apply')
-
-        # Error indicator — centered in the thumbnail
-        icon_size = 128
-        x = (img_size[0] - icon_size) // 2
-        y = (img_size[1] - icon_size) // 2
-        self.error_container, self.error_icon = self._create_icon_container(
-            parent.image, 'fa6s.triangle-exclamation', x, y, size=icon_size, color=RED
-        )
-
-    def _create_icon_container(
-        self,
-        parent_image: QLabel,
-        icon_name: str,
-        x: int,
-        y: int,
-        size: int = 40,
-        color: str | None = None,
-    ) -> tuple[QLabel, FAIcon]:
-        container = QLabel(parent_image)
-        container.setObjectName('metadata_icons')
-        layout = HorizontalLayout(container)
-        layout.setAlignment(Qt.AlignCenter)
-        layout.setContentsMargins(0, 0, 0, 0)
-        container.setGeometry(x, y, size, size)
-        container.setVisible(False)
-        icon = FAIcon(icon_name, size=size, color=color)
-        layout.addWidget(icon)
-        return container, icon
-
-    def set_error(self, error: str | None):
-        """Show or hide the error icon, with error message as tooltip."""
-        self.error_container.setVisible(bool(error))
-        self.error_icon.setToolTip(f'Error loading image: {error}' if error else '')
-
-    def set_pending(self, pending: bool):
-        """Show or hide the pending tags indicator."""
-        self.pending_container.setVisible(pending)
-
-    def set_pending_icons(self, pending: frozenset[str]):
-        """Switch icons to primary color for each pending metadata type."""
-        self.taxon_icon.set_primary('taxon' in pending)
-        self.observation_icon.set_primary('observation' in pending)
-        self.geo_icon.set_primary('geo' in pending)
-        self.tag_icon.set_primary('tags' in pending)
-        self.sidecar_icon.set_primary('sidecar' in pending)
-
-    def refresh_icons(self, metadata: DerivedMetadata):
-        """Update icons based on the available metadata"""
-        # Reset any pending primary highlighting first
-        self.set_pending_icons(frozenset())
-        self.taxon_icon.set_enabled(metadata.has_taxon)
-        self.observation_icon.set_enabled(metadata.has_observation)
-        self.geo_icon.set_enabled(metadata.has_coordinates)
-        self.tag_icon.set_enabled(metadata.has_any_tags)
-        self.sidecar_icon.set_enabled(metadata.has_sidecar)
+    @Slot(Path)
+    def select_image(self, image_path: Path):
+        self.image_window.display_image_fullscreen(image_path, self.model.paths)

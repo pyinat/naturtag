@@ -1,22 +1,40 @@
-"""Tests for ImageGallery, ThumbnailCard, ThumbnailContextMenu, and ThumbnailMetaIcons."""
+"""Tests for ImageGallery, ImageGalleryModel, ImageGalleryView, ThumbnailDelegate, and
+ThumbnailContextMenu
+"""
 
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QMimeData, QModelIndex, QPoint, Qt, QUrl
+from PySide6.QtGui import QHelpEvent, QImage
+from PySide6.QtWidgets import QApplication
+from pytestqt.qtbot import QtBot
 
 from naturtag.controllers.image_gallery import (
+    PENDING_TOOLTIP,
+    PULSE_DURATION_MS,
+    ErrorRole,
+    FlagsRole,
     ImageGallery,
-    MetaThumbnail,
-    ThumbnailCard,
+    ImageGalleryModel,
+    MetadataRole,
+    MetadataState,
+    PathRole,
+    PendingRole,
+    PulseRole,
+    load_thumbnail_meta,
 )
+
+ALL_KEYS = frozenset({'taxon', 'observation', 'geo', 'tags', 'sidecar'})
 
 
 @pytest.fixture
 def gallery(qtbot, mock_app):
     gallery = ImageGallery()
+    gallery.resize(900, 700)
     qtbot.addWidget(gallery)
+    gallery.show()
     return gallery
 
 
@@ -31,466 +49,631 @@ def image_files(tmp_path):
     return paths
 
 
-@pytest.fixture
-def thumbnail_card(qtbot):
-    card = ThumbnailCard(Path('/tmp/test_image.jpg'))
-    qtbot.addWidget(card)
-    return card
-
-
-@pytest.fixture
-def mock_metadata():
+def _metadata(taxon_id: int | None = 42, observation_id: int | None = 99) -> MagicMock:
     meta = MagicMock()
-    meta.has_taxon = True
-    meta.has_observation = True
-    meta.has_coordinates = True
-    meta.has_any_tags = True
-    meta.has_sidecar = False
-    meta.taxon_id = 42
-    meta.observation_id = 99
-    meta.taxon_url = 'https://inaturalist.org/taxa/42'
-    meta.observation_url = 'https://inaturalist.org/observations/99'
-    meta.summary = 'Test summary'
+    meta.has_taxon = taxon_id is not None
+    meta.has_observation = observation_id is not None
+    meta.taxon_id = taxon_id
+    meta.observation_id = observation_id
+    meta.taxon_url = f'https://www.inaturalist.org/taxa/{taxon_id}'
+    meta.observation_url = f'https://www.inaturalist.org/observations/{observation_id}'
     meta.keyword_meta.flickr_tags = 'tag1 tag2'
     return meta
 
 
-# --- ImageGallery ---
+def _state(summary: str = 'summary', flags=ALL_KEYS, **kwargs) -> MetadataState:
+    return MetadataState(metadata=_metadata(**kwargs), flags=frozenset(flags), summary=summary)
+
+
+def _thumbnail() -> QImage:
+    image = QImage(250, 250, QImage.Format_RGB32)
+    image.fill(Qt.darkGreen)
+    return image
+
+
+def _load(gallery, mock_app, paths: list[Path]) -> list:
+    """Load images, and return the signals for each scheduled load"""
+    mock_app._futures.clear()
+    gallery.load_images(paths)
+    return list(mock_app._futures)
+
+
+def _finish_load(signals, state=None, image=None, error=None):
+    signals.on_result.emit((image or _thumbnail(), state or _state(), error))
+
+
+def _load_all(gallery, mock_app, paths: list[Path]):
+    for signals in _load(gallery, mock_app, paths):
+        _finish_load(signals)
+
+
+def _index(gallery, path: Path) -> QModelIndex:
+    return gallery.model.index(gallery.model.row_of(path))
+
+
+def _pending(gallery, path: Path) -> frozenset:
+    return _index(gallery, path).data(PendingRole)
+
+
+# --- Loading and removing images ---
 
 
 def test_init(gallery):
-    assert gallery.images == {}
+    assert gallery.paths == []
+    assert gallery.view.help.isVisible()
 
 
-def test_clear(gallery, image_files):
-    """clear() removes all images and clears the flow layout."""
-    with patch.object(ThumbnailCard, 'load_image_async'):
-        gallery.load_images(image_files)
-    assert len(gallery.images) > 0
+def test_load_images(gallery, mock_app, image_files):
+    on_load_images = MagicMock()
+    gallery.on_load_images.connect(on_load_images)
+    on_rows_inserted = MagicMock()
+    gallery.model.rowsInserted.connect(on_rows_inserted)
 
+    futures = _load(gallery, mock_app, list(reversed(image_files)))
+
+    assert gallery.paths == image_files
+    assert len(futures) == 3
+    on_rows_inserted.assert_called_once()
+    on_load_images.assert_called_once_with(image_files)
+    assert not gallery.view.help.isVisible()
+    assert gallery.is_loading
+
+
+def test_load_images__deduplicates(gallery, mock_app, image_files):
+    _load(gallery, mock_app, image_files[:2])
+    futures = _load(gallery, mock_app, image_files)
+    assert gallery.paths == image_files
+    assert len(futures) == 1
+
+
+def test_model__add_paths_deduplicates(image_files: list[Path]) -> None:
+    model = ImageGalleryModel()
+    first, second, third = image_files
+    model.add_paths([first])
+    operations = model.add_paths([third, first, third, second])
+
+    assert model.paths == [first, third, second]
+    assert list(operations) == [third, second]
+    state = _state()
+    model.apply_load(operations[second], None, state, None)
+    assert model.metadata(second) is state.metadata
+    assert model.add_paths(image_files) == {}
+
+
+@pytest.mark.parametrize('paths', [[], [Path('/nonexistent/image.jpg')]], ids=['empty', 'missing'])
+def test_load_images__nothing_to_load(gallery, mock_app, paths):
+    on_load_images = MagicMock()
+    gallery.on_load_images.connect(on_load_images)
+    assert _load(gallery, mock_app, paths) == []
+    on_load_images.assert_not_called()
+
+
+def test_load_images__results(gallery, mock_app, image_files):
+    """Load results provide the thumbnail, metadata, icon flags, and tooltip"""
+    (signals,) = _load(gallery, mock_app, image_files[:1])
+    state = _state(summary='Image summary', flags={'taxon', 'geo'})
+
+    _finish_load(signals, state=state)
+
+    index = _index(gallery, image_files[0])
+    assert not index.data(Qt.DecorationRole).isNull()
+    assert index.data(MetadataRole) is state.metadata
+    assert index.data(FlagsRole) == {'taxon', 'geo'}
+    assert index.data(Qt.ToolTipRole) == 'Image summary'
+    assert index.data(ErrorRole) is None
+    assert index.data(PathRole) == image_files[0]
+    assert index.data(Qt.DisplayRole) == 'photo1.jpg'
+    assert not gallery.is_loading
+
+
+@pytest.mark.parametrize('failure', ['thumbnail', 'worker'])
+def test_load_images__error(gallery, mock_app, image_files, failure):
+    """A failed load shows an error, and the row is no longer considered loading"""
+    on_message = MagicMock()
+    gallery.on_message.connect(on_message)
+    (signals,) = _load(gallery, mock_app, image_files[:1])
+
+    if failure == 'thumbnail':
+        signals.on_result.emit((None, _state(), 'cannot identify image file'))
+    else:
+        signals.on_error.emit(OSError('cannot identify image file'))
+
+    index = _index(gallery, image_files[0])
+    assert 'cannot identify image file' in index.data(ErrorRole)
+    assert index.data(Qt.DecorationRole) is None
+    assert not gallery.is_loading
+    on_message.assert_called_once()
+
+
+def test_load_thumbnail_meta__error(tmp_path, qapp):
+    path = tmp_path / 'broken.jpg'
+    path.write_bytes(b'not an image')
+    image, state, error = load_thumbnail_meta(path)
+    assert image is None
+    assert error
+    assert isinstance(state, MetadataState)
+
+
+def test_label__word_wrap(gallery, mock_app, tmp_path):
+    path = tmp_path / 'long_file-name.jpg'
+    path.write_bytes(b'\xff\xd8\xff\xe0')
+    _load(gallery, mock_app, [path])
+    assert _index(gallery, path).data(Qt.DisplayRole) == 'long_\u200bfile-\u200bname.jpg'
+
+
+def test_remove_image(gallery, mock_app, image_files):
+    _load_all(gallery, mock_app, image_files)
+    gallery.remove_image(image_files[1])
+    assert gallery.paths == [image_files[0], image_files[2]]
+    assert gallery.get_metadata(image_files[1]) is None
+
+
+def test_clear(gallery, mock_app, image_files):
+    _load_all(gallery, mock_app, image_files)
     gallery.clear()
-
-    assert gallery.images == {}
-    assert gallery.flow_layout.count() == 0
-
-
-def test_load_images(gallery, image_files):
-    """load_images() creates thumbnail cards and emits on_load_images."""
-    on_load = MagicMock()
-    gallery.on_load_images.connect(on_load)
-
-    with patch.object(ThumbnailCard, 'load_image_async'):
-        gallery.load_images(image_files)
-
-    assert len(gallery.images) == 3
-    on_load.assert_called_once()
-    assert len(on_load.call_args[0][0]) == 3
+    assert gallery.paths == []
+    assert gallery.view.help.isVisible()
+    mock_app.threadpool.cancel.assert_called_with(gallery.group)
 
 
-def test_load_images__deduplicates(gallery, image_files):
-    """Loading the same images twice doesn't create duplicates."""
-    with patch.object(ThumbnailCard, 'load_image_async'):
-        gallery.load_images(image_files)
-        gallery.load_images(image_files)
-
-    assert len(gallery.images) == 3
-
-
-def test_load_images__empty(gallery):
-    """Loading empty list is a no-op."""
-    on_load = MagicMock()
-    gallery.on_load_images.connect(on_load)
-    gallery.load_images([])
-
-    assert len(gallery.images) == 0
-    on_load.assert_not_called()
-
-
-def test_load_image__nonexistent_file(gallery):
-    result = gallery.load_image(Path('/nonexistent/image.jpg'))
-    assert result is None
-
-
-def test_load_image__duplicate(gallery, image_files):
-    """load_image returns None if the image is already loaded."""
-    gallery.load_image(image_files[0], delayed_load=True)
-    result = gallery.load_image(image_files[0])
-    assert result is None
-
-
-def test_load_image__creates_card(gallery, image_files):
-    result = gallery.load_image(image_files[0], delayed_load=True)
-
-    assert isinstance(result, ThumbnailCard)
-    assert image_files[0] in gallery.images
-
-
-def test_load_image__clears_help_text(gallery, image_files):
-    """Loading the first image removes the initial help text."""
-    initial_count = gallery.flow_layout.count()
-    assert initial_count > 0  # Help text widget is present
-
-    gallery.load_image(image_files[0], delayed_load=True)
-
-    # Help text was cleared, then the new card was added
-    assert gallery.flow_layout.count() == 1
-
-
-def test_remove_image(gallery, image_files):
-    with patch.object(ThumbnailCard, 'load_image_async'):
-        gallery.load_images(image_files)
-
-    gallery.remove_image(image_files[0])
-
-    assert image_files[0] not in gallery.images
-    assert len(gallery.images) == 2
-
-
-def test_select_image(gallery, image_files):
-    """select_image delegates to the fullscreen image viewer."""
-    with patch.object(ThumbnailCard, 'load_image_async'):
-        gallery.load_images(image_files)
-
+def test_select_image(gallery, mock_app, image_files):
+    _load_all(gallery, mock_app, image_files)
     with patch.object(gallery.image_window, 'display_image_fullscreen') as mock_display:
-        gallery.select_image(image_files[0])
+        gallery.select_image(image_files[1])
+    mock_display.assert_called_once_with(image_files[1], image_files)
 
-    mock_display.assert_called_once_with(image_files[0], list(gallery.images.keys()))
+
+def test_image_window_remove(gallery, mock_app, image_files):
+    _load_all(gallery, mock_app, image_files)
+    gallery.image_window.on_remove.emit(image_files[0])
+    assert gallery.paths == image_files[1:]
 
 
+# --- Drag and drop ---
+
+
+def _url_mime_data(paths: list[Path]) -> QMimeData:
+    mime_data = QMimeData()
+    mime_data.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+    return mime_data
+
+
+def _text_mime_data(paths: list[Path]) -> QMimeData:
+    mime_data = QMimeData()
+    mime_data.setText('\n'.join(str(p) for p in paths))
+    return mime_data
+
+
+@pytest.mark.parametrize('handler', ['dragEnterEvent', 'dragMoveEvent'])
 @pytest.mark.parametrize(
-    'handler',
-    ['dragEnterEvent', 'dragMoveEvent'],
-    ids=['drag_enter', 'drag_move'],
+    'make_mime_data, expected_accepted',
+    [(_url_mime_data, True), (_text_mime_data, False)],
+    ids=['urls', 'text_only'],
 )
-def test_drag_event_accepted(gallery, handler):
-    """Drag enter and move events accept the proposed action."""
+def test_drag_event(gallery, image_files, handler, make_mime_data, expected_accepted):
     event = MagicMock()
+    event.mimeData.return_value = make_mime_data(image_files)
     getattr(gallery, handler)(event)
-    event.acceptProposedAction.assert_called_once()
+    assert event.acceptProposedAction.called is expected_accepted
+    assert event.ignore.called is not expected_accepted
 
 
 def test_drop_event(gallery, image_files):
-    """dropEvent loads images from the dropped mime data."""
     event = MagicMock()
-    event.mimeData.return_value.text.return_value = '\n'.join(str(p) for p in image_files)
-
-    with patch.object(ThumbnailCard, 'load_image_async'):
+    event.mimeData.return_value = _url_mime_data(image_files)
+    with patch.object(gallery, 'load_images') as mock_load:
         gallery.dropEvent(event)
-
     event.acceptProposedAction.assert_called_once()
-    assert len(gallery.images) == 3
+    mock_load.assert_called_once_with(image_files)
 
 
-class _PendingSignalEmitter(QObject):
-    """Minimal helper to emit a frozenset signal in tests."""
+def test_drop_event__text_only(gallery, image_files):
+    event = MagicMock()
+    event.mimeData.return_value = _text_mime_data(image_files)
+    with patch.object(gallery, 'load_images') as mock_load:
+        gallery.dropEvent(event)
+    event.ignore.assert_called_once()
+    mock_load.assert_not_called()
 
-    signal = Signal(object)
 
+def test_view_does_not_accept_drops(gallery):
+    """Drops go to the gallery widget, rather than the view"""
+    assert not gallery.view.viewport().acceptDrops()
+    assert gallery.acceptDrops()
 
-_PENDING_TAXON = frozenset({'taxon', 'tags'})
-_PENDING_ALL = frozenset({'taxon', 'observation', 'tags', 'geo', 'sidecar'})
-_PENDING_EMPTY: frozenset[str] = frozenset()
 
+# --- Pending state and metadata operations ---
 
-@pytest.mark.parametrize(
-    'pending, expected_visible',
-    [(_PENDING_TAXON, True), (_PENDING_EMPTY, False)],
-    ids=['show', 'hide'],
-)
-def test_image_gallery__connect_pending_signal(gallery, image_files, pending, expected_visible):
-    """When the pending signal fires, all loaded cards reflect the new state."""
-    with patch.object(ThumbnailCard, 'load_image_async'):
-        gallery.load_images(image_files)
 
-    emitter = _PendingSignalEmitter()
-    gallery.connect_pending_signal(emitter.signal)
+def _begin(gallery, path: Path, kind: str = 'tag'):
+    return gallery.begin_operation(path, kind)
 
-    emitter.signal.emit(pending)
 
-    for card in gallery.images.values():
-        assert card.icons.pending_container.isHidden() == (not expected_visible)
+def test_pending__all_rows(gallery, mock_app, image_files):
+    _load_all(gallery, mock_app, image_files[:2])
+    gallery.model.set_pending(frozenset({'taxon', 'tags'}))
 
+    assert _pending(gallery, image_files[0]) == {'taxon', 'tags'}
+    assert _pending(gallery, image_files[1]) == {'taxon', 'tags'}
 
-def test_image_gallery__new_card_inherits_pending_state(gallery, image_files):
-    """A card loaded after connect_pending_signal() inherits the current pending state."""
-    emitter = _PendingSignalEmitter()
-    gallery.connect_pending_signal(emitter.signal)
-    emitter.signal.emit(_PENDING_TAXON)
+    # New rows are also pending
+    _load(gallery, mock_app, image_files[2:])
+    assert _pending(gallery, image_files[2]) == {'taxon', 'tags'}
 
-    card = gallery.load_image(image_files[0], delayed_load=True)
+    gallery.model.set_pending(frozenset())
+    assert _pending(gallery, image_files[0]) == frozenset()
 
-    assert not card.icons.pending_container.isHidden()
 
-
-def test_image_gallery__pending_icons_propagate(gallery, image_files):
-    """Pending signal switches per-icon colors on all loaded cards."""
-    with patch.object(ThumbnailCard, 'load_image_async'):
-        gallery.load_images(image_files)
-
-    # Capture pre-signal pixmaps for one card
-    card = next(iter(gallery.images.values()))
-    before = card.icons.taxon_icon.pixmap().toImage()
-
-    emitter = _PendingSignalEmitter()
-    gallery.connect_pending_signal(emitter.signal)
-    emitter.signal.emit(_PENDING_ALL)
-
-    after = card.icons.taxon_icon.pixmap().toImage()
-    assert before != after  # taxon icon swapped to primary color
-
-
-# --- ThumbnailCard ---
-
-
-def test_thumbnail_card__init(thumbnail_card):
-    assert thumbnail_card.image_path == Path('/tmp/test_image.jpg')
-    assert thumbnail_card.metadata is None
-    assert 'test' in thumbnail_card.label.text()
-    assert 'image' in thumbnail_card.label.text()
-
-
-def test_thumbnail_card__set_metadata(thumbnail_card, mock_metadata):
-    """set_metadata updates metadata, tooltip, and emits on_loaded."""
-    on_loaded = MagicMock()
-    thumbnail_card.on_loaded.connect(on_loaded)
-    thumbnail_card.set_metadata(mock_metadata)
-    assert thumbnail_card.metadata is mock_metadata
-    assert thumbnail_card.toolTip() == 'Test summary'
-    on_loaded.assert_called_once_with(thumbnail_card)
-
-
-@pytest.mark.parametrize(
-    'button, signal_name',
-    [(Qt.LeftButton, 'on_select'), (Qt.MiddleButton, 'on_remove')],
-    ids=['left_click_selects', 'middle_click_removes'],
-)
-def test_thumbnail_card__mouse_click(thumbnail_card, qtbot, button, signal_name):
-    handler = MagicMock()
-    getattr(thumbnail_card, signal_name).connect(handler)
-    qtbot.mouseClick(thumbnail_card, button)
-    handler.assert_called_once_with(thumbnail_card.image_path)
-
-
-@pytest.mark.parametrize(
-    'method, signal_name',
-    [('remove', 'on_remove'), ('select', 'on_select')],
-    ids=['remove', 'select'],
-)
-def test_thumbnail_card__signal(thumbnail_card, method, signal_name):
-    handler = MagicMock()
-    getattr(thumbnail_card, signal_name).connect(handler)
-    getattr(thumbnail_card, method)()
-    handler.assert_called_once_with(thumbnail_card.image_path)
-
-
-@pytest.mark.parametrize(
-    'has_observation, expected_prefix',
-    [(True, 'observation'), (False, 'taxon')],
-    ids=['observation', 'taxon'],
-)
-def test_thumbnail_card__copy_flickr_tags(
-    thumbnail_card, mock_metadata, has_observation, expected_prefix
-):
-    """copy_flickr_tags copies tags to clipboard and emits message based on metadata."""
-    mock_metadata.has_observation = has_observation
-    thumbnail_card.metadata = mock_metadata
-    on_copy = MagicMock()
-    thumbnail_card.on_copy.connect(on_copy)
-
-    with patch('naturtag.controllers.image_gallery.QApplication.clipboard') as mock_clipboard:
-        thumbnail_card.copy_flickr_tags()
-
-    mock_clipboard.return_value.setText.assert_called_once_with('tag1 tag2')
-    on_copy.assert_called_once()
-    message = on_copy.call_args[0][0]
-    assert expected_prefix in message
-    assert 'copied to clipboard' in message
-
-
-def test_thumbnail_card__update_metadata(thumbnail_card, mock_metadata):
-    """update_metadata sets metadata and triggers the pulse animation."""
-    with patch.object(thumbnail_card, 'pulse') as mock_pulse:
-        thumbnail_card.update_metadata(mock_metadata)
-
-    assert thumbnail_card.metadata is mock_metadata
-    mock_pulse.assert_called_once()
-
-
-@pytest.mark.parametrize('pending', [True, False], ids=['show', 'hide'])
-def test_thumbnail_card__set_pending(thumbnail_card, pending):
-    """set_pending() on ThumbnailCard delegates to its icons."""
-    thumbnail_card.set_pending(pending)
-    assert thumbnail_card.icons.pending_container.isHidden() == (not pending)
-
-
-# --- ThumbnailContextMenu ---
-
-
-@pytest.mark.parametrize(
-    'has_taxon, has_observation, expected_enabled_count',
-    [
-        (True, True, 7),
-        (False, False, 2),
-        (True, False, 5),
-        (False, True, 4),
-    ],
-    ids=['all_metadata', 'no_metadata', 'taxon_only', 'observation_only'],
-)
-def test_context_menu__actions_enabled(
-    thumbnail_card, mock_metadata, has_taxon, has_observation, expected_enabled_count
-):
-    """Correct number of actions are enabled based on available metadata."""
-    mock_metadata.has_taxon = has_taxon
-    mock_metadata.has_observation = has_observation
-    thumbnail_card.metadata = mock_metadata
-
-    thumbnail_card.context_menu.refresh_actions(thumbnail_card)
-
-    actions = thumbnail_card.context_menu.actions()
-    assert len(actions) == 7  # Always 7 actions total
-    enabled = [a for a in actions if a.isEnabled()]
-    assert len(enabled) == expected_enabled_count
-
-
-# --- ThumbnailMetaIcons ---
-
-
-@pytest.mark.parametrize('pending', [True, False], ids=['show', 'hide'])
-def test_thumbnail_meta_icons__set_pending(thumbnail_card, pending):
-    """set_pending() controls hidden state of the pending container."""
-    thumbnail_card.icons.set_pending(pending)
-    assert thumbnail_card.icons.pending_container.isHidden() == (not pending)
-
-
-@pytest.mark.parametrize(
-    'pending, pending_icons, non_pending_icons',
-    [
-        (
-            frozenset({'taxon', 'tags'}),
-            ['taxon_icon', 'tag_icon'],
-            ['observation_icon', 'geo_icon', 'sidecar_icon'],
-        ),
-        (
-            frozenset({'taxon', 'observation', 'geo', 'tags', 'sidecar'}),
-            ['taxon_icon', 'observation_icon', 'geo_icon', 'tag_icon', 'sidecar_icon'],
-            [],
-        ),
-    ],
-    ids=['taxon_only', 'all'],
-)
-def test_thumbnail_meta_icons__set_pending_icons(
-    thumbnail_card, pending, pending_icons, non_pending_icons
-):
-    """set_pending_icons() switches only the matching icons to primary color."""
-    icons = thumbnail_card.icons
-    # Capture secondary pixmaps before any pending state
-    before = {
-        name: getattr(icons, name).pixmap().toImage() for name in pending_icons + non_pending_icons
-    }
-
-    icons.set_pending_icons(pending)
-
-    for name in pending_icons:
-        assert getattr(icons, name).pixmap().toImage() != before[name], f'{name} should be primary'
-    for name in non_pending_icons:
-        assert getattr(icons, name).pixmap().toImage() == before[name], (
-            f'{name} should stay secondary'
-        )
-
-
-def test_thumbnail_meta_icons__set_pending_icons__clears_on_empty(thumbnail_card):
-    """set_pending_icons(frozenset()) restores icons to their original secondary pixmaps."""
-    icons = thumbnail_card.icons
-    before = icons.taxon_icon.pixmap().toImage()
-
-    icons.set_pending_icons(frozenset({'taxon', 'tags'}))
-    icons.set_pending_icons(frozenset())
-
-    assert icons.taxon_icon.pixmap().toImage() == before
-
-
-def test_thumbnail_card__update_metadata_resets_pending_icons(thumbnail_card, mock_metadata):
-    """update_metadata() resets pending icon highlighting back to secondary color."""
-    icons = thumbnail_card.icons
-    before = icons.taxon_icon.pixmap().toImage()
-
-    icons.set_pending_icons(frozenset({'taxon', 'tags'}))
-    assert icons.taxon_icon.pixmap().toImage() != before  # confirm it changed
-
-    with patch.object(thumbnail_card, 'pulse'):
-        thumbnail_card.update_metadata(mock_metadata)
-
-    assert icons.taxon_icon.pixmap().toImage() == before  # reset to secondary
-
-
-# --- MetaThumbnail ---
-
-
-def test_meta_thumbnail__get_pixmap_meta__returns_placeholder_on_error(qtbot):
-    """get_pixmap_meta returns (None, metadata, error_str) when thumbnail generation fails,
-    so the caller can show a placeholder image instead of crashing.
+def test_pending__tag_clears_only_that_row(gallery, mock_app, image_files):
+    """A successful tag clears pending indicators for its own row. Selecting a source again (even
+    with identical keys) makes the row pending again.
     """
-    from PySide6.QtWidgets import QWidget
+    _load_all(gallery, mock_app, image_files[:2])
+    gallery.model.set_pending(frozenset({'taxon'}))
+    operation = _begin(gallery, image_files[0])
+    state = _state(summary='Tagged')
 
-    parent = QWidget()
-    qtbot.addWidget(parent)
-    thumbnail = MetaThumbnail(parent)
-    qtbot.addWidget(thumbnail)
+    gallery.update_metadata(operation, state)
 
-    with (
-        patch(
-            'naturtag.controllers.image_gallery.generate_thumbnail',
-            side_effect=ValueError('No embedded thumbnail found in RAW file'),
-        ),
-        patch('naturtag.controllers.image_gallery.DerivedMetadata') as mock_meta_cls,
-    ):
-        mock_meta_cls.return_value = MagicMock()
-        image, metadata, error = thumbnail.get_pixmap_meta(Path('/test/photo.ORF'))
+    assert _pending(gallery, image_files[0]) == frozenset()
+    assert _pending(gallery, image_files[1]) == {'taxon'}
+    assert gallery.get_metadata(image_files[0]) is state.metadata
+    assert _index(gallery, image_files[0]).data(PulseRole) is not None
 
-    assert image is None
-    assert 'No embedded thumbnail found in RAW file' in error
-    assert metadata is mock_meta_cls.return_value
+    gallery.model.set_pending(frozenset({'taxon'}))
+    assert _pending(gallery, image_files[0]) == {'taxon'}
 
 
-# --- Error handling ---
+def test_pending__tag_finishes_after_new_selection(gallery, mock_app, image_files):
+    """If tag A finishes after selecting source B, A's metadata is shown, and B stays pending"""
+    _load_all(gallery, mock_app, image_files[:1])
+    gallery.model.set_pending(frozenset({'taxon'}))
+    operation_a = _begin(gallery, image_files[0])
+    gallery.model.set_pending(frozenset({'observation'}))
+    state_a = _state(summary='A')
+
+    gallery.update_metadata(operation_a, state_a)
+
+    assert gallery.get_metadata(image_files[0]) is state_a.metadata
+    assert _pending(gallery, image_files[0]) == {'observation'}
 
 
 @pytest.mark.parametrize(
-    'error, expected_hidden, expected_tooltip',
-    [
-        ('Something went wrong', False, 'Something went wrong'),
-        (None, True, ''),
-    ],
-    ids=['error', 'no_error'],
+    'kind, result', [('refresh', _state()), ('tag', None)], ids=['refresh', 'failed']
 )
-def test_thumbnail_meta_icons__set_error(thumbnail_card, error, expected_hidden, expected_tooltip):
-    """set_error() controls hidden state and tooltip of the error container."""
-    thumbnail_card.icons.set_error(error)
-    assert thumbnail_card.icons.error_container.isHidden() == expected_hidden
-    assert expected_tooltip in thumbnail_card.icons.error_icon.toolTip()
+def test_pending__refresh_or_failure_keeps_pending(gallery, mock_app, image_files, kind, result):
+    _load_all(gallery, mock_app, image_files[:1])
+    gallery.model.set_pending(frozenset({'taxon'}))
+    gallery.update_metadata(_begin(gallery, image_files[0], kind), result)
+    assert _pending(gallery, image_files[0]) == {'taxon'}
 
 
-def test_thumbnail_card__load_image__error(thumbnail_card, mock_metadata):
-    """load_image() shows error icon when thumbnail generation raises."""
-    with (
-        patch(
-            'naturtag.controllers.image_gallery.generate_thumbnail',
-            side_effect=OSError('bad file'),
+def test_update_metadata__empty_result_keeps_metadata(gallery, mock_app, image_files):
+    (signals,) = _load(gallery, mock_app, image_files[:1])
+    loaded = _state(summary='Loaded')
+    _finish_load(signals, state=loaded)
+
+    gallery.update_metadata(_begin(gallery, image_files[0], 'refresh'), None)
+
+    assert gallery.get_metadata(image_files[0]) is loaded.metadata
+    assert _index(gallery, image_files[0]).data(PulseRole) is None
+
+
+def test_pulse__ended_after_animation(qtbot, gallery, mock_app, image_files):
+    """Reading a row's pulse doesn't change it; pulses are ended when the animation finishes"""
+    _load_all(gallery, mock_app, image_files[:2])
+    gallery.model.pulse(image_files[0])
+    index = _index(gallery, image_files[0])
+    assert index.data(PulseRole) is not None
+    assert gallery.model.pulsing_rows() == [0]
+
+    qtbot.waitUntil(lambda: gallery.model.pulsing_rows() == [], timeout=3000)
+    assert index.data(PulseRole) is None
+
+
+def test_pulses_expire_independently(
+    qtbot: QtBot, gallery: ImageGallery, image_files: list[Path]
+) -> None:
+    first, second, third = image_files
+    gallery.model.add_paths(image_files)
+    with patch('naturtag.controllers.image_gallery.monotonic', return_value=1.0) as now:
+        gallery.model.pulse(first)
+        now.return_value += PULSE_DURATION_MS / 1000 + 0.1
+        gallery.model.pulse(second)
+        qtbot.waitUntil(lambda: gallery.model.pulsing_rows() == [1])
+        assert _index(gallery, first).data(PulseRole) is None
+        assert _index(gallery, second).data(PulseRole) is not None
+
+        gallery.remove_image(first)
+        assert gallery.model.pulsing_rows() == [0]
+        gallery.remove_image(second)
+        gallery.model.pulse(third)
+        gallery.clear()
+        assert gallery.model.pulsing_rows() == []
+
+
+def test_pulse_repaints_only_visible_rows(gallery: ImageGallery) -> None:
+    paths = [Path(f'image-{i}.jpg') for i in range(30)]
+    gallery.model.add_paths(paths)
+    view = gallery.view
+    view.doItemsLayout()
+    viewport = view.viewport()
+    first = view.visualRect(gallery.model.index(0))
+    last = view.visualRect(gallery.model.index(len(paths) - 1))
+    assert viewport.rect().intersects(first)
+    assert not viewport.rect().intersects(last)
+    gallery.model.pulse(paths[0])
+    gallery.model.pulse(paths[-1])
+    with patch.object(viewport, 'update') as update:
+        view._repaint_pulsing()
+    update.assert_called_once_with(first)
+
+
+def test_update_metadata__latest_operation_wins(gallery, mock_app, image_files):
+    """An older write that finishes after a newer one doesn't replace its metadata"""
+    _load_all(gallery, mock_app, image_files[:1])
+    first, second = _begin(gallery, image_files[0]), _begin(gallery, image_files[0])
+    second_state = _state(summary='Second')
+
+    gallery.update_metadata(second, second_state)
+    gallery.update_metadata(first, _state(summary='First'))
+
+    assert gallery.get_metadata(image_files[0]) is second_state.metadata
+
+
+def test_late_initial_load_after_tagging(gallery, mock_app, image_files):
+    """An initial load that finishes after a write supplies the thumbnail, but keeps the newer
+    metadata
+    """
+    (signals,) = _load(gallery, mock_app, image_files[:1])
+    tagged = _state(summary='Tagged')
+    gallery.update_metadata(_begin(gallery, image_files[0]), tagged)
+
+    _finish_load(signals, state=_state(summary='Stale'))
+
+    index = _index(gallery, image_files[0])
+    assert gallery.get_metadata(image_files[0]) is tagged.metadata
+    assert index.data(Qt.ToolTipRole) == 'Tagged'
+    assert not index.data(Qt.DecorationRole).isNull()
+
+
+@pytest.mark.parametrize('remove', ['remove', 'clear'])
+def test_stale_callbacks_after_readding(gallery, mock_app, image_files, remove):
+    """Results for an image that was removed and added again don't affect the new row"""
+    path = image_files[0]
+    (old_load,) = _load(gallery, mock_app, [path])
+    old_write = _begin(gallery, path)
+    if remove == 'remove':
+        gallery.remove_image(path)
+    else:
+        gallery.clear()
+    _load(gallery, mock_app, [path])
+
+    _finish_load(old_load, state=_state(summary='Old load'))
+    gallery.update_metadata(old_write, _state(summary='Old write'))
+
+    index = _index(gallery, path)
+    assert gallery.get_metadata(path) is None
+    assert index.data(Qt.DecorationRole) is None
+    assert gallery.is_loading
+
+
+@pytest.mark.parametrize('failure', ['thumbnail', 'worker'])
+def test_stale_load_error_after_clear(
+    gallery: ImageGallery, mock_app: MagicMock, image_files: list[Path], failure: str
+) -> None:
+    """An old error shouldn't replace the status message after clearing the gallery."""
+    (load,) = _load(gallery, mock_app, image_files[:1])
+    gallery.clear()
+    on_message = MagicMock()
+    gallery.on_message.connect(on_message)
+
+    if failure == 'thumbnail':
+        load.on_result.emit((None, _state(), 'bad thumbnail'))
+    else:
+        load.on_error.emit(OSError('unreadable'))
+
+    on_message.assert_not_called()
+
+
+# --- Model consistency ---
+
+
+def test_model__pending_operations_follow_shifted_rows(image_files: list[Path]) -> None:
+    """Removing an earlier row doesn't redirect pending loads or writes to another image."""
+    model = ImageGalleryModel()
+    first, second, third = image_files
+    loads = model.add_paths(image_files)
+    write = model.begin_operation(third, 'tag')
+    assert write is not None
+
+    model.remove(first)
+    assert not model.contains(first)
+    model.add_paths([first])
+    assert [model.row_of(path) for path in image_files] == [2, 0, 1]
+
+    assert model.apply_load(loads[second], None, _state('Loaded'), None)
+    assert model.update_metadata(write, _state('Tagged'))
+    assert not model.apply_load(loads[first], None, _state('Stale'), None)
+    assert model.index(0).data(Qt.ToolTipRole) == 'Loaded'
+    assert model.index(1).data(Qt.ToolTipRole) == 'Tagged'
+    assert model.index(2).data(Qt.ToolTipRole) is None
+
+
+def test_model__consistency(qtmodeltester, qtbot, mock_app, image_files):
+    model = ImageGalleryModel()
+    qtmodeltester.check(model)
+    model.add_paths(image_files)
+    model.remove(image_files[1])
+    model.set_pending(frozenset({'taxon'}))
+    model.clear()
+    model.add_paths(image_files[:1])
+    qtmodeltester.check(model)
+
+
+# --- Context menu ---
+
+
+@pytest.mark.parametrize(
+    'metadata_kwargs, expected_enabled',
+    [
+        ({'taxon_id': 42, 'observation_id': 99}, [True, True, True, True, True, True, True]),
+        ({'taxon_id': 42, 'observation_id': None}, [True, True, False, False, True, True, True]),
+        (
+            {'taxon_id': None, 'observation_id': None},
+            [False, False, False, False, False, True, True],
         ),
-        patch('naturtag.controllers.image_gallery.DerivedMetadata', return_value=mock_metadata),
+        (None, [False, False, False, False, False, True, True]),
+    ],
+    ids=['taxon_and_observation', 'taxon_only', 'no_ids', 'no_metadata'],
+)
+def test_context_menu__actions_enabled(gallery, metadata_kwargs, expected_enabled):
+    metadata = _metadata(**metadata_kwargs) if metadata_kwargs is not None else None
+    menu = gallery.view.context_menu
+    menu.refresh_actions(Path('/tmp/image.jpg'), metadata)
+    assert [a.isEnabled() for a in menu.actions()] == expected_enabled
+
+
+def _menu_action(gallery, path: Path, text: str):
+    menu = gallery.view.context_menu
+    menu.refresh_actions(path, gallery.get_metadata(path))
+    return next(a for a in menu.actions() if a.text() == text)
+
+
+@pytest.mark.parametrize(
+    'text, signal_name, expected_id',
+    [('View Taxon', 'on_view_taxon_id', 42), ('View Observation', 'on_view_observation_id', 99)],
+)
+def test_context_menu__view_in_app(gallery, mock_app, image_files, text, signal_name, expected_id):
+    _load_all(gallery, mock_app, image_files[:1])
+    handler = MagicMock()
+    getattr(gallery, signal_name).connect(handler)
+    _menu_action(gallery, image_files[0], text).trigger()
+    handler.assert_called_once_with(expected_id)
+
+
+@pytest.mark.parametrize(
+    'text, expected_url',
+    [
+        ('View Taxon on iNat', 'https://www.inaturalist.org/taxa/42'),
+        ('View Observation on iNat', 'https://www.inaturalist.org/observations/99'),
+    ],
+)
+def test_context_menu__view_in_browser(gallery, mock_app, image_files, text, expected_url):
+    _load_all(gallery, mock_app, image_files[:1])
+    with patch('naturtag.controllers.image_gallery.webbrowser.open') as mock_open:
+        _menu_action(gallery, image_files[0], text).trigger()
+    mock_open.assert_called_once_with(expected_url)
+
+
+def test_context_menu__copy_flickr_tags(gallery, mock_app, image_files):
+    _load_all(gallery, mock_app, image_files[:1])
+    on_message = MagicMock()
+    gallery.on_message.connect(on_message)
+
+    _menu_action(gallery, image_files[0], 'Copy Flickr tags').trigger()
+
+    assert QApplication.clipboard().text() == 'tag1 tag2'
+    on_message.assert_called_once_with('Tags for observation 99 copied to clipboard')
+    assert _index(gallery, image_files[0]).data(PulseRole) is not None
+
+
+def test_context_menu__open_folder(gallery, mock_app, image_files):
+    _load_all(gallery, mock_app, image_files[:1])
+    with patch('naturtag.controllers.image_gallery.QDesktopServices.openUrl') as mock_open:
+        _menu_action(gallery, image_files[0], 'Open containing folder').trigger()
+    assert mock_open.call_args.args[0] == QUrl.fromLocalFile(str(image_files[0].parent))
+
+
+def test_context_menu__remove_error_row(gallery, mock_app, image_files):
+    (signals,) = _load(gallery, mock_app, image_files[:1])
+    signals.on_error.emit(OSError('broken'))
+    _menu_action(gallery, image_files[0], 'Remove image').trigger()
+    assert gallery.paths == []
+
+
+# --- Mouse and keyboard ---
+
+
+def _click(qtbot, gallery, path: Path, button):
+    qtbot.wait(10)  # Let the view lay out items
+    rect = gallery.view.visualRect(_index(gallery, path))
+    qtbot.mouseClick(gallery.view.viewport(), button, pos=rect.center())
+
+
+def test_mouse__left_click_opens_fullscreen(qtbot, gallery, mock_app, image_files):
+    _load_all(gallery, mock_app, image_files)
+    with patch.object(gallery.image_window, 'display_image_fullscreen') as mock_display:
+        _click(qtbot, gallery, image_files[1], Qt.LeftButton)
+    mock_display.assert_called_once_with(image_files[1], image_files)
+
+
+def test_mouse__middle_click_removes(qtbot, gallery, mock_app, image_files):
+    _load_all(gallery, mock_app, image_files)
+    _click(qtbot, gallery, image_files[1], Qt.MiddleButton)
+    assert gallery.paths == [image_files[0], image_files[2]]
+
+
+def test_mouse__error_row_not_opened(qtbot, gallery, mock_app, image_files):
+    (signals,) = _load(gallery, mock_app, image_files[:1])
+    signals.on_error.emit(OSError('broken'))
+    with patch.object(gallery.image_window, 'display_image_fullscreen') as mock_display:
+        _click(qtbot, gallery, image_files[0], Qt.LeftButton)
+    mock_display.assert_not_called()
+
+
+@pytest.mark.parametrize('key', [Qt.Key_Return, Qt.Key_Enter])
+def test_keyboard__enter_opens_fullscreen(qtbot, gallery, mock_app, image_files, key):
+    _load_all(gallery, mock_app, image_files)
+    gallery.view.setCurrentIndex(_index(gallery, image_files[2]))
+    with patch.object(gallery.image_window, 'display_image_fullscreen') as mock_display:
+        qtbot.keyClick(gallery.view, key)
+    mock_display.assert_called_once_with(image_files[2], image_files)
+
+
+def test_keyboard__delete_removes(qtbot, gallery, mock_app, image_files):
+    _load_all(gallery, mock_app, image_files)
+    gallery.view.setCurrentIndex(_index(gallery, image_files[0]))
+    qtbot.keyClick(gallery.view, Qt.Key_Delete)
+    assert gallery.paths == image_files[1:]
+
+
+# --- Painting and tooltips ---
+
+
+def _tooltip(gallery, index, pos: QPoint) -> str | None:
+    view = gallery.view
+    option = MagicMock()
+    option.rect = view.visualRect(index)
+    event = QHelpEvent(QEvent.ToolTip, pos, view.viewport().mapToGlobal(pos))
+    with patch('naturtag.controllers.image_gallery.QToolTip.showText') as mock_show:
+        view.delegate.helpEvent(event, view, option, index)
+    return mock_show.call_args.args[1] if mock_show.called else None
+
+
+def test_paint_and_tooltips__no_file_io(qtbot, gallery, mock_app, image_files):
+    """Painting and tooltips use cached values, without any filesystem checks"""
+    futures = _load(gallery, mock_app, image_files)
+    _finish_load(futures[0], state=_state(summary='Summary'))
+    futures[1].on_result.emit((None, _state(), 'broken image'))
+    gallery.model.set_pending(frozenset({'taxon'}))
+    gallery.model.pulse(image_files[0])
+    qtbot.wait(10)
+    delegate = gallery.view.delegate
+    index_0, index_1 = _index(gallery, image_files[0]), _index(gallery, image_files[1])
+    rect_0, rect_1 = gallery.view.visualRect(index_0), gallery.view.visualRect(index_1)
+
+    with (
+        patch.object(Path, 'is_file', side_effect=AssertionError('is_file')),
+        patch.object(Path, 'exists', side_effect=AssertionError('exists')),
+        patch.object(Path, 'stat', side_effect=AssertionError('stat')),
     ):
-        thumbnail_card.load_image()
+        for _ in range(3):
+            assert not gallery.view.grab().isNull()
+        summary_tooltip = _tooltip(gallery, index_0, rect_0.topLeft() + QPoint(20, 20))
+        pending_tooltip = _tooltip(gallery, index_0, delegate.pending_icon_rect(rect_0).center())
+        error_tooltip = _tooltip(gallery, index_1, delegate.error_icon_rect(rect_1).center())
 
-    assert not thumbnail_card.icons.error_container.isHidden()
-    assert 'bad file' in thumbnail_card.icons.error_icon.toolTip()
-
-
-def test_thumbnail_card__load_image_async__error_signal(thumbnail_card):
-    """on_load_error signal from MetaThumbnail triggers the error icon after load_image_async."""
-    thumbnail_card.load_image_async(MagicMock())
-
-    # Simulate error signal firing from MetaThumbnail
-    thumbnail_card.image.on_load_error.emit('network timeout')
-
-    assert not thumbnail_card.icons.error_container.isHidden()
-    assert 'network timeout' in thumbnail_card.icons.error_icon.toolTip()
+    assert summary_tooltip == 'Summary'
+    assert pending_tooltip == PENDING_TOOLTIP
+    assert error_tooltip == 'Error loading image: broken image'

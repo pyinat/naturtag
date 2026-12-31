@@ -3,20 +3,20 @@
 import webbrowser
 from collections import deque
 from logging import getLogger
-from typing import Iterator
 
 from pyinaturalist import Taxon
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QGroupBox, QPushButton, QWidget
 
-from naturtag.constants import SIZE_SM
+from naturtag.constants import SIZE_SM, Priority
+from naturtag.controllers import get_app
 from naturtag.storage import AppState
+from naturtag.utils.tasks import task_group
 from naturtag.widgets import (
     HorizontalLayout,
     ScrollableGridArea,
     StylableWidget,
     TaxonImageWindow,
-    TaxonInfoCard,
     TaxonList,
     set_pixmap_async,
 )
@@ -46,15 +46,15 @@ class TaxonInfoSection(StylableWidget):
         self.displayed_taxon: Taxon = None
 
         self.group_box = QGroupBox('No taxon selected')
-        self.layout = HorizontalLayout(self)
+        self.section_layout = HorizontalLayout(self)
         root = VerticalLayout(self.group_box)
         images_container = QWidget()
         images_container.setMaximumHeight(316)
         images = HorizontalLayout(images_container)
         images.setContentsMargins(0, 0, 0, 0)
         root.addWidget(images_container)
-        self.layout.addWidget(self.group_box)
-        self.layout.setAlignment(Qt.AlignTop)
+        self.section_layout.addWidget(self.group_box)
+        self.section_layout.setAlignment(Qt.AlignTop)
 
         # Medium taxon default photo
         self.image = TaxonPhoto(hover_icon=True, hover_event=False)  # Disabled until first load
@@ -124,6 +124,11 @@ class TaxonInfoSection(StylableWidget):
         self.image_window = TaxonImageWindow()
         self.image.on_click.connect(self.image_window.display_taxon_fullscreen)
 
+    @property
+    def thumbnail_group(self) -> str:
+        """Thread pool group for additional thumbnails"""
+        return task_group(self, 'images')
+
     def load(self, taxon: Taxon):
         """Load default photo + additional thumbnails"""
         if self.displayed_taxon and taxon.id == self.displayed_taxon.id:
@@ -148,17 +153,18 @@ class TaxonInfoSection(StylableWidget):
             self.image,
             photo=taxon.default_photo,
             size='medium',
-            priority=QThread.HighPriority,
+            priority=Priority.HIGH,
         )
         self._update_buttons()
 
-        # Load additional thumbnails
+        # Load additional thumbnails, and drop any queued requests for previous ones
+        get_app().threadpool.cancel(self.thumbnail_group)
         self.thumbnails.clear()
         for i, photo in enumerate(taxon.taxon_photos[1:11] if taxon.taxon_photos else []):
             thumb = TaxonPhoto(taxon=taxon, idx=i + 1, rounded=True)
             thumb.setFixedSize(*SIZE_SM)
             thumb.on_click.connect(self.image_window.display_taxon_fullscreen)
-            set_pixmap_async(thumb, photo=photo, size='thumbnail')
+            set_pixmap_async(thumb, photo=photo, size='thumbnail', group=self.thumbnail_group)
             self.thumbnails.addWidget(thumb)
 
     def prev(self):
@@ -198,19 +204,19 @@ class TaxonomySection(StylableWidget):
 
     def __init__(self, user_taxa: AppState):
         super().__init__()
-        self.layout = HorizontalLayout(self)
+        self.section_layout = HorizontalLayout(self)
 
-        self.ancestors_group = self.layout.add_group(
+        self.ancestors_group = self.section_layout.add_group(
             'Ancestors', min_width=400, max_width=500, policy_min_height=False
         )
         self.ancestors_list = TaxonList(user_taxa)
-        self.ancestors_group.addWidget(self.ancestors_list.scroller)
+        self.ancestors_group.addWidget(self.ancestors_list)
 
-        self.children_group = self.layout.add_group(
+        self.children_group = self.section_layout.add_group(
             'Children', min_width=400, max_width=500, policy_min_height=False
         )
         self.children_list = TaxonList(user_taxa)
-        self.children_group.addWidget(self.children_list.scroller)
+        self.children_group.addWidget(self.children_list)
 
     def load(self, taxon: Taxon):
         """Populate taxon ancestors and children"""
@@ -220,11 +226,10 @@ class TaxonomySection(StylableWidget):
             return text + (f' ({len(items)})' if items else '')
 
         self.ancestors_group.set_title(get_label('Ancestors', taxon.ancestors))
-        self.ancestors_list.set_taxa(taxon.ancestors)
+        self.ancestors_list.set_items(taxon.ancestors)
         self.children_group.set_title(get_label('Children', taxon.children))
-        self.children_list.set_taxa(taxon.children)
+        self.children_list.set_items(taxon.children)
 
     @property
-    def taxa(self) -> Iterator['TaxonInfoCard']:
-        yield from self.ancestors_list.cards
-        yield from self.children_list.cards
+    def taxon_lists(self) -> tuple[TaxonList, TaxonList]:
+        return (self.ancestors_list, self.children_list)

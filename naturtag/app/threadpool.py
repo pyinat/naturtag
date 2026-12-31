@@ -1,9 +1,11 @@
 """Adapted from examples in Python & Qt6 by Martin Fitzpatrick"""
 
-from collections import defaultdict
+import threading
+import warnings
+import weakref
 from logging import getLogger
 from threading import RLock
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -17,7 +19,10 @@ from PySide6.QtCore import (
     Slot,
 )
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QProgressBar
+from shiboken6 import delete as shiboken_delete
 from shiboken6 import isValid
+
+from naturtag.constants import Priority
 
 logger = getLogger(__name__)
 
@@ -26,74 +31,212 @@ logger = getLogger(__name__)
 class ThreadPool(QThreadPool):
     """Thread pool that enqueues jobs to ber run from separate thread(s), and updates a progress
     bar.
+
+    Interactive jobs run on this pool and are shown in the progress bar. Long-running background
+    jobs (like thumbnail pre-caching) can instead run on :py:attr:`background`, a separate
+    single-threaded pool with low thread priority, which isn't included in progress.
+
+    Result handlers should be passed to :py:meth:`schedule` or :py:meth:`schedule_paginator`, so
+    they are connected before the job starts. A fast job may finish before the scheduling method
+    returns, so handlers connected to the returned signals afterward may miss results.
     """
 
     def __init__(self, num_workers: int = 0, **kwargs):
         super().__init__(**kwargs)
         self.progress = ProgressBar()
-        self._group_workers: dict[str, list[QRunnable]] = defaultdict(list)
+        self.background = QThreadPool()
+        self.background.setMaxThreadCount(1)
+        self.background.setThreadPriority(QThread.LowPriority)
+
+        self._group_workers: dict[str, set[BaseWorker]] = {}
         self._group_lock = RLock()
-        # Keep worker references to prevent premature python GC while queued signals are still live
+        # Keep worker references until final signal delivery, so queued signals stay live
         self._live_workers: set[BaseWorker] = set()
+        self._live_chains: set[PageChain] = set()
+        # Incremented when progress is reset, so progress from older jobs is ignored
+        self._progress_epoch = 0
         if num_workers:
             self.setMaxThreadCount(num_workers)
 
     def schedule(
         self,
         callback: Callable,
-        priority: QThread.Priority = QThread.NormalPriority,
+        priority: Priority = Priority.NORMAL,
         total_results: Optional[int] = None,
         increment_length: bool = False,
         group: str | None = None,
+        *,
+        background: bool = False,
+        on_result: Callable | None = None,
+        on_error: Callable | None = None,
+        on_finished: Callable | None = None,
         **kwargs,
     ) -> 'WorkerSignals':
-        """Schedule a task to be run by the next available worker thread"""
-        self.progress.add(total_results or 1)
+        """Schedule a task to be run by the next available worker thread
+
+        Args:
+            callback: Function to run in a worker thread
+            priority: Queue priority
+            total_results: Number of progress units to reserve for this task
+            increment_length: Advance progress by the length of a list result
+            group: Optional group name, for cancelling queued tasks with :py:meth:`cancel`
+            background: Run on the background pool, and don't show progress
+            on_result: Called with the callback's return value
+            on_error: Called with any exception raised by the callback
+            on_finished: Called after the task has finished, whether or not it succeeded
+            kwargs: Keyword arguments for the callback
+        """
         worker = Worker(callback, increment_length=increment_length, **kwargs)
-        worker.signals.on_progress.connect(self.progress.advance)
-        self._register_worker(worker, group)
-        self.start(worker, priority.value)
-        return worker.signals
+        return self._start_worker(
+            worker,
+            priority,
+            total_results,
+            group,
+            background,
+            on_result=on_result,
+            on_error=on_error,
+            on_finished=on_finished,
+        )
 
     def schedule_paginator(
         self,
         callback: Callable,
-        priority: QThread.Priority = QThread.NormalPriority,
+        priority: Priority = Priority.NORMAL,
         total_results: Optional[int] = None,
         group: str | None = None,
+        *,
+        background: bool = False,
+        yield_between_pages: bool = False,
+        on_result: Callable | None = None,
+        on_error: Callable | None = None,
+        on_complete: Callable | None = None,
+        on_finished: Callable | None = None,
         **kwargs,
     ) -> 'WorkerSignals':
-        """Schedule a task to be run by the next available worker thread"""
-        self.progress.add(total_results or 1)
+        """Schedule a paginated task to be run by the next available worker thread
+
+        Args:
+            callback: Generator function that yields pages of results
+            yield_between_pages: Fetch each page in a separate task, so other queued tasks can run
+                between pages instead of waiting for all pages
+            on_result: Called with each page of results
+            on_error: Called with any exception raised by the callback
+            on_complete: Called after all pages were yielded successfully
+            on_finished: Called after the task has finished, whether or not it succeeded
+
+        See :py:meth:`schedule` for other arguments.
+        """
+        handlers = {
+            'on_result': on_result,
+            'on_error': on_error,
+            'on_complete': on_complete,
+            'on_finished': on_finished,
+        }
+        if yield_between_pages:
+            chain = PageChain(self, callback, kwargs, priority, group, background)
+            self._live_chains.add(chain)
+            chain.start(total_results or 1, **handlers)
+            return chain.signals
+
         worker = PaginatedWorker(callback, **kwargs)
-        worker.signals.on_progress.connect(self.progress.advance)
+        return self._start_worker(
+            worker, priority, total_results, group, background, track_progress=True, **handlers
+        )
+
+    def _start_worker(
+        self,
+        worker: 'BaseWorker',
+        priority: Priority,
+        total_results: Optional[int],
+        group: str | None,
+        background: bool = False,
+        track_progress: bool = True,
+        **handlers: Callable | None,
+    ) -> 'WorkerSignals':
+        """Connect handlers, progress, and cleanup to a worker, and then start it"""
+        signals = worker.signals
+        _connect_handlers(signals, handlers)
+        worker.pool = self.background if background else self
+        if track_progress and not background:
+            worker.progress = self.reserve_progress(total_results or 1)
+            signals.on_progress.connect(worker.progress.advance)
         self._register_worker(worker, group)
-        self.start(worker, priority.value)
-        return worker.signals
+
+        # start() releases the GIL, and then PySide adds a reference from the pool to the worker,
+        # which is removed when the worker is deleted. If a fast worker finished and was deleted
+        # before start() returned, that reference would never be removed. So the worker waits for
+        # start() to return before running.
+        worker.start_gate.clear()
+        worker.pool.start(worker, int(priority))
+        worker.start_gate.set()
+        return signals
+
+    def reserve_progress(self, amount: int) -> 'ProgressReservation':
+        """Reserve progress bar units for a job"""
+        return ProgressReservation(self, amount, self._progress_epoch)
 
     def _register_worker(self, worker: 'BaseWorker', group: str | None):
-        """Pin worker to prevent GC, and track group membership."""
+        """Pin worker until its final signal is delivered, and track group membership.
+
+        The cleanup callback only holds a weak reference to the worker, since a strong reference
+        from a signal connection back to its own worker would keep both alive indefinitely.
+        """
+        worker.group = group
         self._live_workers.add(worker)
-        worker.signals.on_finished.connect(
-            lambda w=worker: self._live_workers.discard(w) if isValid(self) else None
-        )
         if group is not None:
             with self._group_lock:
-                self._group_workers[group].append(worker)
-            worker.signals.on_finished.connect(
-                lambda g=group, w=worker: self._remove_worker(g, w) if isValid(self) else None
-            )
+                self._group_workers.setdefault(group, set()).add(worker)
 
-    def _remove_worker(self, group: str, worker: QRunnable):
-        """Remove a completed worker from group tracking. No-op if already removed by cancel()."""
-        with self._group_lock:
-            try:
-                self._group_workers[group].remove(worker)
-            except ValueError:
-                pass
+        worker_ref = weakref.ref(worker)
+        pool_ref = weakref.ref(self)
+
+        def cleanup():
+            pool = pool_ref()
+            if (w := worker_ref()) is not None and pool is not None and isValid(pool):
+                pool._release_worker(w)
+
+        # Connected last, so it runs after all other handlers for the final signal
+        worker.signals.on_finished.connect(cleanup)
+
+    def _release_worker(self, worker: 'BaseWorker'):
+        """Stop tracking a worker, settle its progress, and release its callback, arguments, and
+        signal connections
+        """
+        if worker not in self._live_workers:
+            return
+        self._live_workers.discard(worker)
+        if worker.group is not None:
+            with self._group_lock:
+                group_workers = self._group_workers.get(worker.group)
+                if group_workers is not None:
+                    group_workers.discard(worker)
+                    if not group_workers:
+                        del self._group_workers[worker.group]
+        if worker.progress:
+            worker.progress.finish(worker.succeeded)
+        worker.release()
+
+    def _take_worker(self, worker: 'BaseWorker') -> bool:
+        """Remove a worker from its pool's queue, if it hasn't started yet, and release it"""
+        if not isValid(worker) or worker.pool is None:
+            return False
+        try:
+            taken = worker.pool.tryTake(worker)
+        # The worker may have finished and been deleted by its pool since it was checked
+        except RuntimeError:
+            return False
+        if not taken:
+            return False
+        self._release_worker(worker)
+        # A taken auto-delete runnable is owned by the caller, so it must be deleted explicitly
+        shiboken_delete(worker)
+        return True
 
     def cancel(self, group: str | None = None):
-        """Cancel queued and running tasks, and adjust the progress bar.
+        """Cancel queued and running tasks (in both pools), and adjust the progress bar.
+
+        Queued tasks are removed and released. Running tasks are asked to stop, and remain
+        tracked until their final signal is delivered.
 
         Args:
             group: If provided, only cancel tasks in this group. Otherwise cancel all tasks.
@@ -101,40 +244,123 @@ class ThreadPool(QThreadPool):
         if group is not None:
             self._cancel_group(group)
             return
-        if (active_threads := self.activeThreadCount()) > 0:
+        if (active_threads := self.activeThreadCount() + self.background.activeThreadCount()) > 0:
             logger.debug(f'Cancelling {active_threads} active threads')
-        self.clear()
-        for worker in self._live_workers:
-            worker.cancel()
-        self._live_workers.clear()
+        for chain in list(self._live_chains):
+            chain.cancel()
+        with self._group_lock:
+            self._group_workers.clear()
+        for worker in list(self._live_workers):
+            if not self._take_worker(worker):
+                worker.cancel()
+        # Any progress from jobs that are still running will be ignored
+        self._progress_epoch += 1
         self.progress.reset()
 
     def _cancel_group(self, group: str):
-        """Cancel only queued tasks belonging to a specific group."""
+        """Cancel queued tasks belonging to a specific group, and stop any page chains in the
+        group after their current page. Running tasks are not interrupted.
+        """
+        for chain in [c for c in self._live_chains if c.group == group]:
+            chain.cancel()
         with self._group_lock:
-            workers = self._group_workers.pop(group, [])
-        cancelled = sum(1 for w in workers if self.tryTake(w))
+            workers = list(self._group_workers.get(group, ()))
+        cancelled = sum(1 for w in workers if self._take_worker(w))
         if cancelled:
             logger.debug(f'Cancelled {cancelled}/{len(workers)} queued tasks in group {group!r}')
-            self.progress.remove(cancelled)
+
+    def wait_for_done(self, timeout_ms: int) -> bool:
+        """Wait for running tasks in both pools to finish"""
+        interactive_done = self.waitForDone(timeout_ms)
+        return self.background.waitForDone(timeout_ms) and interactive_done
+
+
+class ProgressReservation:
+    """Progress bar units reserved for a single job. Advances are capped at the job's own
+    remaining units, so a job can't consume another job's reservation. When the job finishes,
+    remaining units are either completed (on success) or removed (on error or cancellation).
+    Progress from before the last progress bar reset is ignored.
+    """
+
+    def __init__(self, pool: ThreadPool, amount: int, epoch: int):
+        self.pool = pool
+        self.remaining = amount
+        self.epoch = epoch
+        pool.progress.add(amount)
+
+    @property
+    def is_current(self) -> bool:
+        return isValid(self.pool) and self.epoch == self.pool._progress_epoch
+
+    def advance(self, amount: int = 1):
+        amount = min(amount, self.remaining)
+        if amount <= 0 or not self.is_current:
+            return
+        self.remaining -= amount
+        self.pool.progress.advance(amount)
+
+    def finish(self, succeeded: bool):
+        remaining, self.remaining = self.remaining, 0
+        if remaining <= 0 or not self.is_current:
+            return
+        if succeeded:
+            self.pool.progress.advance(remaining)
+        else:
+            self.pool.progress.remove(remaining)
 
 
 class BaseWorker(QRunnable):
     """Base for all worker types. Subclasses must emit ``on_finished`` as their
     very last signal emission in ``run()``.
+
+    The thread pool deletes the C++ runnable after ``run()`` returns. The Python wrapper stays
+    alive while the pool tracks it, and its references are released after final signal delivery.
     """
 
     def __init__(self, callback: Callable, **kwargs):
         super().__init__()
-        self.setAutoDelete(False)
-        self.callback = callback
+        self.setAutoDelete(True)
+        self.callback: Callable | None = callback
         self.kwargs = kwargs
         self.signals = WorkerSignals()
+        self.group: str | None = None
+        self.pool: QThreadPool | None = None  #: The pool this worker was started on
+        self.progress: ProgressReservation | None = None
+        self.succeeded = False  #: Set before the final signal, if the worker finished successfully
         self._cancelled = False
+        #: Cleared by the thread pool while the worker is being started; see ThreadPool._start_worker
+        self.start_gate = threading.Event()
+        self.start_gate.set()
 
     def cancel(self):
         """Request cancellation. A running PaginatedWorker will stop between pages."""
         self._cancelled = True
+
+    def wait_for_start(self):
+        """Wait until the thread pool has finished starting this worker"""
+        if not self.start_gate.wait(timeout=5):
+            logger.warning('Timed out waiting for worker start')
+
+    def release(self):
+        """Release the callback, its arguments, and all signal connections"""
+        self.callback = None
+        self.kwargs = {}
+        signals = self.signals
+        if isValid(signals):
+            with warnings.catch_warnings():
+                # PySide warns when disconnecting a signal that has no connections
+                warnings.simplefilter('ignore', RuntimeWarning)
+                for signal in (
+                    signals.on_error,
+                    signals.on_result,
+                    signals.on_progress,
+                    signals.on_complete,
+                    signals.on_finished,
+                ):
+                    signal.disconnect()
+            # Delete from the GUI thread's event loop, rather than wherever the last reference
+            # happens to be dropped
+            signals.deleteLater()
 
 
 class Worker(BaseWorker):
@@ -147,53 +373,164 @@ class Worker(BaseWorker):
         self.increment_length = increment_length
 
     def run(self):
+        self.wait_for_start()
+        signals = self.signals
         try:
-            result = self.callback(**self.kwargs)
+            result = self.callback(**self.kwargs)  # type: ignore[misc]
         except Exception as e:
             logger.warning('Worker error:', exc_info=True)
-            if isValid(self.signals):
-                self.signals.on_error.emit(e)
-                self.signals.on_progress.emit(1)
+            if isValid(signals):
+                signals.on_error.emit(e)
         else:
-            if isValid(self.signals):
-                self.signals.on_result.emit(result)
+            self.succeeded = True
+            if isValid(signals):
+                signals.on_result.emit(result)
                 increment = len(result) if self.increment_length and isinstance(result, list) else 1
-                self.signals.on_progress.emit(increment)
+                signals.on_progress.emit(increment)
         finally:
-            if isValid(self.signals):
-                self.signals.on_finished.emit()
+            if isValid(signals):
+                signals.on_finished.emit()
 
 
 class PaginatedWorker(BaseWorker):
     """A worker thread that specifically handles paginated requests via iNatClient/iNatDbClient"""
 
     def run(self):
+        self.wait_for_start()
+        signals = self.signals
         try:
-            for next_page in self.callback(**self.kwargs):
-                if self._cancelled or not isValid(self.signals):
+            for next_page in self.callback(**self.kwargs):  # type: ignore[misc]
+                if self._cancelled or not isValid(signals):
                     return
-                self.signals.on_result.emit(next_page)
-                self.signals.on_progress.emit(len(next_page))
+                signals.on_result.emit(next_page)
+                signals.on_progress.emit(len(next_page))
         except Exception as e:
             logger.warning('Worker error:', exc_info=True)
-            if isValid(self.signals):
-                self.signals.on_error.emit(e)
+            if isValid(signals):
+                signals.on_error.emit(e)
         else:
-            if isValid(self.signals):
-                self.signals.on_complete.emit()
-        # Always consume the reserved progress slot. If pages were yielded, their advances may
-        # already have exceeded the reservation, so this extra '1' just caps at max.
+            self.succeeded = True
+            if isValid(signals):
+                signals.on_complete.emit()
         finally:
-            if isValid(self.signals):
-                self.signals.on_progress.emit(1)
-                self.signals.on_finished.emit()
+            if isValid(signals):
+                signals.on_finished.emit()
+
+
+class PageChain:
+    """Runs a paginated callback one page per task, so other queued tasks can run between pages
+    (instead of the whole paginator occupying a thread until it's done). Emits the same signals
+    as a :py:class:`PaginatedWorker`, including exactly one ``on_finished`` at the end.
+    """
+
+    _END = object()
+
+    def __init__(
+        self,
+        pool: ThreadPool,
+        callback: Callable,
+        kwargs: dict,
+        priority: Priority,
+        group: str | None,
+        background: bool,
+    ):
+        self.pool = pool
+        self.signals = WorkerSignals()
+        self.priority = priority
+        self.group = group
+        self.background = background
+        # The generator body runs lazily in worker threads, one page at a time
+        self._pages: Iterator | None = iter(callback(**kwargs))
+        self._step: BaseWorker | None = None
+        self._progress: ProgressReservation | None = None
+        self._cancelled = False
+        self._completed = False
+        self._failed = False
+        self._finished = False
+
+    def start(self, total_results: int, **handlers: Callable | None):
+        _connect_handlers(self.signals, handlers)
+        if not self.background:
+            self._progress = self.pool.reserve_progress(total_results)
+        self._next()
+
+    def cancel(self):
+        """Stop after the current page. If the next page hasn't started yet, release its progress
+        now, and emit ``on_finished`` from the event loop (rather than from inside the caller's
+        ``cancel()``, which may still be iterating over other jobs).
+        """
+        self._cancelled = True
+        if self._step is not None and self.pool._take_worker(self._step):
+            self._step = None
+            if self._progress:
+                self._progress.finish(succeeded=False)
+            QTimer.singleShot(0, self._finish)
+
+    def _next(self):
+        step = Worker(self._next_page)
+        self._step = step
+        self.pool._start_worker(
+            step,
+            self.priority,
+            None,
+            self.group,
+            self.background,
+            track_progress=False,
+            on_result=self._on_page,
+            on_error=self._on_error,
+            on_finished=self._on_step_finished,
+        )
+
+    def _next_page(self):
+        if self._cancelled:
+            return self._END
+        return next(self._pages, self._END)  # type: ignore[arg-type]
+
+    def _on_page(self, page):
+        if page is self._END:
+            self._completed = not self._cancelled
+        elif not self._cancelled:
+            self.signals.on_result.emit(page)
+            if self._progress:
+                self._progress.advance(len(page))
+
+    def _on_error(self, exc: Exception):
+        self._failed = True
+        self.signals.on_error.emit(exc)
+
+    def _on_step_finished(self):
+        self._step = None
+        if self._completed:
+            self.signals.on_complete.emit()
+            self._finish()
+        elif self._failed or self._cancelled:
+            self._finish()
+        else:
+            self._next()
+
+    def _finish(self):
+        if self._finished:
+            return
+        self._finished = True
+        self._pages = None
+        if self._progress:
+            self._progress.finish(self._completed)
+        self.signals.on_finished.emit()
+        self.pool._live_chains.discard(self)
+        self.signals.deleteLater()
+
+
+def _connect_handlers(signals: 'WorkerSignals', handlers: dict[str, Callable | None]):
+    """Connect each handler (if any) to the signal with the same name"""
+    for signal_name, handler in handlers.items():
+        if handler is not None:
+            getattr(signals, signal_name).connect(handler)
 
 
 class WorkerSignals(QObject):
     """Signals used by a worker thread (can't be set directly on a QRunnable)"""
 
     on_error = Signal(Exception)  #: Return exception info on error
-    on_result_total = Signal(int)  #: Return total results
     on_result = Signal(object)  #: Return result on completion
     on_progress = Signal(int)  #: Increment progress bar
     on_complete = Signal()  #: Emitted when the worker has finished successfully
@@ -207,46 +544,44 @@ class ProgressBar(QProgressBar):
         super().__init__(**kwargs)
         self.setMaximum(0)
         self.setValue(0)
-        self.lock = RLock()
 
-        self.reset_timer = QTimer()
+        self.reset_timer = QTimer(self)
         self.reset_timer.timeout.connect(self.reset)
+        # The opacity effect makes the bar render offscreen, so it's only enabled while fading
         self.op_effect = QGraphicsOpacityEffect(self)
+        self.op_effect.setEnabled(False)
         self.setGraphicsEffect(self.op_effect)
         self.anim = QPropertyAnimation(self.op_effect, b'opacity')
         self.anim.setEasingCurve(QEasingCurve.InOutCubic)
+        self.anim.finished.connect(self._on_fade_finished)
 
     @Slot(int)
     def add(self, amount: int = 1):
         if not isValid(self):
             return
         self.fadein()
-        with self.lock:
-            self.setMaximum(self.maximum() + amount)
+        self.setMaximum(self.maximum() + amount)
 
     @Slot(int)
     def advance(self, amount: int = 1):
         if not isValid(self):
             return
-        with self.lock:
-            new_value = min(self.value() + amount, self.maximum())
-            self.setValue(new_value)
-            if new_value == self.maximum():
-                self.schedule_reset()
+        new_value = min(self.value() + amount, self.maximum())
+        self.setValue(new_value)
+        if new_value == self.maximum():
+            self.schedule_reset()
 
     def remove(self, amount: int):
         """Decrease maximum by ``amount`` to account for cancelled tasks."""
-        with self.lock:
-            new_max = max(self.maximum() - amount, self.value())
-            self.setMaximum(new_max)
-            if self.value() == new_max:
-                self.schedule_reset()
+        new_max = max(self.maximum() - amount, self.value())
+        self.setMaximum(new_max)
+        if self.value() == new_max:
+            self.schedule_reset()
 
     def schedule_reset(self):
         """After a delay, if no new tasks have been added, reset and hide the progress bar"""
-        if self.value() > 0:
-            self.reset_timer.start(2000)
-            self.fadeout()
+        self.reset_timer.start(2000)
+        self.fadeout()
 
     def reset(self):
         if not isValid(self):
@@ -258,17 +593,23 @@ class ProgressBar(QProgressBar):
 
     def fadeout(self):
         self.anim.stop()
+        self.op_effect.setEnabled(True)
         self.anim.setEndValue(0)
         self.anim.setDuration(2000)
         self.anim.start()
 
     def fadein(self):
-        if self.anim.currentValue() != 1 or self.reset_timer.isActive():
+        if self.op_effect.isEnabled() or self.reset_timer.isActive():
             self.reset_timer.stop()
             self.anim.stop()
             self.anim.setEndValue(1)
             self.anim.setDuration(500)
             self.anim.start()
+
+    def _on_fade_finished(self):
+        """Disable the opacity effect once fully faded in"""
+        if self.anim.endValue() == 1:
+            self.op_effect.setEnabled(False)
 
     # def show(self):
     #     self.reset_timer.stop()

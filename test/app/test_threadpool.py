@@ -1,11 +1,16 @@
 """Tests for naturtag.app.threadpool"""
 
+import gc
 import threading
+import weakref
+from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import pytest
+from pytestqt.qtbot import QtBot
 
-from naturtag.app.threadpool import PaginatedWorker, Worker
+from naturtag.app.threadpool import PaginatedWorker, ThreadPool, Worker
+from naturtag.constants import Priority
 
 
 def _make_paginator(pages):
@@ -100,9 +105,9 @@ def test_paginated_worker_run__on_progress_per_page():
 
     worker.run()
 
-    # One call per page with page length, plus a final 1
+    # One call per page with page length
     calls = [c.args[0] for c in on_progress.call_args_list]
-    assert calls == [2, 1, 1]
+    assert calls == [2, 1]
 
 
 def test_paginated_worker_run__on_complete_not_emitted_on_error():
@@ -143,7 +148,7 @@ def test_paginated_worker_run__empty_iterator():
     worker.run()
 
     on_complete.assert_called_once()
-    on_progress.assert_called_once_with(1)
+    on_progress.assert_not_called()
 
 
 def test_worker_run__on_finished_emitted():
@@ -187,6 +192,10 @@ def test_paginated_worker_run__on_finished_emitted_on_error():
     worker.run()
 
     on_finished.assert_called_once()
+
+
+def test_progress_bar__timer_parent(progress_bar):
+    assert progress_bar.reset_timer.parent() is progress_bar
 
 
 def test_progress_bar_add(progress_bar):
@@ -278,15 +287,12 @@ def test_schedule__group_tracks_worker(thread_pool):
     event.set()
 
 
-# ⚠️ These tests occasionally segfault, particularly in CI
-# @pytest.mark.xfail(strict=False)
-@pytest.mark.skip
 def test_schedule__group_worker_removed_on_completion(thread_pool, qtbot):
-    signals = thread_pool.schedule(lambda: 1, group='g1')
-    qtbot.waitSignal(signals.on_finished, timeout=3000)
-    qtbot.wait(10)
-    # The removal lambda is queued cross-thread; wait for it to execute
-    qtbot.waitUntil(lambda: len(thread_pool._group_workers['g1']) == 0, timeout=3000)
+    on_finished = MagicMock()
+    thread_pool.schedule(lambda: 1, group='g1', on_finished=on_finished)
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+    qtbot.waitUntil(lambda: 'g1' not in thread_pool._group_workers, timeout=3000)
+    assert thread_pool._live_workers == set()
 
 
 def _pages():
@@ -313,12 +319,12 @@ def test_schedule_paginator__results_emitted(thread_pool, qtbot):
     # If on_complete fired, pages were emitted successfully
 
 
-@pytest.mark.skip
 def test_schedule_paginator__group_removed_on_complete(thread_pool, qtbot):
-    signals = thread_pool.schedule_paginator(_pages, group='pg')
-    qtbot.waitSignal(signals.on_finished, timeout=3000)
-    qtbot.wait(10)
-    qtbot.waitUntil(lambda: len(thread_pool._group_workers['pg']) == 0, timeout=3000)
+    on_finished = MagicMock()
+    thread_pool.schedule_paginator(_pages, group='pg', on_finished=on_finished)
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+    qtbot.waitUntil(lambda: 'pg' not in thread_pool._group_workers, timeout=3000)
+    assert thread_pool._live_workers == set()
 
 
 def test_cancel(thread_pool):
@@ -382,3 +388,530 @@ def test_cancel__group_does_not_affect_other_groups(thread_pool):
 def test_cancel__nonexistent_group(thread_pool):
     # Should be a no-op, no error
     thread_pool.cancel(group='does_not_exist')
+
+
+def test_cancel__worker_deleted_during_take(thread_pool, monkeypatch):
+    """If a queued worker finishes and is deleted while it's being cancelled, cancel() doesn't
+    raise
+    """
+    thread_pool.setMaxThreadCount(1)
+    blocker = threading.Event()
+    thread_pool.schedule(lambda: blocker.wait(timeout=5))
+    thread_pool.schedule(lambda: 'x', group='g')
+
+    def try_take(_):
+        raise RuntimeError('Internal C++ object already deleted')
+
+    monkeypatch.setattr(thread_pool, 'tryTake', try_take)
+    thread_pool.cancel(group='g')
+    blocker.set()
+
+
+# --- Signal delivery ---
+
+
+def _raise():
+    raise ValueError('boom')
+
+
+def _empty_pages():
+    yield from []
+
+
+class _Recorder:
+    """Records each handler call with its args and the thread it was called from"""
+
+    def __init__(self):
+        self.calls: list[tuple[str, tuple, threading.Thread]] = []
+
+    def handler(self, name: str):
+        def _handler(*args):
+            self.calls.append((name, args, threading.current_thread()))
+
+        return _handler
+
+    def handlers(self, *names: str) -> dict:
+        return {name: self.handler(name) for name in names}
+
+    @property
+    def names(self) -> list[str]:
+        return [name for name, _, _ in self.calls]
+
+
+@pytest.mark.parametrize(
+    'method, callback, handler_names, expected_names',
+    [
+        ('schedule', lambda: 42, ('on_result', 'on_finished'), ['on_result', 'on_finished']),
+        ('schedule', _raise, ('on_error', 'on_finished'), ['on_error', 'on_finished']),
+        (
+            'schedule_paginator',
+            _empty_pages,
+            ('on_result', 'on_complete', 'on_finished'),
+            ['on_complete', 'on_finished'],
+        ),
+    ],
+    ids=['success', 'error', 'empty_pagination'],
+)
+def test_schedule__finished_before_return(
+    thread_pool, qtbot, monkeypatch, method, callback, handler_names, expected_names
+):
+    """Handlers passed to the scheduler receive signals from a worker that finishes before the
+    scheduling method returns
+    """
+
+    # Run the worker synchronously from start(), so it finishes before schedule() returns.
+    # The start gate normally holds a worker until start() returns, so open it first.
+    def start(worker, priority=0):
+        worker.start_gate.set()
+        worker.run()
+
+    monkeypatch.setattr(thread_pool, 'start', start)
+    recorder = _Recorder()
+
+    getattr(thread_pool, method)(callback, **recorder.handlers(*handler_names))
+    qtbot.wait(10)
+
+    assert recorder.names == expected_names
+    assert all(thread is threading.main_thread() for _, _, thread in recorder.calls)
+    assert thread_pool._live_workers == set()
+
+
+@pytest.mark.parametrize(
+    'method, callback, handler_names, expected_names',
+    [
+        ('schedule', lambda: 42, ('on_result', 'on_finished'), ['on_result', 'on_finished']),
+        ('schedule', _raise, ('on_error', 'on_finished'), ['on_error', 'on_finished']),
+        (
+            'schedule_paginator',
+            _pages,
+            ('on_result', 'on_complete', 'on_finished'),
+            ['on_result', 'on_result', 'on_complete', 'on_finished'],
+        ),
+    ],
+    ids=['success', 'error', 'pagination'],
+)
+@pytest.mark.parametrize('background', [False, True], ids=['interactive', 'background'])
+def test_schedule__fast_job(
+    thread_pool, qtbot, method, callback, handler_names, expected_names, background
+):
+    """A real fast job (without a gate) delivers each signal exactly once, on the GUI thread"""
+    recorder = _Recorder()
+    for _ in range(20):
+        getattr(thread_pool, method)(
+            callback, background=background, **recorder.handlers(*handler_names)
+        )
+
+    qtbot.waitUntil(lambda: recorder.names.count('on_finished') == 20, timeout=3000)
+    qtbot.wait(10)
+    for name in set(expected_names):
+        assert recorder.names.count(name) == expected_names.count(name) * 20
+    assert all(thread is threading.main_thread() for _, _, thread in recorder.calls)
+
+
+# --- Worker lifetime ---
+
+
+class _Payload:
+    pass
+
+
+def _collect(qtbot):
+    """Process queued signals and deferred deletes (via the event loop), then collect garbage"""
+    for _ in range(3):
+        qtbot.wait(10)
+        gc.collect()
+
+
+def _wait_collected(qtbot, refs: list[weakref.ref], timeout: int = 2000):
+    """Wait until all referenced objects are collected. A pool thread deletes a finished runnable
+    shortly after waitForDone() may return, which releases the pool's reference to it.
+    """
+
+    def all_collected() -> bool:
+        _collect(qtbot)
+        return all(ref() is None for ref in refs)
+
+    qtbot.waitUntil(all_collected, timeout=timeout)
+
+
+def _schedule_with_payload(pool, callback_factory, **kwargs) -> tuple[weakref.ref, weakref.ref]:
+    """Schedule a job whose callback holds a payload, and return weak refs to both"""
+    payload = _Payload()
+    before = set(pool._live_workers)
+    pool.schedule(callback_factory(payload), **kwargs)
+    (worker,) = pool._live_workers - before
+    return weakref.ref(worker), weakref.ref(payload)
+
+
+def _block_pool(pool, background: bool = False, **kwargs) -> threading.Event:
+    """Occupy the only thread of the interactive or background pool until the returned event
+    is set
+    """
+    (pool.background if background else pool).setMaxThreadCount(1)
+    ready, gate = threading.Event(), threading.Event()
+
+    def block():
+        ready.set()
+        gate.wait(timeout=5)
+
+    pool.schedule(block, background=background, **kwargs)
+    assert ready.wait(timeout=2)
+    return gate
+
+
+def _returns(payload):
+    return lambda: payload
+
+
+def _raises(payload):
+    def callback():
+        assert payload
+        raise ValueError('boom')
+
+    return callback
+
+
+@pytest.mark.parametrize('background', [False, True], ids=['interactive', 'background'])
+@pytest.mark.parametrize('callback_factory', [_returns, _raises], ids=['success', 'error'])
+def test_worker_lifetime__finished(thread_pool, qtbot, monkeypatch, callback_factory, background):
+    """Workers and their payloads are collected after they finish"""
+    # Captured log records would keep error tracebacks (and their frames) alive
+    monkeypatch.setattr('naturtag.app.threadpool.logger', MagicMock())
+    refs = [
+        _schedule_with_payload(thread_pool, callback_factory, background=background)
+        for _ in range(5)
+    ]
+    assert thread_pool.wait_for_done(3000)
+
+    _wait_collected(qtbot, [ref for pair in refs for ref in pair])
+    assert thread_pool._live_workers == set()
+
+
+def test_worker_lifetime__instant_jobs(thread_pool, qtbot):
+    """Jobs that may finish before start() returns are also collected"""
+    refs = [_schedule_with_payload(thread_pool, _returns) for _ in range(100)]
+    assert thread_pool.waitForDone(3000)
+
+    _wait_collected(qtbot, [ref for pair in refs for ref in pair])
+    assert thread_pool._live_workers == set()
+
+
+@pytest.mark.parametrize('background', [False, True], ids=['interactive', 'background'])
+@pytest.mark.parametrize('group', ['cancel_me', None], ids=['group', 'global'])
+def test_worker_lifetime__cancelled(thread_pool, qtbot, group, background):
+    """Queued workers and their payloads are collected after group or global cancellation"""
+    gate = _block_pool(thread_pool, background=background)
+    on_result = MagicMock()
+    refs = [
+        _schedule_with_payload(
+            thread_pool, _returns, group='cancel_me', on_result=on_result, background=background
+        )
+        for _ in range(5)
+    ]
+
+    thread_pool.cancel(group=group)
+    gate.set()
+    assert thread_pool.wait_for_done(3000)
+
+    _wait_collected(qtbot, [ref for pair in refs for ref in pair])
+    on_result.assert_not_called()
+    assert thread_pool._live_workers == set()
+    assert thread_pool._group_workers == {}
+
+
+def test_worker_lifetime__running_job_kept_until_complete(thread_pool, qtbot):
+    """A running job survives global cancellation until its final signal is delivered"""
+    thread_pool.setMaxThreadCount(1)
+    started, gate = threading.Event(), threading.Event()
+    on_result, on_finished = MagicMock(), MagicMock()
+
+    def callback_factory(payload):
+        def callback():
+            started.set()
+            gate.wait(timeout=5)
+            return 'done'
+
+        callback.payload = payload  # type: ignore[attr-defined]
+        return callback
+
+    worker_ref, payload_ref = _schedule_with_payload(
+        thread_pool, callback_factory, on_result=on_result, on_finished=on_finished
+    )
+    assert started.wait(timeout=2)
+
+    thread_pool.cancel()
+    _collect(qtbot)
+    assert worker_ref() is not None
+    assert payload_ref() is not None
+
+    gate.set()
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+    assert thread_pool.waitForDone(3000)
+
+    _wait_collected(qtbot, [worker_ref, payload_ref])
+    on_result.assert_called_once_with('done')
+    on_finished.assert_called_once()
+
+
+# --- Background pool ---
+
+
+def test_background_pool__separate_from_interactive(thread_pool, qtbot):
+    """Background jobs run on a separate pool, and don't block interactive jobs or add progress"""
+    gate = _block_pool(thread_pool, background=True)
+    on_result = MagicMock()
+
+    thread_pool.schedule(lambda: 'interactive', on_result=on_result)
+    qtbot.waitUntil(lambda: on_result.called, timeout=2000)
+
+    on_result.assert_called_once_with('interactive')
+    assert thread_pool.background.activeThreadCount() == 1
+    assert thread_pool.progress.maximum() == thread_pool.progress.value() == 1
+    gate.set()
+
+
+# --- Progress reservations ---
+
+
+def _wait_finished(thread_pool, qtbot, **kwargs) -> MagicMock:
+    on_finished = MagicMock()
+    thread_pool.schedule_paginator(on_finished=on_finished, **kwargs)
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+    qtbot.wait(10)
+    return on_finished
+
+
+def _fail_after_page():
+    yield [1]
+    raise ValueError('boom')
+
+
+@pytest.mark.parametrize(
+    'method, callback, completed',
+    [('schedule', _raise, 0), ('schedule_paginator', _fail_after_page, 1)],
+)
+def test_progress__failure_releases_unfinished_units(
+    thread_pool: ThreadPool, qtbot: QtBot, method: str, callback: Callable, completed: int
+) -> None:
+    finished = MagicMock()
+    getattr(thread_pool, method)(callback, total_results=4, on_finished=finished)
+    qtbot.waitUntil(lambda: finished.called)
+
+    progress = thread_pool.progress
+    assert progress.value() == progress.maximum() == completed
+    assert progress.reset_timer.isActive()
+
+
+@pytest.mark.parametrize('yield_between_pages', [False, True], ids=['worker', 'chain'])
+@pytest.mark.parametrize(
+    'callback, total_results, background',
+    [
+        (_make_paginator([[1, 2], [3]]), 5, False),
+        (_make_paginator([list(range(10))]), 2, False),
+        (_empty_pages, 3, False),
+        (_fail_after_page, 4, False),
+        (_make_paginator([[1], [2], [3]]), 3, True),
+    ],
+    ids=['fewer_than_reserved', 'more_than_reserved', 'empty', 'failed', 'background'],
+)
+def test_progress__outstanding_job(
+    thread_pool, qtbot, monkeypatch, callback, total_results, background, yield_between_pages
+):
+    """While another foreground job is still running, a finished paginator never uses up that
+    job's progress, so the progress bar doesn't reach its maximum or reset early
+    """
+    monkeypatch.setattr('naturtag.app.threadpool.logger', MagicMock())
+    thread_pool.setMaxThreadCount(2)
+    gate = _block_pool(thread_pool, total_results=1)
+    thread_pool.setMaxThreadCount(2)
+
+    _wait_finished(
+        thread_pool,
+        qtbot,
+        callback=callback,
+        total_results=total_results,
+        background=background,
+        yield_between_pages=yield_between_pages,
+    )
+
+    progress = thread_pool.progress
+    assert progress.maximum() - progress.value() == 1
+    assert not progress.reset_timer.isActive()
+
+    gate.set()
+    qtbot.waitUntil(lambda: progress.value() == progress.maximum() > 0, timeout=3000)
+
+
+@pytest.mark.parametrize('yield_between_pages', [False, True], ids=['worker', 'chain'])
+def test_progress__cancelled_queued_paginator(thread_pool, qtbot, yield_between_pages):
+    """Cancelling a queued paginator releases its progress without completing anyone else's"""
+    gate = _block_pool(thread_pool, total_results=1)
+    on_result = MagicMock()
+    thread_pool.schedule_paginator(
+        _pages,
+        total_results=5,
+        group='cancel_me',
+        yield_between_pages=yield_between_pages,
+        on_result=on_result,
+    )
+
+    thread_pool.cancel('cancel_me')
+
+    progress = thread_pool.progress
+    assert (progress.value(), progress.maximum()) == (0, 1)
+    gate.set()
+    qtbot.waitUntil(lambda: progress.value() == progress.maximum() == 1, timeout=3000)
+    on_result.assert_not_called()
+
+
+def test_progress__late_progress_after_reset_ignored(thread_pool, qtbot):
+    """After a global cancel resets progress, progress from jobs that were still running is
+    ignored
+    """
+    gate = _block_pool(thread_pool, total_results=3)
+    thread_pool.cancel()
+    gate.set()
+    assert thread_pool.wait_for_done(3000)
+    qtbot.wait(20)
+
+    assert (thread_pool.progress.value(), thread_pool.progress.maximum()) == (0, 0)
+
+
+# --- Page chains ---
+
+
+def test_page_chain__signals(thread_pool, qtbot):
+    """A page chain delivers each page, then on_complete and exactly one on_finished"""
+    recorder = _Recorder()
+    thread_pool.schedule_paginator(
+        _pages,
+        yield_between_pages=True,
+        **recorder.handlers('on_result', 'on_complete', 'on_error', 'on_finished'),
+    )
+
+    qtbot.waitUntil(lambda: 'on_finished' in recorder.names, timeout=3000)
+    qtbot.wait(20)
+    assert recorder.names == ['on_result', 'on_result', 'on_complete', 'on_finished']
+    assert [args for name, args, _ in recorder.calls if name == 'on_result'] == [
+        ([1, 2],),
+        ([3, 4],),
+    ]
+    assert thread_pool._live_chains == set()
+    assert thread_pool._live_workers == set()
+
+
+def test_page_chain__error(thread_pool, qtbot, monkeypatch):
+    monkeypatch.setattr('naturtag.app.threadpool.logger', MagicMock())
+    recorder = _Recorder()
+    thread_pool.schedule_paginator(
+        _fail_after_page,
+        yield_between_pages=True,
+        **recorder.handlers('on_result', 'on_complete', 'on_error', 'on_finished'),
+    )
+
+    qtbot.waitUntil(lambda: 'on_finished' in recorder.names, timeout=3000)
+    qtbot.wait(20)
+    assert recorder.names == ['on_result', 'on_error', 'on_finished']
+
+
+@pytest.mark.parametrize('num_workers', [1, 2])
+def test_page_chain__other_jobs_run_between_pages(thread_pool, qtbot, num_workers):
+    """With a slow paginator in progress, other jobs don't wait for all of its pages"""
+    thread_pool.setMaxThreadCount(num_workers)
+    order: list[str] = []
+    first_page_started, release_first_page = threading.Event(), threading.Event()
+
+    def slow_pages():
+        first_page_started.set()
+        release_first_page.wait(timeout=5)
+        order.append('page 1')
+        yield [1]
+        order.append('page 2')
+        yield [2]
+
+    on_finished = MagicMock()
+    thread_pool.schedule_paginator(slow_pages, yield_between_pages=True, on_finished=on_finished)
+    assert first_page_started.wait(timeout=2)
+    thread_pool.schedule(lambda: order.append('other job'), priority=Priority.HIGH)
+    release_first_page.set()
+
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+    assert order.index('other job') < order.index('page 2')
+
+
+def test_page_chain__cancel_queued_finishes_later(thread_pool, qtbot):
+    """Cancelling a page chain whose next page is still queued releases its progress immediately,
+    but emits on_finished from the event loop instead of from inside cancel()
+    """
+    gate = _block_pool(thread_pool)
+    on_finished = MagicMock()
+    thread_pool.schedule_paginator(
+        _pages,
+        total_results=5,
+        group='cancel_me',
+        yield_between_pages=True,
+        on_finished=on_finished,
+    )
+
+    thread_pool.cancel('cancel_me')
+    on_finished.assert_not_called()
+    assert thread_pool.progress.maximum() == 1
+
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+    on_finished.assert_called_once()
+    assert thread_pool._live_chains == set()
+
+    # Cancelling again before or after it has finished is a no-op
+    thread_pool.cancel('cancel_me')
+    gate.set()
+    assert thread_pool.wait_for_done(3000)
+    qtbot.wait(20)
+    on_finished.assert_called_once()
+
+
+def test_page_chain__cancel_between_pages(thread_pool, qtbot):
+    """Cancelling a page chain stops it before the next page, with a single on_finished"""
+    pages_started: list[int] = []
+    in_first_page, release_first_page = threading.Event(), threading.Event()
+
+    def pages():
+        for i in range(5):
+            pages_started.append(i)
+            if i == 0:
+                in_first_page.set()
+                release_first_page.wait(timeout=5)
+            yield [i]
+
+    on_complete, on_finished = MagicMock(), MagicMock()
+    thread_pool.schedule_paginator(
+        pages,
+        group='sync',
+        yield_between_pages=True,
+        on_complete=on_complete,
+        on_finished=on_finished,
+    )
+    assert in_first_page.wait(timeout=2)
+
+    thread_pool.cancel('sync')
+    release_first_page.set()
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+    assert thread_pool.wait_for_done(3000)
+    qtbot.wait(20)
+
+    assert pages_started == [0]
+    on_complete.assert_not_called()
+    on_finished.assert_called_once()
+    assert thread_pool._live_chains == set()
+
+
+def test_progress_bar__opacity_effect_only_while_faded(progress_bar, qtbot):
+    """The opacity effect is only enabled while fading out (or faded out), and while fading in"""
+    assert not progress_bar.op_effect.isEnabled()
+    progress_bar.add(1)
+    assert not progress_bar.op_effect.isEnabled()
+
+    progress_bar.advance(1)
+    assert progress_bar.op_effect.isEnabled()
+
+    progress_bar.add(1)
+    qtbot.waitUntil(lambda: not progress_bar.op_effect.isEnabled(), timeout=2000)

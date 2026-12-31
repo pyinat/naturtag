@@ -1,22 +1,15 @@
 """Image widgets specifically for observation photos"""
 
+import html
 from logging import getLogger
 from string import capwords
-from typing import Iterable, Optional
+from typing import Optional
 
 from pyinaturalist import Observation, Photo
-from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QWidget
 
-from naturtag.constants import SIZE_ICON_SM
-from naturtag.widgets.images import (
-    HoverPhoto,
-    IconLabel,
-    InfoCard,
-    InfoCardList,
-    RemoteImageWindow,
-    set_pixmap,
-)
-from naturtag.widgets.layouts import HorizontalLayout
+from naturtag.widgets.images import HoverPhoto, RemoteImageWindow, format_int
+from naturtag.widgets.item_views import DetailRow, InfoCardList, InfoCardModel
 
 logger = getLogger(__name__)
 
@@ -40,114 +33,66 @@ class ObservationPhoto(HoverPhoto):
         self.observation = observation
 
 
-class ObservationInfoCard(InfoCard):
-    """Card containing an observation thumbnail and basic info"""
+class ObservationListModel(InfoCardModel):
+    """List model for observation cards: taxon, date, location, IDs, photos, and quality grade"""
 
-    def __init__(self, obs: Observation, delayed_load: bool = True):
-        super().__init__(card_id=obs.id)
-        self.setFixedHeight(100)
-        self.observation = obs
+    card_height = 100
 
-        if not delayed_load:
-            set_pixmap(self.thumbnail, url=obs.default_photo.thumbnail_url)
-
-        # Title: Taxon name
-        if obs.taxon:
-            t = obs.taxon
-            if t.preferred_common_name:
-                common_name = f' ({capwords(str(t.preferred_common_name))})'
-            else:
-                common_name = ''
-            self.title.setText(f'{t.rank.title()}: <i>{t.name}</i>{common_name}')
-        else:
-            self.title.setText('Unknown Taxon')
-
-        # Details: Date, place guess, number of ids and photos, quality grade
-        date_str = obs.observed_on.strftime('%Y-%m-%d') if obs.observed_on else 'unknown date'
-        num_ids = obs.identifications_count or 0
-        num_comments = len(obs.comments or [])
-        num_photos = len(obs.photos)
-        icon_size = SIZE_ICON_SM[0]
-        self.layout = HorizontalLayout()
-        self.layout.setSpacing(0)
-        self.layout.setAlignment(Qt.AlignLeft)
-        self.layout.addWidget(IconLabel('fa5.calendar-alt', date_str, size=icon_size))
-        self.layout.addWidget(IconLabel('mdi.marker-check', num_ids, size=icon_size))
-        self.layout.addWidget(IconLabel('fa5s.comment', num_comments, size=icon_size))
-        self.layout.addWidget(
-            IconLabel(
-                'fa5.images' if num_photos > 1 else 'fa5.image',
-                num_photos,
-                size=icon_size,
-            )
+    def title(self, item: Observation) -> str:
+        if not (taxon := item.taxon):
+            return 'Unknown Taxon'
+        common_name = (
+            f' ({html.escape(capwords(str(taxon.preferred_common_name)))})'
+            if taxon.preferred_common_name
+            else ''
         )
-        if obs.sounds:
-            self.layout.addWidget(
-                IconLabel(
-                    'ri.volume-up-fill',
-                    len(obs.sounds),
-                    size=icon_size,
-                )
-            )
-        self.layout.addWidget(
-            IconLabel(
-                QUALITY_GRADE_ICONS.get(obs.quality_grade, 'mdi.chevron-up'),
-                obs.quality_grade.replace('_', ' ').title(),
-                size=icon_size,
-            )
-        )
-        self.add_row(self.layout)
-        location_str = obs.place_guess or (
-            str(obs.location) if obs.location else 'Unknown Location'
-        )
-        self.add_row(IconLabel('fa5s.map-marker', location_str, size=icon_size))
+        return f'{html.escape(taxon.rank.title())}: <i>{html.escape(taxon.name)}</i>{common_name}'
 
-        # Add more verbose details in tooltip
-        tooltip_lines = [
-            f'Observed on: {obs.observed_on}',
-            f'Submitted on: {obs.created_at}',
-            f'Taxon: {obs.taxon.full_name if obs.taxon else "unknown taxon"}',
-            f'Location: {obs.place_guess}',
-            f'Coordinates: {obs.location if obs.location else "None"}',
-            f'Positional accuracy: {obs.positional_accuracy or 0}m',
-            f'Identifications: {num_ids} ({obs.num_identification_agreements or 0} agree)',
-            f'Photos: {num_photos}',
-            f'Sounds: {len(obs.sounds)}',
-            f'Quality grade: {obs.quality_grade}',
+    def detail_rows(self, item: Observation) -> list[DetailRow]:
+        date_str = item.observed_on.strftime('%Y-%m-%d') if item.observed_on else 'unknown date'
+        num_photos = len(item.photos)
+        counts_row = [
+            ('fa5.calendar-alt', date_str),
+            ('mdi.marker-check', format_int(item.identifications_count or 0)),
+            ('fa5s.comment', format_int(len(item.comments or []))),
+            ('fa5.images' if num_photos > 1 else 'fa5.image', format_int(num_photos)),
         ]
-        self.setToolTip('\n'.join(tooltip_lines))
+        if item.sounds:
+            counts_row.append(('ri.volume-up-fill', format_int(len(item.sounds))))
+        counts_row.append(
+            (
+                QUALITY_GRADE_ICONS.get(item.quality_grade, 'mdi.chevron-up'),
+                item.quality_grade.replace('_', ' ').title(),
+            )
+        )
+        location_str = item.place_guess or (
+            str(item.location) if item.location else 'Unknown Location'
+        )
+        return [counts_row, [('fa5s.map-marker', location_str)]]
+
+    def tooltip(self, item: Observation) -> str:
+        """More verbose details"""
+        tooltip_lines = [
+            f'Observed on: {item.observed_on}',
+            f'Submitted on: {item.created_at}',
+            f'Taxon: {item.taxon.full_name if item.taxon else "unknown taxon"}',
+            f'Location: {item.place_guess}',
+            f'Coordinates: {item.location if item.location else "None"}',
+            f'Positional accuracy: {item.positional_accuracy or 0}m',
+            f'Identifications: {item.identifications_count or 0} '
+            f'({item.num_identification_agreements or 0} agree)',
+            f'Photos: {len(item.photos)}',
+            f'Sounds: {len(item.sounds)}',
+            f'Quality grade: {item.quality_grade}',
+        ]
+        return '\n'.join(tooltip_lines)
 
 
 class ObservationList(InfoCardList):
-    """A scrollable list of ObservationInfoCards"""
+    """A scrollable list of observation cards"""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-    def add_observation(
-        self, observation: Observation, idx: Optional[int] = None
-    ) -> ObservationInfoCard:
-        """Add a card immediately, and load its thumbnail from a separate thread"""
-        card = ObservationInfoCard(observation)
-        super().add_card(card, observation.default_photo.thumbnail_url, idx=idx)
-        return card
-
-    def add_or_update_observation(
-        self, observation: Observation, idx: int = 0
-    ) -> Optional[ObservationInfoCard]:
-        """Move a card to the specified position, and add a new one if it doesn't exist.
-        Return True if a new card was added.
-        """
-        if not self.move_card(observation.id, idx):
-            return self.add_observation(observation, idx)
-        return None
-
-    def set_observations(self, observations: Iterable[Observation]):
-        """Replace all existing cards with new ones for the specified observations"""
-        self.clear()
-        for observation in observations:
-            if observation is not None:
-                self.add_observation(observation)
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(ObservationListModel(), parent)
 
 
 class ObservationImageWindow(RemoteImageWindow):
@@ -167,11 +112,6 @@ class ObservationImageWindow(RemoteImageWindow):
             return
 
         self.observation = obs
-        self.selected_photo = obs.photos[idx] if obs.photos else Photo()  # TODO
         self.photos = obs.photos
         self.image_paths = [photo.original_url for photo in self.photos]
-        self.set_photo(self.selected_photo)
-        self.showFullScreen()
-
-    def set_photo(self, photo: Photo):
-        set_pixmap(self.image, url=photo.original_url)
+        self.open_photo(obs.photos[idx] if obs.photos else Photo())  # TODO

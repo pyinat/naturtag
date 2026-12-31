@@ -1,7 +1,7 @@
 from hashlib import md5
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Sequence
 
 from pyinaturalist import ClientSession, Photo
 from pyinaturalist.converters import format_file_size
@@ -28,11 +28,10 @@ class ImageFetcher:
         self, photo: Photo, url: Optional[str] = None, size: Optional[str] = None
     ) -> bytes:
         """Get an image from the cache, if it exists; otherwise, download and cache a new one"""
-        if not url:
-            url = photo.url_size(size) if size else photo.url
+        url = resolve_url(photo, url, size)
         if not url:
             raise ValueError('No URL or photo object specified')
-        image_hash = f'{get_url_hash(url)}.{photo.ext}'
+        image_hash = _cache_key(photo, url)
         try:
             return self.image_cache[image_hash]
         except KeyError:
@@ -64,14 +63,40 @@ class ImageFetcher:
         """Fetch a QImage from either a local path or remote URL (thread-safe)"""
         from PySide6.QtGui import QImage
 
+        from naturtag.utils.thumbnails import read_qimage
+
         if path:
-            return QImage(str(path))
+            return read_qimage(path)
 
         if url and not photo:
             photo = Photo(url=url)
         image = QImage()
         image.loadFromData(self.get_image(photo, url, size), format=photo.ext)  # type: ignore
         return image
+
+    def get_cached_qimage(
+        self, photo: Photo, sizes: Sequence[str] = ('medium', 'small', 'square')
+    ) -> Optional['QImage']:
+        """Get the first valid image for a photo that's already cached, trying each size in order.
+        This never downloads anything.
+
+        Returns:
+            A cached image, or ``None`` if no usable size is cached
+        """
+        from PySide6.QtGui import QImage
+
+        for size in sizes:
+            if not (url := photo.url_size(size)):
+                continue
+            try:
+                data = self.image_cache[_cache_key(photo, url)]
+            except KeyError:
+                continue
+            image = QImage()
+            if image.loadFromData(data, format=photo.ext) and not image.isNull():  # type: ignore
+                return image
+            logger.debug(f'Skipping invalid cached image: {url}')
+        return None
 
     def get_pixmap(
         self,
@@ -91,6 +116,22 @@ class ImageFetcher:
         """Get the total cache size in bytes, and the number of cached files"""
         size = format_file_size(self.image_cache.size)
         return f'{size} ({len(self.image_cache)} files)'
+
+
+def resolve_url(
+    photo: Optional[Photo] = None, url: Optional[str] = None, size: Optional[str] = None
+) -> Optional[str]:
+    """Get the URL for an image request: an explicit URL, or a photo URL at the given size"""
+    if url:
+        return url
+    if photo:
+        return photo.url_size(size) if size else photo.url
+    return None
+
+
+def _cache_key(photo: Photo, url: str) -> str:
+    """Get the image cache key for a photo at the given URL"""
+    return f'{get_url_hash(url)}.{photo.ext}'
 
 
 def get_url_hash(url: str) -> str:

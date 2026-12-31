@@ -8,7 +8,7 @@ from naturtag.metadata.keywords import KeywordMetadata
 from naturtag.metadata.derived import DerivedMetadata
 from naturtag.metadata.tagger import (
     observation_to_metadata,
-    _refresh_tags,
+    refresh_metadata_tags,
     refresh_tags,
     tag_images,
 )

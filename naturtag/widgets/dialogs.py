@@ -238,9 +238,11 @@ class WelcomeDialog(QDialog):
         self._start_count(username)
 
         # Fetch total count from API in a background thread
-        signals = self.app.threadpool.schedule(lambda: self.app.client.observations.count(username))
-        signals.on_result.connect(self._on_count_received)
-        signals.on_error.connect(self._on_count_error)
+        self.app.threadpool.schedule(
+            lambda: self.app.client.observations.count(username),
+            on_result=self._on_count_received,
+            on_error=self._on_count_error,
+        )
 
     def _on_cancel(self):
         """Skip during step 1 — do not start a download, but suppress the dialog on future runs."""

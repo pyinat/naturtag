@@ -10,7 +10,7 @@ from pyinaturalist.constants import MultiInt
 from pyinaturalist.controllers import ObservationController, TaxonController
 from pyinaturalist.converters import ensure_list
 from pyinaturalist_convert import index_observation_text
-from pyinaturalist_convert._models import DbObservation
+from pyinaturalist_convert._models import DbObservation, DbUser
 from pyinaturalist_convert.db import (
     get_db_observations,
     get_db_taxa,
@@ -119,9 +119,11 @@ class ObservationDbController(ObservationController):
         """Get the total number of observations matching the specified criteria from the API"""
         return super().search(user_login=username, refresh=True, **params).count()
 
-    def count_db(self) -> int:
-        """Get the total number of observations in the local database"""
+    def count_db(self, username: Optional[str] = None) -> int:
+        """Count local observations, optionally limited to a single user."""
         stmt = select(func.count()).select_from(DbObservation)
+        if username:
+            stmt = stmt.join(DbObservation.user).where(DbUser.login == username)
         with get_session(self.client.db_path) as session:
             return session.execute(stmt).scalar() or 0
 

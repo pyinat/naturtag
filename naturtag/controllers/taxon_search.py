@@ -1,38 +1,54 @@
 """Components for searching for taxa"""
 
+import html
 from logging import getLogger
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from pyinaturalist import IconPhoto, Taxon
 from PySide6.QtCore import QSize, Qt, Signal, Slot
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QWidget
+from PySide6.QtGui import QIcon, QImage, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QComboBox,
+    QLabel,
+    QPushButton,
+    QWidget,
+)
+from shiboken6 import isValid
 
-from naturtag.constants import COMMON_RANKS, RANKS, SELECTABLE_ICONIC_TAXA
+from naturtag.constants import COMMON_RANKS, RANKS, SELECTABLE_ICONIC_TAXA, Priority
 from naturtag.controllers import get_app
+from naturtag.utils.tasks import RequestTracker
 from naturtag.widgets import (
     CollapsiblePanel,
     GridLayout,
     HorizontalLayout,
-    PixmapLabel,
     TaxonAutocomplete,
     ToggleSwitch,
+    fetch_image_async,
 )
 from naturtag.widgets.images import FAIcon
 from naturtag.widgets.style import fa_icon
 
+if TYPE_CHECKING:
+    from naturtag.storage import iNatDbClient
+
 logger = getLogger(__name__)
 
 CONTENT_WIDTH = 400
+SEARCH_GROUP = 'taxon_search'
 
 
 class TaxonSearch(CollapsiblePanel):
     on_results = Signal(list)  #: New search results were loaded
     on_reset = Signal()  #: Input fields were reset
+    on_message = Signal(str)  #: Forward a message to status bar
 
     def __init__(self):
         super().__init__(content_width=CONTENT_WIDTH)
         self.selected_taxon: Taxon = None
+        self._search_requests = RequestTracker(self)
 
         # Taxon name autocomplete
         self.autocomplete = TaxonAutocomplete()
@@ -47,7 +63,13 @@ class TaxonSearch(CollapsiblePanel):
 
         # Rank inputs
         self.ranks = self.add_group('Rank', self.content_layout, width=CONTENT_WIDTH)
-        self.reset_ranks()
+        all_ranks = get_app().settings.all_ranks
+        self.exact_rank = RankList('Exact', 'fa5s.equals', all_ranks=all_ranks)
+        self.min_rank = RankList('Minimum', 'fa5s.greater-than-equal', all_ranks=all_ranks)
+        self.max_rank = RankList('Maximum', 'fa5s.less-than-equal', all_ranks=all_ranks)
+        self.ranks.addLayout(self.exact_rank)
+        self.ranks.addLayout(self.min_rank)
+        self.ranks.addLayout(self.max_rank)
 
         # Clear exact rank after selecting min or max, and vice versa
         self.min_rank.dropdown.activated.connect(self.exact_rank.reset)
@@ -85,29 +107,48 @@ class TaxonSearch(CollapsiblePanel):
         self.content_layout.addLayout(button_layout)
 
     def search(self):
-        """Search for taxa with the currently selected filters"""
-        client = QApplication.instance().client
+        """Search for taxa with the currently selected filters, in a separate thread. Only the
+        results of the latest search are shown.
+        """
+        app = get_app()
         taxon_ids = self.iconic_taxon_filters.selected_iconic_taxa
         if self.search_children_switch.isChecked() and self.selected_taxon:
             taxon_ids.append(self.selected_taxon.id)
 
-        settings = get_app().settings
-        taxa = client.taxa.search(
+        request_id = self._new_search_request()
+        app.threadpool.schedule(
+            _search_taxa,
+            client=app.client,
+            priority=Priority.HIGH,
+            group=SEARCH_GROUP,
+            on_result=self._search_requests.bind(self._on_search_results, request_id),
+            on_error=self._search_requests.bind(self._on_search_error, request_id),
             q=self.autocomplete.text(),
             taxon_id=taxon_ids,
             rank=self.exact_rank.text,
             min_rank=self.min_rank.text,
             max_rank=self.max_rank.text,
-            preferred_place_id=settings.preferred_place_id,
-            locale=settings.locale,
+            preferred_place_id=app.settings.preferred_place_id,
+            locale=app.settings.locale,
             limit=30,
-        ).all()
+        )
 
+    def _on_search_results(self, taxa: list[Taxon]):
         logger.debug('\n'.join([str(t) for t in taxa[:10]]))
         self.on_results.emit(taxa)
 
+    def _on_search_error(self, exc: Exception):
+        logger.warning(f'Taxon search failed: {exc}')
+        self.on_message.emit('Taxon search failed')
+
+    def _new_search_request(self) -> int:
+        """Supersede any previous search, and drop it if it hasn't started yet"""
+        get_app().threadpool.cancel(SEARCH_GROUP)
+        return self._search_requests.new()
+
     def reset(self):
-        """Reset all search filters"""
+        """Reset all search filters, and ignore results from any search in progress"""
+        self._new_search_request()
         self.autocomplete.setText('')
         self.iconic_taxon_filters.reset()
         self.reset_ranks()
@@ -115,19 +156,22 @@ class TaxonSearch(CollapsiblePanel):
         self.on_reset.emit()
 
     def reset_ranks(self):
-        settings = get_app().settings
-        self.exact_rank = RankList('Exact', 'fa5s.equals', all_ranks=settings.all_ranks)
-        self.min_rank = RankList('Minimum', 'fa5s.greater-than-equal', all_ranks=settings.all_ranks)
-        self.max_rank = RankList('Maximum', 'fa5s.less-than-equal', all_ranks=settings.all_ranks)
-        self.ranks.clear()
-        self.ranks.addLayout(self.exact_rank)
-        self.ranks.addLayout(self.min_rank)
-        self.ranks.addLayout(self.max_rank)
+        """Reset rank selections, and update available ranks from settings"""
+        all_ranks = get_app().settings.all_ranks
+        for rank_list in (self.exact_rank, self.min_rank, self.max_rank):
+            rank_list.set_ranks(all_ranks)
+            rank_list.reset()
 
     @Slot(Taxon)
     def set_taxon(self, taxon: Taxon):
         self.selected_taxon = taxon
-        self.search_children_desc.setText(f'Search within children of <b><i>{taxon.name}</i></b>')
+        self.search_children_desc.setText(
+            f'Search within children of <b><i>{html.escape(taxon.name)}</i></b>'
+        )
+
+
+def _search_taxa(client: 'iNatDbClient', **params) -> list[Taxon]:
+    return client.taxa.search(**params).all()
 
 
 class IconicTaxonFilters(QWidget):
@@ -139,31 +183,34 @@ class IconicTaxonFilters(QWidget):
         super().__init__()
         self.button_layout = GridLayout(self, n_columns=6)
         self.setFocusPolicy(Qt.StrongFocus)
+        # Non-exclusive, since multiple filters can be selected with Ctrl-click
+        self.button_group = QButtonGroup(self)
+        self.button_group.setExclusive(False)
+        self.button_group.idClicked.connect(self.on_click)
 
         for id, name in SELECTABLE_ICONIC_TAXA.items():
             button = IconicTaxonButton(id, name)
-            button.clicked.connect(self.on_click)
+            self.button_group.addButton(button, id)
             self.button_layout.addWidget(button)
 
     @property
     def selected_iconic_taxa(self) -> list[int]:
-        return [t.taxon_id for t in self.button_layout.widgets if t.isChecked()]
+        return [self.button_group.id(b) for b in self.button_group.buttons() if b.isChecked()]
 
-    def reset(self, except_id: Optional[str] = None):
+    def reset(self, except_id: Optional[int] = None):
         """Reset all buttons, or all except one"""
-        for button in self.button_layout.widgets:
-            if button.taxon_id != except_id:
+        for button in self.button_group.buttons():
+            if self.button_group.id(button) != except_id:
                 button.setChecked(False)
 
-    @Slot()
-    def on_click(self):
+    @Slot(int)
+    def on_click(self, taxon_id: int):
         """Ctrl-click to select multiple buttons. Otherwise, when pressing a button, uncheck all
         other buttons and display the corresponding taxon.
         """
         if QApplication.keyboardModifiers() != Qt.ControlModifier:
-            button_taxon_id = self.sender().taxon_id
-            self.reset(except_id=button_taxon_id)
-            self.on_select.emit(button_taxon_id)
+            self.reset(except_id=taxon_id)
+            self.on_select.emit(taxon_id)
 
 
 class IconicTaxonButton(QPushButton):
@@ -175,14 +222,25 @@ class IconicTaxonButton(QPushButton):
         self.name = name
 
         photo = IconPhoto.from_iconic_taxon(name)
-        img = PixmapLabel(url=photo.thumbnail_url)
-        self.setIcon(QIcon(img.pixmap()))
         self.setIconSize(QSize(45, 45))
+        fetch_image_async(self._set_icon, url=photo.thumbnail_url, on_error=self._set_fallback_text)
 
         self.setCheckable(True)
         self.setFixedSize(50, 50)
         self.setContentsMargins(0, 0, 0, 0)
         self.setToolTip(name)
+
+    def _set_icon(self, image: QImage):
+        if not isValid(self):
+            return
+        if image.isNull():
+            self._set_fallback_text()
+        else:
+            self.setIcon(QIcon(QPixmap.fromImage(image)))
+
+    def _set_fallback_text(self, exc: Optional[Exception] = None):
+        if isValid(self):
+            self.setText(self.name[:4])
 
 
 class RankList(HorizontalLayout):
@@ -195,12 +253,17 @@ class RankList(HorizontalLayout):
         self.addWidget(QLabel(label))
         self.addStretch()
 
-        ranks = RANKS if all_ranks else COMMON_RANKS
         self.dropdown = QComboBox()
+        self.set_ranks(all_ranks)
+        self.addWidget(self.dropdown)
+
+    def set_ranks(self, all_ranks: bool = False):
+        """Replace dropdown items with either all ranks or only common ranks"""
+        ranks = RANKS if all_ranks else COMMON_RANKS
+        self.dropdown.clear()
         # Workaround for miscalculated padding in pyqtdarktheme
         #   (which appears to a add a check icon to the left, but doesn't account for its width)
         self.dropdown.addItems([''] + [f'{r}   ' for r in ranks[::-1]])
-        self.addWidget(self.dropdown)
 
     def reset(self):
         self.dropdown.setCurrentIndex(0)

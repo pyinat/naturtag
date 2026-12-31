@@ -1,4 +1,5 @@
 # ruff: noqa: F401
+from enum import IntEnum
 from pathlib import Path
 from typing import Optional, Union
 
@@ -27,6 +28,15 @@ APP_DIR = Path(user_data_dir()) / 'Naturtag'
 DB_PATH = APP_DIR / 'naturtag.db'
 IMAGE_CACHE = APP_DIR / 'images.db'
 CONFIG_PATH = APP_DIR / 'settings.yml'
+
+
+class Priority(IntEnum):
+    """Queue priority for thread pool tasks. Tasks with a higher priority are started first."""
+
+    LOW = 0
+    NORMAL = 1
+    HIGH = 2
+
 
 # Project info
 DOCS_URL = 'https://naturtag.readthedocs.io/en/stable/app.html'
@@ -80,7 +90,7 @@ EXIF_HIDE_PREFIXES = [
     'Exif.OlympusIp.FaceDetectArea',
     'Exif.Photo.MakerNote',
 ]
-EXIF_ORIENTATION_ID = '0x0112'
+EXIF_ORIENTATION_ID = 0x0112
 
 DATE_TAGS = [
     'Exif.Photo.DateTimeOriginal',

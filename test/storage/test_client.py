@@ -1,9 +1,12 @@
 """Tests for naturtag/storage/client.py"""
 
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from pyinaturalist import Observation, Photo
+from pyinaturalist import Observation, Photo, User
+from pyinaturalist_convert import create_tables
+from pyinaturalist_convert.db import save_observations
 
 from naturtag.storage.client import ObservationDbController
 
@@ -20,6 +23,21 @@ def obs_controller() -> ObservationDbController:
 
 def _make_obs_page(ids: list[int]) -> list[Observation]:
     return [Observation(id=i, photos=[Photo(id=i, url=THUMB_URL)]) for i in ids]
+
+
+def test_count_db_by_user(obs_controller: ObservationDbController, tmp_path: Path) -> None:
+    db_path = tmp_path / 'observations.db'
+    create_tables(db_path)
+    obs_controller.client.db_path = db_path
+    observations = [
+        Observation(id=i, user=User(id=i, login=name))
+        for i, name in enumerate(['one', 'two'], start=1)
+    ]
+    save_observations(observations, db_path)
+
+    assert obs_controller.count_db() == 2
+    assert obs_controller.count_db('one') == len(obs_controller.search_user_db('one')) == 1
+    assert obs_controller.count_db('missing') == 0
 
 
 def test_search_user_db_paginated__yields_pages(obs_controller):

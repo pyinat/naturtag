@@ -2,7 +2,6 @@
 # isort: skip_file
 from naturtag.widgets.layouts import (
     CollapsiblePanel,
-    FlowLayout,
     GridLayout,
     HorizontalLayout,
     ScrollableGridArea,
@@ -20,29 +19,28 @@ from naturtag.widgets.images import (
     HoverMixin,
     IconLabel,
     IconLabelList,
-    InfoCard,
-    InfoCardList,
     ImageWindow,
     RemoteImageWindow,
     PixmapLabel,
     SwappableIcon,
-    set_pixmap,
+    fetch_image_async,
     set_pixmap_async,
 )
 from naturtag.widgets.inputs import IdInput
+from naturtag.widgets.item_views import InfoCardDelegate, InfoCardList, InfoCardModel
 from naturtag.widgets.logger import QtRichHandler, init_handler
 from naturtag.widgets.observation_images import (
     GEOPRIVACY_ICONS,
     QUALITY_GRADE_ICONS,
     ObservationImageWindow,
-    ObservationInfoCard,
     ObservationList,
+    ObservationListModel,
     ObservationPhoto,
 )
 from naturtag.widgets.taxon_images import (
     TaxonImageWindow,
-    TaxonInfoCard,
     TaxonList,
+    TaxonListModel,
     TaxonPhoto,
 )
 from naturtag.widgets.toggle_switch import ToggleSwitch

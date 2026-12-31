@@ -1,15 +1,20 @@
 import os
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import prettyprinter
 import pytest
 from pyinaturalist import Observation, Photo, Taxon
+from PySide6.QtGui import QImage, QPixmapCache
 from PySide6.QtWidgets import QMenu, QWidget
+from shiboken6 import isValid
 
 from naturtag.app.threadpool import ProgressBar, ThreadPool, WorkerSignals
+from naturtag.constants import Priority
 from naturtag.storage import Settings
 
 prettyprinter.install_extras(exclude=['django'])
@@ -61,15 +66,43 @@ def _make_obs(**kwargs) -> Observation:
     return Observation(**defaults)
 
 
-def _make_schedule_side_effect(futures: list[WorkerSignals]):
-    """Create a side_effect for threadpool.schedule that returns real WorkerSignals."""
+def _make_rotated_jpeg(path: Path, size: tuple[int, int] = (200, 100)) -> Path:
+    """Write a JPEG with EXIF orientation 6 (rotate 90° clockwise), so its displayed dimensions
+    are swapped
+    """
+    from PIL import Image
 
-    def side_effect(*args, **kwargs):
-        signals = WorkerSignals()
-        futures.append(signals)
-        return signals
+    image = Image.new('RGB', size)
+    exif = image.getexif()
+    exif[0x0112] = 6
+    image.save(path, exif=exif)
+    return path
 
-    return side_effect
+
+def _qimage(width: int, height: int) -> QImage:
+    image = QImage(width, height, QImage.Format_RGB32)
+    image.fill(0)
+    return image
+
+
+class ScheduledTask(WorkerSignals):
+    """Keep a scheduled callback and its arguments together with its connected signals."""
+
+    def __init__(self, callback: Callable, **kwargs: Any) -> None:
+        super().__init__()
+        self.callback = callback
+        self.priority = kwargs.pop('priority', Priority.NORMAL)
+        self.group = kwargs.pop('group', None)
+        for name in ('on_result', 'on_error', 'on_complete', 'on_finished'):
+            if (handler := kwargs.pop(name, None)) is not None:
+                getattr(self, name).connect(handler)
+        for option in ('background', 'total_results', 'increment_length', 'yield_between_pages'):
+            kwargs.pop(option, None)
+        self.kwargs = kwargs
+
+    def run(self) -> Any:
+        """Run the callback synchronously, leaving signal delivery to the test."""
+        return self.callback(**self.kwargs)
 
 
 @pytest.fixture
@@ -81,7 +114,12 @@ def mock_app(qapp, tmp_path):
     MainWindow (progress widget, log handler widget, user_dirs) are provided
     as real Qt objects or mocks.
     """
-    futures: list[WorkerSignals] = []
+    futures: list[ScheduledTask] = []
+
+    def schedule(callback: Callable, **kwargs: Any) -> ScheduledTask:
+        task = ScheduledTask(callback, **kwargs)
+        futures.append(task)
+        return task
 
     settings = Settings(path=tmp_path / 'settings.yml')
     settings.username = 'testuser'
@@ -102,8 +140,8 @@ def mock_app(qapp, tmp_path):
 
     qapp.threadpool = MagicMock()
     qapp.threadpool.progress = QWidget()
-    qapp.threadpool.schedule.side_effect = _make_schedule_side_effect(futures)
-    qapp.threadpool.schedule_paginator.side_effect = _make_schedule_side_effect(futures)
+    qapp.threadpool.schedule.side_effect = schedule
+    qapp.threadpool.schedule_paginator.side_effect = schedule
 
     qapp.log_handler = MagicMock()
     qapp.log_handler.widget = QWidget()
@@ -140,14 +178,27 @@ def mock_app(qapp, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _mock_set_pixmap(request):
-    """Prevent sync and async pixmap loading in app tests."""
+    """Prevent async image loading in app tests. Helpers are patched where each caller
+    looks them up. Use ``@pytest.mark.real_pixmap`` to test the actual image helpers.
+    """
+    if request.node.get_closest_marker('real_pixmap'):
+        yield
+        return
     with (
         patch('naturtag.widgets.images.set_pixmap_async'),
-        patch('naturtag.widgets.images.set_pixmap'),
-        patch('naturtag.widgets.taxon_images.set_pixmap'),
-        patch('naturtag.widgets.observation_images.set_pixmap'),
+        patch('naturtag.widgets.item_views.fetch_image_async'),
+        patch('naturtag.controllers.taxon_search.fetch_image_async'),
+        patch('naturtag.controllers.taxon_view.set_pixmap_async'),
+        patch('naturtag.controllers.observation_view.set_pixmap_async'),
     ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _clear_pixmap_cache():
+    """Don't share in-memory image cache entries between tests"""
+    yield
+    QPixmapCache.clear()
 
 
 @pytest.fixture
@@ -155,7 +206,9 @@ def progress_bar(qtbot):
     bar = ProgressBar()
     qtbot.addWidget(bar)
     yield bar
-    bar.reset_timer.stop()
+    # pytest-qt may have already deleted the bar (and its timer)
+    if isValid(bar):
+        bar.reset_timer.stop()
 
 
 @pytest.fixture
@@ -163,6 +216,7 @@ def thread_pool(qtbot):
     pool = ThreadPool()
     qtbot.addWidget(pool.progress)
     yield pool
-    pool.waitForDone(5000)
+    pool.wait_for_done(5000)
     qtbot.wait(10)  # Flush queued signals while pool is still alive
-    pool.progress.reset_timer.stop()
+    if isValid(pool.progress):
+        pool.progress.reset_timer.stop()

@@ -1,24 +1,17 @@
 """Image widgets specifically for taxon photos"""
 
+import html
 import re
 from logging import getLogger
 from string import capwords
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Optional
 
 from pyinaturalist import Photo, Taxon
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QLabel
+from PySide6.QtCore import QObject
+from PySide6.QtWidgets import QWidget
 
-from naturtag.constants import SIZE_ICON_SM
-from naturtag.widgets import (
-    HorizontalLayout,
-    HoverPhoto,
-    IconLabel,
-    InfoCard,
-    InfoCardList,
-    RemoteImageWindow,
-    set_pixmap,
-)
+from naturtag.widgets.images import HoverPhoto, RemoteImageWindow, format_int
+from naturtag.widgets.item_views import DetailRow, InfoCardList, InfoCardModel
 
 if TYPE_CHECKING:
     from naturtag.storage import AppState
@@ -36,66 +29,33 @@ class TaxonPhoto(HoverPhoto):
         self.taxon = taxon
 
 
-class TaxonInfoCard(InfoCard):
-    """Card containing a taxon thumbnail, name, common name, and rank"""
+class TaxonListModel(InfoCardModel):
+    """List model for taxon cards: name, common name, rank, and observation counts"""
 
-    def __init__(self, taxon: Taxon, user_observations_count: int = 0, delayed_load: bool = True):
-        super().__init__(card_id=taxon.id)
-        self.setFixedHeight(90)
-        self.taxon = taxon
-        if not delayed_load:
-            set_pixmap(self.thumbnail, url=taxon.default_photo.thumbnail_url)
+    def __init__(self, user_taxa: 'AppState', parent: Optional[QObject] = None):
+        super().__init__(parent)
+        self.user_taxa = user_taxa
 
-        # Details
-        self.title.setText(f'{taxon.rank.title()}: <i>{taxon.name}</i>')
-        common_name = str(taxon.preferred_common_name) if taxon.preferred_common_name else ''
-        self.add_row(QLabel(capwords(common_name)))
-        self.layout = HorizontalLayout()
-        self.layout.setSpacing(0)
-        self.layout.setAlignment(Qt.AlignLeft)
-        self.layout.addWidget(
-            IconLabel('fa6s.binoculars', taxon.observations_count or 0, size=SIZE_ICON_SM)
-        )
-        if taxon.complete_species_count:
-            self.layout.addWidget(
-                IconLabel('mdi.leaf', taxon.complete_species_count, size=SIZE_ICON_SM)
-            )
-        if user_observations_count:
-            self.layout.addWidget(
-                IconLabel('fa5s.user', user_observations_count, size=SIZE_ICON_SM)
-            )
-        self.add_row(self.layout)
+    def title(self, item: Taxon) -> str:
+        return f'{html.escape(item.rank.title())}: <i>{html.escape(item.name)}</i>'
+
+    def subtitle(self, item: Taxon) -> str:
+        return capwords(str(item.preferred_common_name)) if item.preferred_common_name else ''
+
+    def detail_rows(self, item: Taxon) -> list[DetailRow]:
+        row = [('fa6s.binoculars', format_int(item.observations_count or 0))]
+        if item.complete_species_count:
+            row.append(('mdi.leaf', format_int(item.complete_species_count)))
+        if user_observations_count := self.user_taxa.observed.get(item.id, 0):
+            row.append(('fa5s.user', format_int(user_observations_count)))
+        return [row]
 
 
 class TaxonList(InfoCardList):
-    """A scrollable list of TaxonInfoCards"""
+    """A scrollable list of taxon cards"""
 
-    def __init__(self, user_taxa: 'AppState', **kwargs):
-        super().__init__(**kwargs)
-        self.user_taxa = user_taxa
-
-    def add_taxon(self, taxon: Taxon, idx: Optional[int] = None) -> TaxonInfoCard:
-        """Add a card immediately, and load its thumbnail from a separate thread"""
-        card = TaxonInfoCard(
-            taxon, user_observations_count=self.user_taxa.observed.get(taxon.id, 0)
-        )
-        super().add_card(card, taxon.default_photo.thumbnail_url, idx=idx)
-        return card
-
-    def add_or_update_taxon(self, taxon: Taxon, idx: int = 0) -> Optional[TaxonInfoCard]:
-        """Move a card to the specified position, and add a new one if it doesn't exist.
-        Return True if a new card was added.
-        """
-        if not self.move_card(taxon.id, idx):
-            return self.add_taxon(taxon, idx)
-        return None
-
-    def set_taxa(self, taxa: Iterable[Taxon]):
-        """Replace all existing cards with new ones for the specified taxa"""
-        self.clear()
-        for taxon in taxa:
-            if taxon is not None:
-                self.add_taxon(taxon)
+    def __init__(self, user_taxa: 'AppState', parent: Optional[QWidget] = None):
+        super().__init__(TaxonListModel(user_taxa), parent)
 
 
 class TaxonImageWindow(RemoteImageWindow):
@@ -115,17 +75,14 @@ class TaxonImageWindow(RemoteImageWindow):
             return
 
         self.taxon = taxon
-        self.selected_photo = taxon.taxon_photos[idx] if taxon.taxon_photos else taxon.default_photo
         self.photos = taxon.taxon_photos
         self.image_paths = [photo.original_url for photo in self.photos]
-        self.set_photo(self.selected_photo)
-        self.showFullScreen()
+        self.open_photo(taxon.taxon_photos[idx] if taxon.taxon_photos else taxon.default_photo)
 
-    def set_photo(self, photo: Photo):
-        set_pixmap(self.image, url=photo.original_url)
+    def photo_caption(self, photo: Photo) -> str:
         attribution = (
             ATTRIBUTION_STRIP_PATTERN.sub('', photo.attribution or '')
             .replace('(c)', '©')
             .replace('CC ', 'CC-')
         )
-        self.image.description = f'{self.taxon.full_name}\n{attribution}'
+        return f'{self.taxon.full_name}\n{attribution}'

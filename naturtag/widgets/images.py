@@ -2,24 +2,45 @@
 Includes plain images, cards, scrollable lists, and fullscreen image views.
 """
 
-from abc import abstractmethod
+from collections import OrderedDict
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Optional, TypeAlias, Union
+from typing import TYPE_CHECKING, Callable, Optional, TypeAlias, Union
 
 from pyinaturalist import Photo
-from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import QLabel, QLayout, QScrollArea, QSizePolicy, QWidget
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPixmap,
+    QPixmapCache,
+)
+from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget
 from shiboken6 import isValid
 
-from naturtag.constants import SIZE_ICON, SIZE_ICON_SM, SIZE_SM, IconDimensions, IntOrStr, PathOrStr
-from naturtag.utils import generate_preview, is_raw_path
+from naturtag.constants import (
+    SIZE_ICON,
+    SIZE_ICON_SM,
+    Dimensions,
+    IconDimensions,
+    IntOrStr,
+    PathOrStr,
+    Priority,
+)
+from naturtag.storage.remote_images import resolve_url
+from naturtag.utils.tasks import RequestTracker, task_group
+from naturtag.utils.thumbnails import FrameKey, load_local_frame
 from naturtag.widgets import StylableWidget, VerticalLayout
 from naturtag.widgets.layouts import GridLayout, HorizontalLayout
-from naturtag.widgets.style import fa_icon
+from naturtag.widgets.style import PLACEHOLDER_COLOR, fa_icon, fa_pixmap
 
 if TYPE_CHECKING:
+    from naturtag.app.threadpool import WorkerSignals
+
     MIXIN_BASE: TypeAlias = QWidget
 else:
     MIXIN_BASE = object
@@ -42,36 +63,99 @@ class ClickableMixin(MIXIN_BASE):
         super().mouseReleaseEvent(event)
 
 
-def set_pixmap_async(
-    pixmap_label: QLabel,
-    priority: QThread.Priority = QThread.NormalPriority,
+def fetch_image_async(
+    on_image: Callable[[QImage], None],
+    priority: Priority = Priority.NORMAL,
+    group: str = 'images',
+    on_error: Optional[Callable[[Exception], None]] = None,
     **kwargs,
-):
-    """Fetch an image from a separate thread, and render it in the main thread when complete"""
+) -> 'WorkerSignals':
+    """Fetch an image (local or remote) from a separate thread, and pass the resulting QImage to
+    ``on_image`` on the main thread. ``kwargs`` are passed to :py:meth:`.ImageFetcher.get_qimage`.
+    """
     from naturtag.controllers import get_app
 
     app = get_app()
-    future = app.threadpool.schedule(
+    return app.threadpool.schedule(
         app.img_fetcher.get_qimage,
         priority=priority,
-        group='images',
+        group=group,
+        on_result=on_image,
+        on_error=on_error,
         **kwargs,
     )
 
-    def _set_pixmap(image):
-        if isValid(pixmap_label):
-            pixmap_label.setPixmap(QPixmap.fromImage(image))
 
-    future.on_result.connect(_set_pixmap)
+def _pixmap_cache_key(
+    photo: Optional[Photo] = None,
+    url: Optional[str] = None,
+    size: Optional[str] = None,
+    **kwargs,
+) -> Optional[str]:
+    """Get the in-memory cache key for a remote image request, or ``None`` for local images.
+    Equivalent requests (e.g. ``photo=`` with ``size=``, or the same URL) get the same key.
+    """
+    if kwargs.get('path'):
+        return None
+    resolved_url = resolve_url(photo, url, size)
+    return f'naturtag:{resolved_url}' if resolved_url else None
 
 
-def set_pixmap(pixmap_label: QLabel, *args, **kwargs):
-    """Fetch an image from either a local path or remote URL."""
-    from naturtag.controllers import get_app
+def get_cached_pixmap(**kwargs) -> Optional[QPixmap]:
+    """Get a remote image from the in-memory pixmap cache, if available (GUI thread only).
+    Takes the same arguments as :py:meth:`.ImageFetcher.get_qimage`.
+    """
+    if not (key := _pixmap_cache_key(**kwargs)):
+        return None
+    pixmap = QPixmapCache.find(key)
+    return pixmap if pixmap and not pixmap.isNull() else None
 
-    app = get_app()
-    pixmap = app.img_fetcher.get_pixmap(*args, **kwargs)
-    pixmap_label.setPixmap(pixmap)
+
+def _cache_pixmap(pixmap: QPixmap, **kwargs):
+    """Add a remote image to the in-memory pixmap cache (GUI thread only)"""
+    if not pixmap.isNull() and (key := _pixmap_cache_key(**kwargs)):
+        QPixmapCache.insert(key, pixmap)
+
+
+def set_pixmap_async(
+    pixmap_label: QLabel,
+    priority: Priority = Priority.NORMAL,
+    group: str = 'images',
+    **kwargs,
+) -> Optional['WorkerSignals']:
+    """Fetch an image from a separate thread, and render it in the main thread when complete.
+    If another image is requested for the same label in the meantime, or the label is deleted,
+    the result is ignored.
+
+    If the image is already in the in-memory cache, it's applied immediately, and no work is
+    scheduled.
+
+    Returns:
+        Signals for the scheduled work, or ``None`` if the image was already cached
+    """
+    requests = pixmap_label.property('pixmap_requests')
+    if requests is None:
+        requests = RequestTracker(pixmap_label)
+        pixmap_label.setProperty('pixmap_requests', requests)
+    request_id = requests.new()
+    if (cached := get_cached_pixmap(**kwargs)) is not None:
+        pixmap_label.setPixmap(cached)
+        return None
+
+    # The label's associated taxon or observation has already changed.
+    pixmap_label.clear()
+
+    def on_image(image: QImage):
+        pixmap = QPixmap.fromImage(image)
+        _cache_pixmap(pixmap, **kwargs)
+        if requests.is_current(request_id):
+            pixmap_label.setPixmap(pixmap)
+
+    def on_error(exc: Exception):
+        if requests.is_current(request_id):
+            logger.debug(f'Failed to load image: {exc}')
+
+    return fetch_image_async(on_image, priority=priority, group=group, on_error=on_error, **kwargs)
 
 
 class FAIcon(QLabel):
@@ -89,32 +173,50 @@ class FAIcon(QLabel):
         super().__init__(parent)
         x = size if isinstance(size, int) else size[0]
         y = size if isinstance(size, int) else size[1]
-        self.icon = fa_icon(icon_str, secondary=secondary, color=color)
+        self.icon_str = icon_str
+        self.secondary = secondary
+        self.color = color
         self.icon_size = QSize(x, y)
-        self.setPixmap(self.icon.pixmap(x, y, mode=QIcon.Mode.Normal))
+        self._primary = False
+        self._mode: Optional[QIcon.Mode] = None
+        self._update_pixmap(primary=False, mode=QIcon.Mode.Normal)
         if align:
             self.setAlignment(align)
 
     def set_enabled(self, enabled: bool = True):
+        mode = QIcon.Mode.Normal if enabled else QIcon.Mode.Disabled
+        self._update_pixmap(self._primary, mode)
+
+    def changeEvent(self, event: QEvent):
+        """Render the icon again if its palette colors have changed"""
+        super().changeEvent(event)
+        if event.type() in (QEvent.PaletteChange, QEvent.ApplicationPaletteChange):
+            self._update_pixmap(self._primary, self._mode or QIcon.Mode.Normal, force=True)
+
+    def _update_pixmap(self, primary: bool, mode: QIcon.Mode, force: bool = False):
+        """Show the icon in either its own color or the primary color, if it has changed"""
+        if not force and (primary, mode) == (self._primary, self._mode):
+            return
+        self._primary = primary
+        self._mode = mode
         self.setPixmap(
-            self.icon.pixmap(
-                self.icon_size,
-                mode=QIcon.Mode.Normal if enabled else QIcon.Mode.Disabled,
-            ),
+            fa_pixmap(
+                self.icon_str,
+                (self.icon_size.width(), self.icon_size.height()),
+                secondary=False if primary else self.secondary,
+                color=None if primary else self.color,
+                mode=mode,
+                dpr=self.devicePixelRatioF(),
+            )
         )
 
 
 class SwappableIcon(FAIcon):
     """An FAIcon that can switch between secondary (written) and primary (pending) colors."""
 
-    def __init__(self, icon_str: str, **kwargs):
-        super().__init__(icon_str, **kwargs)
-        self._primary_icon = fa_icon(icon_str)
-
     def set_primary(self, primary: bool):
         """Swap between primary (highlight) and secondary (link) color."""
-        target = self._primary_icon if primary else self.icon
-        self.setPixmap(target.pixmap(self.icon_size, mode=QIcon.Mode.Normal))
+        self._update_pixmap(primary, QIcon.Mode.Normal)
 
 
 class IconLabel(QWidget):
@@ -167,19 +269,45 @@ class IconLabelList(QWidget):
         self.grid.clear()
 
 
+def rounded_pixmap(pixmap: QPixmap, radius: float) -> QPixmap:
+    """Get a copy of a pixmap with rounded corners. The radius is in device-independent pixels."""
+    if pixmap.isNull():
+        return pixmap
+    dpr = pixmap.devicePixelRatio()
+    result = QPixmap(pixmap.size())
+    result.setDevicePixelRatio(dpr)
+    result.fill(Qt.transparent)
+
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0, 0, pixmap.width() / dpr, pixmap.height() / dpr), radius, radius)
+    painter = QPainter(result)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setClipPath(path)
+    painter.drawPixmap(0, 0, pixmap)
+    painter.end()
+    return result
+
+
+def fill_rounded(painter: QPainter, rect: QRectF, color: QColor, radius: float):
+    """Fill a rectangle with rounded corners"""
+    path = QPainterPath()
+    path.addRoundedRect(rect, radius, radius)
+    painter.fillPath(path, color)
+
+
 class PixmapLabel(ClickableMixin, QLabel):
     """A QLabel containing a pixmap that preserves its aspect ratio when resizing, with optional
     description text
     """
 
     on_click = Signal(QLabel)
+    corner_radius = 6
+    _description_font: Optional[QFont] = None
 
     def __init__(
         self,
         parent: Optional[QWidget] = None,
         pixmap: Optional[QPixmap] = None,
-        path: Optional[PathOrStr] = None,
-        url: Optional[str] = None,
         description: Optional[str] = None,
         resample: bool = True,
         rounded: bool = False,
@@ -196,13 +324,11 @@ class PixmapLabel(ClickableMixin, QLabel):
         self.rounded = rounded
         self.scale = scale
         self.xform = Qt.SmoothTransformation if resample else Qt.FastTransformation
-        self._smooth_resize_timer = QTimer()
+        self._smooth_resize_timer = QTimer(self)
         self._smooth_resize_timer.setSingleShot(True)
         self._smooth_resize_timer.setInterval(50)
         self._smooth_resize_timer.timeout.connect(self._apply_smooth_scale)
         self.setPixmap(pixmap)
-        if path or url:
-            set_pixmap(self, path=path, url=url)
 
     def setPixmap(self, pixmap: QPixmap):
         self._pixmap = pixmap
@@ -218,27 +344,22 @@ class PixmapLabel(ClickableMixin, QLabel):
             return self.height()
 
     def paintEvent(self, event):
-        """Optionally draw rounded corners and/or image description text"""
+        """Optionally draw image description text"""
         super().paintEvent(event)
-        if self.rounded:
-            self._draw_rounded_corners()
         if self.description:
             self._draw_description_text()
 
-    def _draw_rounded_corners(self):
-        if not self._pixmap or self._pixmap.isNull():
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        brush = QBrush(self._pixmap)
-        painter.setBrush(brush)
-        painter.drawRoundedRect(self._pixmap.rect(), 6, 6)
+    @classmethod
+    def description_font(cls) -> QFont:
+        # Created on first use, since fonts require a running application
+        if cls._description_font is None:
+            cls._description_font = QFont()
+            cls._description_font.setPixelSize(16)
+        return cls._description_font
 
     def _draw_description_text(self):
         painter = QPainter(self)
-        font = QFont()
-        font.setPixelSize(16)
-        painter.setFont(font)
+        painter.setFont(self.description_font())
 
         # Get text dimensions
         lines = self.description.split('\n')
@@ -256,22 +377,31 @@ class PixmapLabel(ClickableMixin, QLabel):
     def resizeEvent(self, _):
         if self._pixmap:
             # Use fast scaling during active resize; schedule smooth scaling after resize stops
-            super().setPixmap(
-                self._pixmap.scaled(self.size(), Qt.KeepAspectRatio, Qt.FastTransformation)
-            )
+            super().setPixmap(self.scaledPixmap(Qt.FastTransformation))
             self._smooth_resize_timer.start()
 
     def _apply_smooth_scale(self):
         if self._pixmap:
             super().setPixmap(self.scaledPixmap())
 
-    def scaledPixmap(self) -> QPixmap:
+    def scaledPixmap(self, transform: Optional[Qt.TransformationMode] = None) -> QPixmap:
+        """Get the pixmap to display: scaled to fit the label at the screen's full resolution
+        (if ``scale`` is set), and with rounded corners (if ``rounded`` is set)
+        """
         if self._pixmap is None:
             self._pixmap = QPixmap()
             return self._pixmap
-        elif self._pixmap.isNull() or not self.scale:
+        elif self._pixmap.isNull():
             return self._pixmap
-        return self._pixmap.scaled(self.size(), Qt.KeepAspectRatio, self.xform)
+
+        pixmap = self._pixmap
+        if self.scale:
+            dpr = self.devicePixelRatioF()
+            pixmap = pixmap.scaled(self.size() * dpr, Qt.KeepAspectRatio, transform or self.xform)
+            pixmap.setDevicePixelRatio(dpr)
+        if self.rounded:
+            pixmap = rounded_pixmap(pixmap, self.corner_radius)
+        return pixmap
 
     def sizeHint(self) -> QSize:
         return QSize(self.width(), self.heightForWidth(self.width()))
@@ -354,124 +484,26 @@ class FullscreenPhoto(NavButtonsMixin, PixmapLabel):
     """A fullscreen photo widget with nav buttons"""
 
 
-class InfoCard(StylableWidget):
-    """Card containing a thumbnail and additional details"""
-
-    on_click = Signal(int)
-
-    def __init__(self, card_id: Optional[int] = None):
-        super().__init__()
-        card_layout = HorizontalLayout(self)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.card_id = card_id
-
-        # Image
-        self.thumbnail = HoverPhoto(rounded=True, hover_event=False)  # Use card hover event
-        self.thumbnail.setFixedSize(*SIZE_SM)
-        self.thumbnail.setObjectName('thumbnail')
-        card_layout.addWidget(self.thumbnail)
-
-        # Details
-        self.title = QLabel()
-        self.title.setTextFormat(Qt.RichText)
-        self.title.setObjectName('h3')
-        # Don't let text steal mouse focus; pass click events to the card
-        self.title.mouseReleaseEvent = self.mouseReleaseEvent
-
-        self.details_layout = VerticalLayout()
-        self.details_layout.setAlignment(Qt.AlignLeft)
-        self.details_layout.addWidget(self.title)
-        card_layout.addLayout(self.details_layout)
-
-    def add_row(self, item: Union[QLayout, QWidget]):
-        """Add a layout or widget as a row of info to the card"""
-        if isinstance(item, QLayout):
-            self.details_layout.addLayout(item)
-        else:
-            self.details_layout.addWidget(item)
-
-    def enterEvent(self, event):
-        """Note on hover effect:
-        * Thumbnail: this method triggers overlay
-        * Card background: Handled in QSS
-        """
-        self.thumbnail.overlay.setVisible(True)
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self.thumbnail.overlay.setVisible(False)
-        super().leaveEvent(event)
-
-    def mousePressEvent(self, _):
-        """Placeholder to accept mouse press events"""
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.on_click.emit(self.card_id)
-
-
-class InfoCardList(StylableWidget):
-    """A scrollable list of InfoCards"""
-
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.root = VerticalLayout(self)
-        self.root.setAlignment(Qt.AlignTop)
-        self.root.setContentsMargins(0, 5, 5, 0)
-
-        self.scroller = QScrollArea()
-        self.scroller.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scroller.setWidgetResizable(True)
-        self.scroller.setWidget(self)
-
-    @property
-    def cards(self) -> Iterator[InfoCard]:
-        for item in self.children():
-            if isinstance(item, InfoCard):
-                yield item
-
-    def add_card(self, card: InfoCard, thumbnail_url: str, idx: Optional[int] = None):
-        """Add a card immediately, and load its thumbnail from a separate thread"""
-        if idx is not None:
-            self.root.insertWidget(idx, card)
-        else:
-            self.root.addWidget(card)
-        set_pixmap_async(card.thumbnail, url=thumbnail_url)
-
-    def clear(self):
-        self.root.clear()
-
-    def contains(self, card_id: int) -> bool:
-        return self.get_card_by_id(card_id) is not None
-
-    def get_card_by_id(self, card_id: int) -> Optional[InfoCard]:
-        for card in self.cards:
-            if card.card_id == card_id:
-                return card
-        return None
-
-    def move_card(self, card_id: int, idx: int = 0) -> bool:
-        """Move a card to the specified position, if found; return ``False`` otherwise"""
-        card = self.get_card_by_id(card_id)
-        if card:
-            self.root.removeWidget(card)
-            self.root.insertWidget(idx, card)
-            return True
-        return False
-
-
 class ImageWindow(StylableWidget):
     """Display local images in fullscreen as a separate window
+
+    Images are loaded in a separate thread. While the next image is loading, the previous one
+    (and its caption) stays on screen. ``selected_path`` is the most recently requested image, and
+    ``displayed_item`` is the one currently shown.
 
     Keyboard shortcuts: Escape to close window, Left and Right to cycle through images
     """
 
     on_remove = Signal(Path)  #: Request for image to be removed from list
+    max_cached_frames = 3  #: Number of decoded images to keep (current, next, and previous)
 
     def __init__(self):
         super().__init__()
         self.image_paths: list[Path] = []
         self.selected_path = Path('.')
+        self.displayed_item: Union[Path, Photo, None] = None
+        self._requests = RequestTracker(self)
+        self._frames: OrderedDict[FrameKey, QPixmap] = OrderedDict()
         self.setWindowTitle('Naturtag')
 
         self.image = FullscreenPhoto()
@@ -496,17 +528,21 @@ class ImageWindow(StylableWidget):
         """The index of the currently selected image"""
         return self.image_paths.index(self.selected_path)
 
+    @property
+    def group(self) -> str:
+        """Thread pool group for this window's image requests"""
+        return task_group(self, 'fullscreen')
+
     def display_image_fullscreen(self, selected_path: Path, image_paths: list[Path]):
         """Open window to a selected image, and save other available image paths for navigation"""
-        self.selected_path = selected_path
         self.image_paths = image_paths
-        self.set_pixmap_path(self.selected_path)
+        self.show_loading()
+        self.set_pixmap_path(selected_path)
         self.showFullScreen()
 
     def select_image_idx(self, idx: int):
         """Select an image by index"""
-        self.selected_path = self.image_paths[idx]
-        self.set_pixmap_path(self.selected_path)
+        self.set_pixmap_path(self.image_paths[idx])
 
     def select_next_image(self):
         self.select_image_idx(self.wrap_idx(1))
@@ -515,47 +551,147 @@ class ImageWindow(StylableWidget):
         self.select_image_idx(self.wrap_idx(-1))
 
     def set_pixmap_path(self, path: PathOrStr):
+        """Load a local image in a separate thread, and display it if it's still selected.
+        Then preload the next and previous images.
+        """
         path = Path(path)
-        self.image.description = str(path)
-        if is_raw_path(path):
-            self.image.setPixmap(self._make_placeholder(self.size()))
-            self._load_raw_preview_async(path)
-        else:
-            pixmap = QPixmap(str(path))
-            if pixmap.isNull():
-                pixmap = self._make_placeholder(self.size())
-            self.image.setPixmap(pixmap)
+        self.selected_path = path
+        request_id = self.new_request()
+        target_size, dpr = self.target_size()
+        self._load_frame(path, target_size, dpr, request_id)
+        self._preload_neighbors(target_size, dpr, request_id)
 
-    def _load_raw_preview_async(self, path: Path):
-        """Load a RAW preview image in a background thread, and apply it if still selected"""
+    def target_size(self) -> tuple[Dimensions, float]:
+        """Get the size to decode fullscreen images at (in physical pixels), and the screen's
+        device pixel ratio
+        """
+        screen = self.screen()
+        dpr = screen.devicePixelRatio()
+        size = screen.size()
+        return (round(size.width() * dpr), round(size.height() * dpr)), dpr
+
+    def _load_frame(
+        self,
+        path: Path,
+        target_size: Dimensions,
+        dpr: float,
+        request_id: int,
+        *,
+        display: bool = True,
+        cached: Optional[frozenset[FrameKey]] = None,
+    ) -> None:
+        """Decode a frame for the current request, optionally displaying it after caching."""
         from naturtag.controllers import get_app
 
-        app = get_app()
-        future = app.threadpool.schedule(self._get_raw_preview, path=path)
+        def on_frame(result: tuple[FrameKey, Optional[QImage]]):
+            if not self.is_current(request_id):
+                return
+            key, image = result
+            if image is None and key not in self._frames:
+                # Removed from the cache since this was requested; decode it again
+                if display:
+                    self._load_frame(path, target_size, dpr, request_id, cached=frozenset())
+                return
 
-        def _apply(pixmap: QPixmap):
-            if isValid(self.image) and self.selected_path == path:
-                if pixmap.isNull():
-                    pixmap = self._make_placeholder(self.size())
-                self.image.setPixmap(pixmap)
+            pixmap = self._get_frame(key, image, dpr)
+            if not display:
+                return
+            if pixmap.isNull():
+                self.show_error(path, str(path))
+            else:
+                self.show_image(pixmap, path, str(path))
 
-        future.on_result.connect(_apply)
+        def on_error(exc: Exception):
+            if display and self.is_current(request_id):
+                logger.warning(f'Failed to load image: {path}: {exc}')
+                self.show_error(path, str(path))
+
+        get_app().threadpool.schedule(
+            load_local_frame,
+            path=path,
+            target_size=target_size,
+            cached=frozenset(self._frames) if cached is None else cached,
+            priority=Priority.HIGH if display else Priority.LOW,
+            group=self.group,
+            on_result=on_frame,
+            on_error=on_error,
+        )
+
+    def _get_frame(self, key: FrameKey, image: Optional[QImage], dpr: float) -> QPixmap:
+        """Get a decoded image as a pixmap: from the frame cache if ``image`` is ``None``, or
+        otherwise from a newly decoded image, which is added to the cache. A null image gives a
+        null pixmap.
+        """
+        if image is None:
+            self._frames.move_to_end(key)
+            return self._frames[key]
+        pixmap = QPixmap.fromImage(image)
+        if not pixmap.isNull():
+            pixmap.setDevicePixelRatio(dpr)
+            self._add_frame(key, pixmap)
+        return pixmap
+
+    def _preload_neighbors(self, target_size: Dimensions, dpr: float, request_id: int) -> None:
+        """Preload the next and previous images, if they're different from the selected one"""
+        if len(self.image_paths) < 2:
+            return
+        neighbors = dict.fromkeys(
+            [self.image_paths[self.wrap_idx(1)], self.image_paths[self.wrap_idx(-1)]]
+        )
+        for path in neighbors:
+            if path != self.selected_path:
+                self._load_frame(path, target_size, dpr, request_id, display=False)
+
+    def _add_frame(self, key: FrameKey, pixmap: QPixmap):
+        """Add a decoded image to the frame cache, replacing any other versions or sizes of the
+        same file. Frames decoded for a previous screen size are discarded.
+        """
+        if key.target_size != self.target_size()[0]:
+            return
+        for old_key in [k for k in self._frames if k.path == key.path and k != key]:
+            del self._frames[old_key]
+        self._frames[key] = pixmap
+        self._frames.move_to_end(key)
+        while len(self._frames) > self.max_cached_frames:
+            self._frames.popitem(last=False)
+
+    def new_request(self) -> int:
+        """Start a new image request, superseding any previous ones and cancelling queued work"""
+        from naturtag.controllers import get_app
+
+        get_app().threadpool.cancel(self.group)
+        return self._requests.new()
+
+    def is_current(self, request_id: int) -> bool:
+        """Check if an image request is still the latest one for a window that still exists"""
+        return self._requests.is_current(request_id) and isValid(self.image)
+
+    def show_loading(self):
+        """Clear the previous image and caption, and show a placeholder until a new one is ready"""
+        self.displayed_item = None
+        self.image.description = None
+        self.image.setPixmap(self._make_placeholder(self.size(), icon_str=None))
+
+    def show_image(self, pixmap: QPixmap, item: Union[Path, Photo], caption: Optional[str]):
+        """Display an image together with its caption and identity"""
+        self.displayed_item = item
+        self.image.description = caption
+        self.image.setPixmap(pixmap)
+
+    def show_error(self, item: Union[Path, Photo], caption: Optional[str]):
+        """Display an error placeholder for an image that couldn't be loaded"""
+        self.show_image(self._make_placeholder(self.size()), item, caption)
 
     @staticmethod
-    def _get_raw_preview(path: Path) -> QPixmap:
-        try:
-            return QPixmap.fromImage(generate_preview(path))
-        except Exception:
-            logger.warning(f'Failed to load RAW preview: {path}', exc_info=True)
-            return QPixmap()
-
-    @staticmethod
-    def _make_placeholder(size: QSize) -> QPixmap:
-        """Create a placeholder pixmap for images that can't be loaded (e.g., RAW files)"""
+    def _make_placeholder(size: QSize, icon_str: Optional[str] = 'ph.camera-slash') -> QPixmap:
+        """Create a placeholder pixmap for images that are loading or can't be loaded"""
         pixmap = QPixmap(size)
-        pixmap.fill(QColor(60, 60, 60))
+        pixmap.fill(PLACEHOLDER_COLOR)
+        if not icon_str:
+            return pixmap
+
         icon_size = min(size.width(), size.height()) // 4
-        icon_pixmap = fa_icon('ph.camera-slash').pixmap(icon_size, icon_size)
+        icon_pixmap = fa_icon(icon_str).pixmap(icon_size, icon_size)
         painter = QPainter(pixmap)
         painter.drawPixmap(
             (size.width() - icon_size) // 2,
@@ -565,9 +701,19 @@ class ImageWindow(StylableWidget):
         painter.end()
         return pixmap
 
+    def closeEvent(self, event):
+        self.new_request()
+        self._frames.clear()
+        super().closeEvent(event)
+
     def remove_image(self):
-        """Remove the current image from the list"""
-        remove_path = self.selected_path
+        """Remove the current image from the list. This only applies to the displayed image, so
+        it's ignored while a different one is still loading.
+        """
+        remove_path = self.displayed_item
+        if not isinstance(remove_path, Path) or remove_path != self.selected_path:
+            return
+
         if len(self.image_paths) > 1:
             self.select_next_image()
             self.image_paths.remove(remove_path)
@@ -587,7 +733,11 @@ class ImageWindow(StylableWidget):
 
 
 class RemoteImageWindow(ImageWindow):
-    """Base for fullscreen windows displaying remote photos"""
+    """Base for fullscreen windows displaying remote photos.
+
+    For each photo, a cached smaller size is shown as a preview (if available) while the original
+    size is downloading.
+    """
 
     def __init__(self):
         super().__init__()
@@ -599,17 +749,70 @@ class RemoteImageWindow(ImageWindow):
         """The index of the currently selected image"""
         return self.photos.index(self.selected_photo)
 
+    def open_photo(self, photo: Photo):
+        """Open the window to a photo, without showing any previous photo while it loads"""
+        self.show_loading()
+        self.set_photo(photo)
+        self.showFullScreen()
+
     def select_image_idx(self, idx: int):
         """Select an image by index"""
-        self.selected_photo = self.photos[idx]
-        self.set_photo(self.selected_photo)
+        self.set_photo(self.photos[idx])
 
     def remove_image(self):
         pass
 
-    @abstractmethod
     def set_photo(self, photo: Photo):
-        pass
+        """Load a cached preview and the original size of a photo in separate threads.
+        The original replaces the preview; if the original fails, the preview is kept.
+        """
+        from naturtag.controllers import get_app
+
+        self.selected_photo = photo
+        request_id = self.new_request()
+        caption = self.photo_caption(photo)
+        pending = {'preview', 'original'}
+        shown: set[str] = set()
+
+        def on_loaded(source: str, image: Optional[QImage]):
+            if not self.is_current(request_id):
+                return
+            pending.discard(source)
+            usable = image is not None and not image.isNull()
+            if usable and 'original' not in shown:
+                self.show_image(QPixmap.fromImage(image), photo, caption)
+                shown.add(source)
+            elif not pending and not shown:
+                self.show_error(photo, caption)
+
+        def on_failed(source: str, exc: Exception):
+            if self.is_current(request_id):
+                logger.debug(f'Failed to load {source} image for photo {photo.id}: {exc}')
+            on_loaded(source, None)
+
+        threadpool = get_app().threadpool
+        img_fetcher = get_app().img_fetcher
+        threadpool.schedule(
+            img_fetcher.get_cached_qimage,
+            photo=photo,
+            priority=Priority.HIGH,
+            group=self.group,
+            on_result=lambda image: on_loaded('preview', image),
+            on_error=lambda exc: on_failed('preview', exc),
+        )
+        threadpool.schedule(
+            img_fetcher.get_qimage,
+            photo=photo,
+            size='original',
+            priority=Priority.HIGH,
+            group=self.group,
+            on_result=lambda image: on_loaded('original', image),
+            on_error=lambda exc: on_failed('original', exc),
+        )
+
+    def photo_caption(self, photo: Photo) -> Optional[str]:
+        """Text to display over a photo"""
+        return None
 
 
 def format_int(value: int) -> str:

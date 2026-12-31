@@ -1,10 +1,14 @@
 """Tests for naturtag/storage/remote_images.py"""
 
+from io import BytesIO
 from unittest.mock import create_autospec, patch
 
 import pytest
+from PIL import Image
+from pyinaturalist import Photo
 
-from naturtag.storage.remote_images import ImageFetcher
+from naturtag.storage.remote_images import ImageFetcher, _cache_key
+from test.conftest import _make_rotated_jpeg
 
 THUMB_URL = 'https://static.inaturalist.org/photos/10/square.jpg'
 
@@ -42,3 +46,57 @@ def test_precache_image__suppresses_errors(fetcher):
     fetcher.precache_image([url1, url2])
 
     assert fetcher.get_image.call_count == 2
+
+
+def test_get_qimage__local_path__exif_orientation(fetcher, tmp_path, qapp):
+    path = _make_rotated_jpeg(tmp_path / 'rotated.jpg')
+    image = fetcher.get_qimage(path=path)
+    assert (image.width(), image.height()) == (100, 200)
+    fetcher.get_image.assert_not_called()
+
+
+def _jpeg_bytes(size: tuple[int, int]) -> bytes:
+    buffer = BytesIO()
+    Image.new('RGB', size).save(buffer, format='JPEG')
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    'cached, expected_width',
+    [
+        ({}, None),
+        ({'square': _jpeg_bytes((20, 20))}, 20),
+        ({'medium': _jpeg_bytes((50, 50)), 'square': _jpeg_bytes((20, 20))}, 50),
+        ({'medium': b'corrupt', 'small': _jpeg_bytes((30, 30))}, 30),
+        ({'medium': b'corrupt'}, None),
+    ],
+    ids=['miss', 'square_only', 'prefers_medium', 'skips_corrupt', 'only_corrupt'],
+)
+def test_get_cached_qimage(fetcher, qapp, cached, expected_width):
+    """get_cached_qimage returns the first valid cached size, or None, without downloading"""
+    photo = Photo(id=10, url=THUMB_URL)
+    for size, data in cached.items():
+        fetcher.image_cache[_cache_key(photo, photo.url_size(size))] = data
+
+    image = fetcher.get_cached_qimage(photo)
+
+    if expected_width is None:
+        assert image is None
+    else:
+        assert image.width() == expected_width
+    fetcher.get_image.assert_not_called()
+    fetcher.session.get.assert_not_called()
+
+
+def test_get_cached_qimage__matches_get_image_cache(tmp_path, qapp):
+    """An image downloaded by get_image is found by get_cached_qimage"""
+    with patch('naturtag.storage.remote_images.ClientSession'):
+        fetcher = ImageFetcher(cache_path=tmp_path / 'images.db')
+    fetcher.session.get.return_value.content = _jpeg_bytes((50, 50))
+    photo = Photo(id=10, url=THUMB_URL)
+
+    fetcher.get_image(photo, size='medium')
+    image = fetcher.get_cached_qimage(photo)
+
+    assert image is not None and image.width() == 50
+    fetcher.session.get.assert_called_once()

@@ -2,7 +2,15 @@
 Source: https://stackoverflow.com/a/51825815/15592055
 """
 
-from PySide6.QtCore import Property, QPropertyAnimation, QRectF, QSize, Qt
+from PySide6.QtCore import (
+    Property,
+    QAbstractAnimation,
+    QEvent,
+    QPropertyAnimation,
+    QRectF,
+    QSize,
+    Qt,
+)
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QAbstractButton, QSizePolicy
 
@@ -25,6 +33,11 @@ class ToggleSwitch(QAbstractButton):
         }
         self._offset = self._base_offset
 
+        self._load_colors()
+        self._thumb_text = {True: '✔', False: '✕'}
+
+    def _load_colors(self):
+        """Get colors from the current palette"""
         palette = self.palette()
         self._thumb_color = {
             True: palette.highlightedText(),
@@ -41,7 +54,12 @@ class ToggleSwitch(QAbstractButton):
             False: palette.dark().color(),
             None: palette.shadow().color(),
         }
-        self._thumb_text = {True: '✔', False: '✕'}
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.PaletteChange, QEvent.ApplicationPaletteChange):
+            self._load_colors()
+            self.update()
 
     def get_offset(self):
         return self._offset
@@ -122,7 +140,7 @@ class ToggleSwitch(QAbstractButton):
             anim.setDuration(120)
             anim.setStartValue(self.offset)
             anim.setEndValue(self._end_offset[self.isChecked()]())
-            anim.start()
+            anim.start(QAbstractAnimation.DeleteWhenStopped)
 
     def enterEvent(self, event):
         self.setCursor(Qt.PointingHandCursor)

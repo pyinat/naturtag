@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 import yaml
-from attr import define, field
+from attr import define, field, fields
 from cattrs import Converter
 from cattrs.preconf import pyyaml
 
@@ -143,6 +143,16 @@ class Settings:
         obj.path = path
         return obj
 
+    def reload(self):
+        """Re-read settings from the config file in place, so existing references to this object
+        see the changes. Does nothing if the file doesn't exist yet.
+        """
+        if not (self.path and self.path.is_file()):
+            return
+        new_settings = self.read(self.path)
+        for attribute in fields(Settings):
+            setattr(self, attribute.name, getattr(new_settings, attribute.name))
+
     def write(self):
         """Write settings to config file"""
         logger.info(f'Writing settings to {self.path}')
@@ -171,7 +181,6 @@ class Settings:
     def remove_favorite_dir(self, image_dir: Path):
         if image_dir in self.favorite_image_dirs:
             self.favorite_image_dirs.remove(image_dir)
-        self.write()
 
     def remove_recent_dir(self, image_dir: Path):
         if image_dir in self.recent_image_dirs:

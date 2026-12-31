@@ -1,22 +1,33 @@
+import copy
+from collections import deque
 from functools import partial
 from logging import getLogger
-from typing import Optional
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from attr import frozen
 from pyinaturalist import Observation, Taxon
-from PySide6.QtCore import Qt, QThread, Signal, Slot
+from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QSizePolicy
 
+from naturtag.constants import Priority
 from naturtag.controllers import BaseController, ImageGallery, get_app
-from naturtag.metadata import DerivedMetadata, _refresh_tags, tag_images
+from naturtag.controllers.image_gallery import MetadataOperation, MetadataState
+from naturtag.metadata import DerivedMetadata, refresh_metadata_tags, tag_images
 from naturtag.utils import get_ids_from_url
+from naturtag.utils.tasks import RequestTracker
 from naturtag.widgets import (
     HorizontalLayout,
     IdInput,
-    ObservationInfoCard,
-    TaxonInfoCard,
+    InfoCardList,
+    ObservationList,
+    TaxonList,
     VerticalLayout,
 )
 from naturtag.widgets.images import FAIcon
+
+if TYPE_CHECKING:
+    from naturtag.storage import Settings, iNatDbClient
 
 logger = getLogger(__name__)
 
@@ -25,7 +36,6 @@ logger = getLogger(__name__)
 class ImageController(BaseController):
     """Controller for selecting and tagging local image files"""
 
-    on_new_metadata = Signal(DerivedMetadata)  #: Metadata for an image was updated
     on_selection_changed = Signal(
         object
     )  #: frozenset of pending icon keys when selected, or empty frozenset when cleared
@@ -38,10 +48,12 @@ class ImageController(BaseController):
         top_section_layout = HorizontalLayout()
         top_section_layout.setAlignment(Qt.AlignLeft)
         photo_layout.addLayout(top_section_layout)
-        self.on_new_metadata.connect(self.update_metadata)
         self.selected_taxon_id: Optional[int] = None
         self.selected_observation_id: Optional[int] = None
         self.selected_observation: Optional[Observation] = None
+        # A new request is started for each metadata source request (taxon or observation, lookup
+        # or direct selection) and when clearing, so a late lookup can't replace a newer selection
+        self._selection_requests = RequestTracker(self)
 
         # Selected taxon/observation info
         group_box = QGroupBox('Metadata source')
@@ -80,12 +92,14 @@ class ImageController(BaseController):
 
         # Image gallery
         self.gallery = ImageGallery()
-        self.gallery.connect_pending_signal(self.on_selection_changed)
+        self.on_selection_changed.connect(self.gallery.model.set_pending)
         photo_layout.addWidget(self.gallery)
+        # Keep writes ordered even if an image is removed and added again during a write.
+        self._writes = MetadataWriteQueue(on_result=self.gallery.update_metadata)
 
     def run(self):
         """Run image tagging for selected images and input"""
-        image_paths = list(self.gallery.images.keys())
+        image_paths = self.gallery.paths
         if not image_paths:
             self.info('Select images to tag')
             return
@@ -98,42 +112,49 @@ class ImageController(BaseController):
         selected_id = f'Observation ID: {obs_id}' if obs_id else f'Taxon ID: {taxon_id}'
         logger.info(f'Tagging {len(image_paths)} images with metadata for {selected_id}')
 
-        def tag_image(image_path):
-            return tag_images(
+        def tag_image(image_path: Path) -> Optional[MetadataState]:
+            metadata = tag_images(
                 [image_path],
                 obs_id,
                 taxon_id,
                 client=self.app.client,
                 settings=self.app.settings,
             )[0]
+            return MetadataState.from_metadata(metadata) if metadata else None
 
         for image_path in image_paths:
-            future = self.app.threadpool.schedule(tag_image, image_path=image_path)
-            future.on_result.connect(self.update_metadata)
-        self.info(f'{len(image_paths)} images tagged with metadata for {selected_id}')
-
-    @Slot(DerivedMetadata)
-    def update_metadata(self, metadata: Optional[DerivedMetadata]):
-        if metadata and metadata.image_path:
-            image = self.gallery.images[metadata.image_path]
-            image.update_metadata(metadata)
+            if operation := self.gallery.begin_operation(image_path, 'tag'):
+                self._writes.add(operation, tag_image, lambda op: {'image_path': op.path})
+        self.info(f'Tagging {len(image_paths)} images with metadata for {selected_id}')
 
     def refresh(self):
         """Refresh metadata for any previously tagged images"""
-        images = list(self.gallery.images.values())
-        if not images:
+        image_paths = self.gallery.paths
+        if not image_paths:
             self.info('Select images to tag')
             return
+        if self.gallery.is_loading:
+            self.info('Images are still loading; refresh again after they finish')
+            return
 
-        self.info(f'Refreshing tags for {len(images)} images')
-        for image in images:
-            future = self.app.threadpool.schedule(
-                partial(_refresh_tags, image.metadata, self.app.client, self.app.settings),
-            )
-            future.on_result.connect(self.update_metadata)
+        self.info(f'Refreshing tags for {len(image_paths)} images')
+        for image_path in image_paths:
+            if self.gallery.get_metadata(image_path) is None:
+                continue
+            if operation := self.gallery.begin_operation(image_path, 'refresh'):
+                self._writes.add(operation, refresh_metadata, self._refresh_kwargs)
+
+    def _refresh_kwargs(self, operation: MetadataOperation) -> Optional[dict[str, Any]]:
+        """Get arguments for a refresh when it starts, since a preceding tag may have changed the
+        IDs to refresh while it waited. The refresh is skipped if the image has no metadata.
+        """
+        if (metadata := self.gallery.get_metadata(operation.path)) is None:
+            return None
+        return {'metadata': metadata, 'client': self.app.client, 'settings': self.app.settings}
 
     def clear(self):
         """Clear all images and input"""
+        self._selection_requests.new()
         self.selected_taxon_id = None
         self.selected_observation_id = None
         self.selected_observation = None
@@ -163,29 +184,40 @@ class ImageController(BaseController):
     #   added too much spaghetti
     def select_taxon_by_id(self, taxon_id: int):
         """Load a taxon by ID (pasted or directly entered)"""
+        on_result = self._selection_requests.bind(self._apply_taxon)
         if self.selected_taxon_id == taxon_id:
             return
 
         app = get_app()
         logger.info(f'Loading taxon {taxon_id}')
-        future = app.threadpool.schedule(
+        app.threadpool.schedule(
             lambda: app.client.taxa(taxon_id, locale=app.settings.locale),
-            priority=QThread.HighPriority,
+            priority=Priority.HIGH,
+            on_result=on_result,
         )
-        future.on_result.connect(self.select_taxon)
 
     def select_observation_by_id(self, observation_id: int):
         """Load an observation by ID (pasted or directly entered)"""
+        on_result = self._selection_requests.bind(self._apply_observation)
         if self.selected_observation_id == observation_id:
             return
 
         app = get_app()
         logger.info(f'Loading observation {observation_id}')
-        future = app.threadpool.schedule(
+        app.threadpool.schedule(
             lambda: app.client.observations(observation_id, taxonomy=True),
-            priority=QThread.HighPriority,
+            priority=Priority.HIGH,
+            on_result=on_result,
         )
-        future.on_result.connect(self.select_observation)
+
+    def _add_source_card(self, card: InfoCardList, item: Taxon | Observation) -> InfoCardList:
+        """Show the selected metadata source as a single, non-scrolling card"""
+        card.set_items([item])
+        card.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        card.setFixedHeight(card.model().card_height)
+        card.setMinimumWidth(max(380, card.card_width(0)))
+        self.data_source_card.addWidget(card)
+        return card
 
     @property
     def has_selection(self) -> bool:
@@ -193,7 +225,11 @@ class ImageController(BaseController):
 
     @Slot(Taxon)
     def select_taxon(self, taxon: Taxon):
-        """Update metadata info from a taxon object"""
+        """Update metadata info from a taxon object, superseding any pending lookups"""
+        self._selection_requests.new()
+        self._apply_taxon(taxon)
+
+    def _apply_taxon(self, taxon: Taxon):
         if self.selected_taxon_id == taxon.id:
             return
 
@@ -204,9 +240,8 @@ class ImageController(BaseController):
         self.input_taxon_id.clear()
         self.data_source_card.clear()
 
-        card = TaxonInfoCard(taxon=taxon, delayed_load=False)
-        card.on_click.connect(self.on_view_taxon_id)
-        self.data_source_card.addWidget(card)
+        card = self._add_source_card(TaxonList(self.app.state), taxon)
+        card.on_select.connect(self.on_view_taxon_id)
         pending = {'taxon', 'tags'}
         if self.app.settings.sidecar:
             pending.add('sidecar')
@@ -214,7 +249,11 @@ class ImageController(BaseController):
 
     @Slot(Observation)
     def select_observation(self, observation: Observation):
-        """Update input info from an observation object"""
+        """Update input info from an observation object, superseding any pending lookups"""
+        self._selection_requests.new()
+        self._apply_observation(observation)
+
+    def _apply_observation(self, observation: Observation):
         if self.selected_observation_id == observation.id:
             return
 
@@ -225,12 +264,84 @@ class ImageController(BaseController):
         self.input_taxon_id.clear()
         self.data_source_card.clear()
 
-        card = ObservationInfoCard(obs=observation, delayed_load=False)
-        card.on_click.connect(self.on_view_observation_id)
-        self.data_source_card.addWidget(card)
+        card = self._add_source_card(ObservationList(), observation)
+        card.on_select.connect(self.on_view_observation_id)
         pending = {'taxon', 'observation', 'tags'}
         if observation.location:
             pending.add('geo')
         if self.app.settings.sidecar:
             pending.add('sidecar')
         self.on_selection_changed.emit(frozenset(pending))
+
+
+def refresh_metadata(
+    metadata: DerivedMetadata, client: 'iNatDbClient', settings: 'Settings'
+) -> Optional[MetadataState]:
+    """Refresh tags for an image (thread-safe). The displayed metadata isn't modified; a private
+    copy is refreshed and returned.
+    """
+    refreshed = refresh_metadata_tags(copy.deepcopy(metadata), client, settings)
+    return MetadataState.from_metadata(refreshed) if refreshed else None
+
+
+@frozen
+class QueuedWrite:
+    """A metadata write waiting for its turn in a :py:class:`MetadataWriteQueue`"""
+
+    operation: MetadataOperation
+    callback: Callable[..., Optional[MetadataState]]
+    get_kwargs: Callable[[MetadataOperation], Optional[dict[str, Any]]]
+
+
+class MetadataWriteQueue:
+    """Runs metadata writes in a worker thread, in the order they were queued. Writes to a photo
+    and any other files sharing its default XMP sidecar (like a RAW and JPEG pair) run one at a
+    time; writes to unrelated files can run at the same time.
+
+    Args:
+        on_result: Called with each write's operation and its result
+    """
+
+    def __init__(self, on_result: Callable[[MetadataOperation, Optional[MetadataState]], Any]):
+        self.on_result = on_result
+        self._queues: dict[Path, deque[QueuedWrite]] = {}
+
+    def add(
+        self,
+        operation: MetadataOperation,
+        callback: Callable[..., Optional[MetadataState]],
+        get_kwargs: Callable[[MetadataOperation], Optional[dict[str, Any]]],
+    ) -> None:
+        """Queue a metadata write
+
+        Args:
+            operation: Context for the write, from :py:meth:`.ImageGallery.begin_operation`
+            callback: Function that writes metadata and returns the updated state
+            get_kwargs: Called with the operation when the write starts, to get arguments for
+                ``callback``. If it returns ``None``, the write is skipped.
+        """
+        key = operation.path.with_suffix('')
+        queue = self._queues.setdefault(key, deque())
+        queue.append(QueuedWrite(operation, callback, get_kwargs))
+        if len(queue) == 1:
+            self._start(key)
+
+    def _start(self, key: Path) -> None:
+        write = self._queues[key][0]
+        if (kwargs := write.get_kwargs(write.operation)) is None:
+            self._finish(key)
+            return
+        get_app().threadpool.schedule(
+            write.callback,
+            on_result=partial(self.on_result, write.operation),
+            on_finished=partial(self._finish, key),
+            **kwargs,
+        )
+
+    def _finish(self, key: Path) -> None:
+        queue = self._queues[key]
+        queue.popleft()
+        if queue:
+            self._start(key)
+        else:
+            del self._queues[key]

@@ -13,6 +13,18 @@
 * Fix bug when "Search within children" is enabled but no taxon is selected
 * Fix bug when closing the "Check for Updates" dialog before the request completes
 * Fix signal cleanup for settings menu and welcome dialog
+* Fix missed results, memory leaks, and log output from background threads, and improve log performance during heavy output
+* Fix saving Recent and Favorite directories, and keep unsaved changes when reopening the settings menu
+* Fix rank filters after changing the "all ranks" setting
+* Fix app not exiting when the settings menu or a fullscreen image is still open
+* Fix out-of-date thumbnails, observation pages, taxa, and observations occasionally replacing newer ones when loaded out of order
+* Fix icons and toggle switches keeping their previous colors after switching between light and dark mode
+* Fix observation details, comments, and taxon names containing characters like `<` or `&` displaying incorrectly, and only open web (HTTP/HTTPS) links from observation descriptions and comments
+* Support EXIF rotation
+* Improve GUI responsiveness during searches, syncs, and other operations
+* Improve image loading speed and memory usage
+* Show sharper images on high-DPI displays
+* Add more keyboard navigation shortcuts for image gallery and the taxon and observation lists
 
 ## 0.9.2 (Unreleased)
 

@@ -123,6 +123,9 @@ exclude = [
 
 [tool.pytest.ini_options]
 qt_api = 'pyside6'
+markers = [
+    'real_pixmap: use the actual image loading helpers instead of the default mocks',
+]
 
 [tool.coverage.html]
 directory = 'test-reports'

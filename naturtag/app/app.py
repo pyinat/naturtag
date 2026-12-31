@@ -1,13 +1,21 @@
 """Main Qt app window and entry point"""
 
 import sys
+import threading
 import traceback
 import webbrowser
 from datetime import datetime
 from logging import getLogger
 
-from PySide6.QtCore import QEventLoop, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QEventLoop, QObject, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QDesktopServices,
+    QIcon,
+    QKeySequence,
+    QPixmap,
+    QPixmapCache,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QLineEdit,
@@ -81,6 +89,8 @@ class NaturtagApp(QApplication):
         self.img_fetcher = ImageFetcher(cache_path=self.settings.image_cache_path)
         self.threadpool = ThreadPool(num_workers=self.settings.num_workers)
         self.user_dirs = UserDirs(self.settings)
+        # In-memory cache for remote images (in KB)
+        QPixmapCache.setCacheLimit(64 * 1024)
         install_excepthook()
 
 
@@ -229,11 +239,17 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def closeEvent(self, _):
-        """Stop background workers and save settings before closing the app"""
+        """Stop background workers and save settings before closing the app. Also close any other
+        top-level windows (settings, fullscreen image viewers), so the app can quit after the last
+        one is closed.
+        """
         self.app.threadpool.cancel()
-        self.app.threadpool.waitForDone(5000)
+        self.app.threadpool.wait_for_done(2000)
         self.app.settings.write()
         self.app.state.write()
+        for widget in QApplication.topLevelWidgets():
+            if widget is not self and widget.isVisible():
+                widget.close()
 
     def info(self, message: str, timeout: int = 3000):
         """Show a message both in the status bar and in the logs"""
@@ -269,8 +285,6 @@ class MainWindow(QMainWindow):
         dialog.setStandardButtons(QMessageBox.Cancel)
         dialog.show()
 
-        signals = self.app.threadpool.schedule(check_for_update)
-
         def on_result(result: tuple[str, str] | None):
             if not isValid(dialog):
                 return
@@ -291,12 +305,11 @@ class MainWindow(QMainWindow):
             dialog.setText('Could not check for updates. Please check your internet connection.')
             dialog.setStandardButtons(QMessageBox.Ok)
 
-        signals.on_result.connect(on_result)
-        signals.on_error.connect(on_error)
+        self.app.threadpool.schedule(check_for_update, on_result=on_result, on_error=on_error)
 
     def open_about(self):
         """Show an About dialog with basic app information"""
-        about = QMessageBox()
+        about = QMessageBox(self)
         about.setIconPixmap(QPixmap(str(APP_ICON)))
         about.setTextFormat(Qt.RichText)
 
@@ -331,12 +344,23 @@ class MainWindow(QMainWindow):
         dialog = ResetDbDialog(self)
         dialog.show()
 
-        signals = self.app.threadpool.schedule(
-            setup, db_path=self.app.settings.db_path, overwrite=True
+        def on_result(result):
+            if isValid(dialog):
+                dialog.on_result(result)
+            if isValid(self):
+                self.observation_controller.refresh()
+
+        def on_error(exc: Exception):
+            if isValid(dialog):
+                dialog.on_error(exc)
+
+        self.app.threadpool.schedule(
+            setup,
+            db_path=self.app.settings.db_path,
+            overwrite=True,
+            on_result=on_result,
+            on_error=on_error,
         )
-        signals.on_result.connect(dialog.on_result)
-        signals.on_result.connect(lambda _: self.observation_controller.refresh())
-        signals.on_error.connect(dialog.on_error)
 
     def _init_settings_menu(self):
         """Create (or recreate) the settings menu and connect its signals."""
@@ -350,8 +374,14 @@ class MainWindow(QMainWindow):
         self.settings_menu.precache_thumbnails.on_click.connect(self._on_precache_thumbnails_toggle)
 
     def show_settings(self):
-        """Re-read settings from disk, rebuild the settings menu, and show it."""
-        self.app.settings = Settings.read(self.app.settings.path)
+        """Show the settings menu. If it's not already open, first reload settings from disk and
+        rebuild the menu.
+        """
+        if self.settings_menu.isVisible():
+            self.settings_menu.raise_()
+            self.settings_menu.activateWindow()
+            return
+        self.app.settings.reload()
         self._init_settings_menu()
         self.settings_menu.show()
 
@@ -387,24 +417,70 @@ class MainWindow(QMainWindow):
         self.tabs.setTabVisible(self.log_tab_idx, checked)
 
 
+_showing_error = False  #: An error dialog is open; used to avoid stacking dialogs
+
+
 def install_excepthook():
-    """Install a custom sys.excepthook that logs unhandled exceptions and shows a dialog."""
+    """Install a custom sys.excepthook that logs unhandled exceptions and shows a dialog.
+
+    Exceptions raised outside of the main (GUI) thread, or while an error dialog is already open,
+    are only logged.
+    """
     _default_hook = sys.excepthook
 
     def excepthook(exc_type, exc_value, exc_tb):
+        global _showing_error
         if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
             _default_hook(exc_type, exc_value, exc_tb)
             return
         logger.critical('Unhandled exception', exc_info=(exc_type, exc_value, exc_tb))
+        if _showing_error or threading.current_thread() is not threading.main_thread():
+            return
+
         msg = ''.join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        dialog = QMessageBox()
+        dialog = QMessageBox(QApplication.activeWindow())
         dialog.setIcon(QMessageBox.Critical)
         dialog.setWindowTitle('Unexpected Error')
         dialog.setText(f'An unexpected error occurred:\n\n{exc_value}')
         dialog.setDetailedText(msg)
-        dialog.exec()
+        _showing_error = True
+        try:
+            dialog.exec()
+        finally:
+            _showing_error = False
 
     sys.excepthook = excepthook
+
+
+class _ExposeFilter(QObject):
+    """Event filter that quits an event loop when a window is exposed"""
+
+    def __init__(self, loop: QEventLoop):
+        super().__init__()
+        self.loop = loop
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Expose:
+            self.loop.quit()
+        return False
+
+
+def wait_for_expose(widget: QWidget, timeout_ms: int = 500):
+    """Run the event loop until a top-level widget is actually exposed (visible on screen), or
+    until a timeout. Some platforms (like offscreen) may never send an expose event.
+    """
+    window = widget.windowHandle()
+    if window is None or window.isExposed():
+        return
+
+    loop = QEventLoop()
+    expose_filter = _ExposeFilter(loop)
+    window.installEventFilter(expose_filter)
+    QTimer.singleShot(timeout_ms, loop.quit)  # Fallback timeout
+    try:
+        loop.exec()
+    finally:
+        window.removeEventFilter(expose_filter)
 
 
 def main():
@@ -417,13 +493,8 @@ def main():
     app = NaturtagApp(sys.argv)
     splash = QSplashScreen(QPixmap(str(APP_LOGO)).scaledToHeight(512))
     splash.show()
-
-    # Run the event loop until the splash window is actually exposed (visible on screen);
-    # Otherwise it is blocked until setup() finishes
-    loop = QEventLoop()
-    splash.windowHandle().exposeEvent = lambda _: loop.quit()
-    QTimer.singleShot(500, loop.quit)  # Fallback timeout
-    loop.exec()
+    # Otherwise the splash screen won't be painted until setup() finishes
+    wait_for_expose(splash)
 
     app.post_init()
     set_theme(dark_mode=app.settings.dark_mode)
