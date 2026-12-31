@@ -38,9 +38,6 @@ class ObservationListModel(InfoCardModel):
 
     card_height = 100
 
-    def item_id(self, item: Observation) -> int:
-        return item.id
-
     def title(self, item: Observation) -> str:
         if not (taxon := item.taxon):
             return 'Unknown Taxon'
@@ -89,9 +86,6 @@ class ObservationListModel(InfoCardModel):
             f'Quality grade: {item.quality_grade}',
         ]
         return '\n'.join(tooltip_lines)
-
-    def thumbnail_url(self, item: Observation) -> Optional[str]:
-        return item.default_photo.thumbnail_url if item.default_photo else None
 
 
 class ObservationList(InfoCardList):

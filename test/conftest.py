@@ -1,17 +1,20 @@
 import os
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import prettyprinter
 import pytest
 from pyinaturalist import Observation, Photo, Taxon
-from PySide6.QtGui import QPixmapCache
+from PySide6.QtGui import QImage, QPixmapCache
 from PySide6.QtWidgets import QMenu, QWidget
 from shiboken6 import isValid
 
 from naturtag.app.threadpool import ProgressBar, ThreadPool, WorkerSignals
+from naturtag.constants import Priority
 from naturtag.storage import Settings
 
 prettyprinter.install_extras(exclude=['django'])
@@ -76,21 +79,30 @@ def _make_rotated_jpeg(path: Path, size: tuple[int, int] = (200, 100)) -> Path:
     return path
 
 
-def _make_schedule_side_effect(futures: list[WorkerSignals]):
-    """Create a side_effect for threadpool.schedule that returns real WorkerSignals, with any
-    handlers passed to the scheduler connected. Emitting a signal from the test then runs its
-    handlers, like a finished worker.
-    """
+def _qimage(width: int, height: int) -> QImage:
+    image = QImage(width, height, QImage.Format_RGB32)
+    image.fill(0)
+    return image
 
-    def side_effect(*args, **kwargs):
-        signals = WorkerSignals()
+
+class ScheduledTask(WorkerSignals):
+    """Keep a scheduled callback and its arguments together with its connected signals."""
+
+    def __init__(self, callback: Callable, **kwargs: Any) -> None:
+        super().__init__()
+        self.callback = callback
+        self.priority = kwargs.pop('priority', Priority.NORMAL)
+        self.group = kwargs.pop('group', None)
         for name in ('on_result', 'on_error', 'on_complete', 'on_finished'):
-            if (handler := kwargs.get(name)) is not None:
-                getattr(signals, name).connect(handler)
-        futures.append(signals)
-        return signals
+            if (handler := kwargs.pop(name, None)) is not None:
+                getattr(self, name).connect(handler)
+        for option in ('background', 'total_results', 'increment_length', 'yield_between_pages'):
+            kwargs.pop(option, None)
+        self.kwargs = kwargs
 
-    return side_effect
+    def run(self) -> Any:
+        """Run the callback synchronously, leaving signal delivery to the test."""
+        return self.callback(**self.kwargs)
 
 
 @pytest.fixture
@@ -102,7 +114,12 @@ def mock_app(qapp, tmp_path):
     MainWindow (progress widget, log handler widget, user_dirs) are provided
     as real Qt objects or mocks.
     """
-    futures: list[WorkerSignals] = []
+    futures: list[ScheduledTask] = []
+
+    def schedule(callback: Callable, **kwargs: Any) -> ScheduledTask:
+        task = ScheduledTask(callback, **kwargs)
+        futures.append(task)
+        return task
 
     settings = Settings(path=tmp_path / 'settings.yml')
     settings.username = 'testuser'
@@ -123,8 +140,8 @@ def mock_app(qapp, tmp_path):
 
     qapp.threadpool = MagicMock()
     qapp.threadpool.progress = QWidget()
-    qapp.threadpool.schedule.side_effect = _make_schedule_side_effect(futures)
-    qapp.threadpool.schedule_paginator.side_effect = _make_schedule_side_effect(futures)
+    qapp.threadpool.schedule.side_effect = schedule
+    qapp.threadpool.schedule_paginator.side_effect = schedule
 
     qapp.log_handler = MagicMock()
     qapp.log_handler.widget = QWidget()

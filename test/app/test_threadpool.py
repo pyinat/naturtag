@@ -3,11 +3,13 @@
 import gc
 import threading
 import weakref
+from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import pytest
+from pytestqt.qtbot import QtBot
 
-from naturtag.app.threadpool import PaginatedWorker, Worker
+from naturtag.app.threadpool import PaginatedWorker, ThreadPool, Worker
 from naturtag.constants import Priority
 
 
@@ -103,9 +105,9 @@ def test_paginated_worker_run__on_progress_per_page():
 
     worker.run()
 
-    # One call per page with page length, plus a final 1
+    # One call per page with page length
     calls = [c.args[0] for c in on_progress.call_args_list]
-    assert calls == [2, 1, 1]
+    assert calls == [2, 1]
 
 
 def test_paginated_worker_run__on_complete_not_emitted_on_error():
@@ -146,7 +148,7 @@ def test_paginated_worker_run__empty_iterator():
     worker.run()
 
     on_complete.assert_called_once()
-    on_progress.assert_called_once_with(1)
+    on_progress.assert_not_called()
 
 
 def test_worker_run__on_finished_emitted():
@@ -682,6 +684,22 @@ def _wait_finished(thread_pool, qtbot, **kwargs) -> MagicMock:
 def _fail_after_page():
     yield [1]
     raise ValueError('boom')
+
+
+@pytest.mark.parametrize(
+    'method, callback, completed',
+    [('schedule', _raise, 0), ('schedule_paginator', _fail_after_page, 1)],
+)
+def test_progress__failure_releases_unfinished_units(
+    thread_pool: ThreadPool, qtbot: QtBot, method: str, callback: Callable, completed: int
+) -> None:
+    finished = MagicMock()
+    getattr(thread_pool, method)(callback, total_results=4, on_finished=finished)
+    qtbot.waitUntil(lambda: finished.called)
+
+    progress = thread_pool.progress
+    assert progress.value() == progress.maximum() == completed
+    assert progress.reset_timer.isActive()
 
 
 @pytest.mark.parametrize('yield_between_pages', [False, True], ids=['worker', 'chain'])

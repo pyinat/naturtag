@@ -1,9 +1,13 @@
 """Misc URL and string parsing utilities"""
 
+import webbrowser
+from logging import getLogger
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from naturtag.constants import IntTuple
+
+logger = getLogger(__name__)
 
 
 def get_ids_from_url(url: str) -> IntTuple:
@@ -35,3 +39,21 @@ def strip_url(value: str) -> Optional[int]:
 def quote(s: str) -> str:
     """Surround keyword in quotes if it contains whitespace"""
     return f'"{s}"' if ' ' in s else s
+
+
+def open_web_link(url: str) -> bool:
+    """Open a link from user-provided text in a browser, if it's an absolute HTTP(S) URL.
+    Relative, local file, and other links are ignored.
+
+    Returns:
+        ``True`` if the link was opened
+    """
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        parts = None
+    if not parts or parts.scheme.lower() not in ('http', 'https') or not parts.hostname:
+        logger.warning(f'Ignoring link: {url!r}')
+        return False
+    webbrowser.open(url.strip())
+    return True

@@ -6,7 +6,6 @@ import html
 import webbrowser
 from collections import deque
 from logging import getLogger
-from urllib.parse import urlsplit
 
 from pyinaturalist import Comment, Identification, Observation, Taxon
 from PySide6.QtCore import Qt, Signal
@@ -14,6 +13,7 @@ from PySide6.QtWidgets import QGroupBox, QLabel, QPushButton, QScrollArea, QWidg
 
 from naturtag.constants import SIZE_SM, Priority
 from naturtag.controllers import get_app
+from naturtag.utils import open_web_link
 from naturtag.utils.tasks import task_group
 from naturtag.widgets import (
     GEOPRIVACY_ICONS,
@@ -350,24 +350,6 @@ class IdentificationCard(ActivityCard):
 
 
 # TODO: move to pyinaturalist.Observation
-def open_web_link(url: str) -> bool:
-    """Open a link from user-provided text in a browser, if it's an absolute HTTP(S) URL.
-    Relative, local file, and other links are ignored.
-
-    Returns:
-        ``True`` if the link was opened
-    """
-    try:
-        parts = urlsplit(url.strip())
-    except ValueError:
-        parts = None
-    if not parts or parts.scheme.lower() not in ('http', 'https') or not parts.hostname:
-        logger.warning(f'Ignoring link: {url!r}')
-        return False
-    webbrowser.open(url.strip())
-    return True
-
-
 def _format_location(obs: Observation) -> str:
     """Format the observation coordinates + geoprivacy, if available"""
     coords = obs.private_location or obs.location

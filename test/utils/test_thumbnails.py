@@ -7,11 +7,13 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 from PIL import Image
+from PySide6.QtGui import QImage
 
 from naturtag.utils.thumbnails import (
     _open_raw_image,
     generate_preview,
     generate_thumbnail,
+    load_local_image,
     read_qimage,
 )
 from test.conftest import SAMPLE_DATA_DIR
@@ -316,3 +318,17 @@ def test_generate_thumbnail__large_jpeg(tmp_path, qapp):
     path = _save_image(tmp_path / 'image.jpg', (4000, 3000), orientation=6)
     thumbnail = generate_thumbnail(path, (250, 250))
     assert (thumbnail.width(), thumbnail.height()) == (250, 250)
+
+
+@pytest.mark.parametrize('raw', [False, True])
+def test_load_local_image(raw, tmp_path):
+    if raw:
+        path = SAMPLE_DATA_DIR / 'IMG20210310_120958.ORF'
+    else:
+        path = tmp_path / 'test.png'
+        Image.new('RGB', (30, 20)).save(path)
+
+    image = load_local_image(path)
+
+    assert isinstance(image, QImage)
+    assert not image.isNull()

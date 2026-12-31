@@ -32,14 +32,9 @@ class TaxonPhoto(HoverPhoto):
 class TaxonListModel(InfoCardModel):
     """List model for taxon cards: name, common name, rank, and observation counts"""
 
-    card_height = 90
-
     def __init__(self, user_taxa: 'AppState', parent: Optional[QObject] = None):
         super().__init__(parent)
         self.user_taxa = user_taxa
-
-    def item_id(self, item: Taxon) -> int:
-        return item.id
 
     def title(self, item: Taxon) -> str:
         return f'{html.escape(item.rank.title())}: <i>{html.escape(item.name)}</i>'
@@ -54,9 +49,6 @@ class TaxonListModel(InfoCardModel):
         if user_observations_count := self.user_taxa.observed.get(item.id, 0):
             row.append(('fa5s.user', format_int(user_observations_count)))
         return [row]
-
-    def thumbnail_url(self, item: Taxon) -> Optional[str]:
-        return item.default_photo.thumbnail_url if item.default_photo else None
 
 
 class TaxonList(InfoCardList):

@@ -6,12 +6,14 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PySide6.QtCore import QEvent, QMimeData, QModelIndex, QObject, QPoint, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QMimeData, QModelIndex, QPoint, Qt, QUrl
 from PySide6.QtGui import QHelpEvent, QImage
 from PySide6.QtWidgets import QApplication
+from pytestqt.qtbot import QtBot
 
 from naturtag.controllers.image_gallery import (
     PENDING_TOOLTIP,
+    PULSE_DURATION_MS,
     ErrorRole,
     FlagsRole,
     ImageGallery,
@@ -122,6 +124,20 @@ def test_load_images__deduplicates(gallery, mock_app, image_files):
     futures = _load(gallery, mock_app, image_files)
     assert gallery.paths == image_files
     assert len(futures) == 1
+
+
+def test_model__add_paths_deduplicates(image_files: list[Path]) -> None:
+    model = ImageGalleryModel()
+    first, second, third = image_files
+    model.add_paths([first])
+    operations = model.add_paths([third, first, third, second])
+
+    assert model.paths == [first, third, second]
+    assert list(operations) == [third, second]
+    state = _state()
+    model.apply_load(operations[second], None, state, None)
+    assert model.metadata(second) is state.metadata
+    assert model.add_paths(image_files) == {}
 
 
 @pytest.mark.parametrize('paths', [[], [Path('/nonexistent/image.jpg')]], ids=['empty', 'missing'])
@@ -288,17 +304,6 @@ def test_pending__all_rows(gallery, mock_app, image_files):
     assert _pending(gallery, image_files[0]) == frozenset()
 
 
-def test_pending__connect_signal(gallery, mock_app, image_files):
-    class Emitter(QObject):
-        on_selection_changed = Signal(object)
-
-    emitter = Emitter()
-    gallery.connect_pending_signal(emitter.on_selection_changed)
-    _load_all(gallery, mock_app, image_files[:1])
-    emitter.on_selection_changed.emit(frozenset({'geo'}))
-    assert _pending(gallery, image_files[0]) == {'geo'}
-
-
 def test_pending__tag_clears_only_that_row(gallery, mock_app, image_files):
     """A successful tag clears pending indicators for its own row. Selecting a source again (even
     with identical keys) makes the row pending again.
@@ -366,6 +371,44 @@ def test_pulse__ended_after_animation(qtbot, gallery, mock_app, image_files):
     assert index.data(PulseRole) is None
 
 
+def test_pulses_expire_independently(
+    qtbot: QtBot, gallery: ImageGallery, image_files: list[Path]
+) -> None:
+    first, second, third = image_files
+    gallery.model.add_paths(image_files)
+    with patch('naturtag.controllers.image_gallery.monotonic', return_value=1.0) as now:
+        gallery.model.pulse(first)
+        now.return_value += PULSE_DURATION_MS / 1000 + 0.1
+        gallery.model.pulse(second)
+        qtbot.waitUntil(lambda: gallery.model.pulsing_rows() == [1])
+        assert _index(gallery, first).data(PulseRole) is None
+        assert _index(gallery, second).data(PulseRole) is not None
+
+        gallery.remove_image(first)
+        assert gallery.model.pulsing_rows() == [0]
+        gallery.remove_image(second)
+        gallery.model.pulse(third)
+        gallery.clear()
+        assert gallery.model.pulsing_rows() == []
+
+
+def test_pulse_repaints_only_visible_rows(gallery: ImageGallery) -> None:
+    paths = [Path(f'image-{i}.jpg') for i in range(30)]
+    gallery.model.add_paths(paths)
+    view = gallery.view
+    view.doItemsLayout()
+    viewport = view.viewport()
+    first = view.visualRect(gallery.model.index(0))
+    last = view.visualRect(gallery.model.index(len(paths) - 1))
+    assert viewport.rect().intersects(first)
+    assert not viewport.rect().intersects(last)
+    gallery.model.pulse(paths[0])
+    gallery.model.pulse(paths[-1])
+    with patch.object(viewport, 'update') as update:
+        view._repaint_pulsing()
+    update.assert_called_once_with(first)
+
+
 def test_update_metadata__latest_operation_wins(gallery, mock_app, image_files):
     """An older write that finishes after a newer one doesn't replace its metadata"""
     _load_all(gallery, mock_app, image_files[:1])
@@ -415,7 +458,46 @@ def test_stale_callbacks_after_readding(gallery, mock_app, image_files, remove):
     assert gallery.is_loading
 
 
+@pytest.mark.parametrize('failure', ['thumbnail', 'worker'])
+def test_stale_load_error_after_clear(
+    gallery: ImageGallery, mock_app: MagicMock, image_files: list[Path], failure: str
+) -> None:
+    """An old error shouldn't replace the status message after clearing the gallery."""
+    (load,) = _load(gallery, mock_app, image_files[:1])
+    gallery.clear()
+    on_message = MagicMock()
+    gallery.on_message.connect(on_message)
+
+    if failure == 'thumbnail':
+        load.on_result.emit((None, _state(), 'bad thumbnail'))
+    else:
+        load.on_error.emit(OSError('unreadable'))
+
+    on_message.assert_not_called()
+
+
 # --- Model consistency ---
+
+
+def test_model__pending_operations_follow_shifted_rows(image_files: list[Path]) -> None:
+    """Removing an earlier row doesn't redirect pending loads or writes to another image."""
+    model = ImageGalleryModel()
+    first, second, third = image_files
+    loads = model.add_paths(image_files)
+    write = model.begin_operation(third, 'tag')
+    assert write is not None
+
+    model.remove(first)
+    assert not model.contains(first)
+    model.add_paths([first])
+    assert [model.row_of(path) for path in image_files] == [2, 0, 1]
+
+    assert model.apply_load(loads[second], None, _state('Loaded'), None)
+    assert model.update_metadata(write, _state('Tagged'))
+    assert not model.apply_load(loads[first], None, _state('Stale'), None)
+    assert model.index(0).data(Qt.ToolTipRole) == 'Loaded'
+    assert model.index(1).data(Qt.ToolTipRole) == 'Tagged'
+    assert model.index(2).data(Qt.ToolTipRole) is None
 
 
 def test_model__consistency(qtmodeltester, qtbot, mock_app, image_files):

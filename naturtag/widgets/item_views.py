@@ -22,12 +22,10 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
-    QColor,
     QFont,
     QFontMetrics,
     QImage,
     QPainter,
-    QPainterPath,
     QPixmap,
     QStaticText,
 )
@@ -44,14 +42,15 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from naturtag.constants import SIZE_ICON_SM, SIZE_SM, Priority
-from naturtag.utils.tasks import task_group
+from naturtag.utils.tasks import RequestTracker, task_group
 from naturtag.widgets.images import (
     _cache_pixmap,
     fetch_image_async,
+    fill_rounded,
     get_cached_pixmap,
     rounded_pixmap,
 )
-from naturtag.widgets.style import fa_pixmap
+from naturtag.widgets.style import CARD_RADIUS, PLACEHOLDER_COLOR, SHADE_COLOR, fa_pixmap
 
 logger = getLogger(__name__)
 
@@ -67,7 +66,6 @@ ObjectRole = Qt.UserRole + 5  #: Item object (Taxon, Observation, etc.)
 
 CARD_MARGIN = 3
 CARD_PADDING = 6
-CARD_RADIUS = 6
 THUMBNAIL_RADIUS = 6
 TEXT_SPACING = 2
 ICON_SPACING = 4
@@ -76,11 +74,20 @@ TAG_PATTERN = re.compile(r'<[^>]+>')
 ROOT_INDEX = QModelIndex()  #: Parent index for rows in a list model
 
 
+def _detail_width(row: DetailRow, metrics: QFontMetrics) -> int:
+    """Width of a row of icons and labels at the usual spacing."""
+    return (
+        sum(SIZE_ICON_SM[0] + ICON_SPACING + metrics.horizontalAdvance(text) for _, text in row)
+        + max(0, len(row) - 1) * DETAIL_SPACING
+    )
+
+
 class InfoCardModel(QAbstractListModel):
     """Base list model for info cards. Rows are ``(id, obj)`` pairs.
 
     Thumbnails are loaded lazily, when a row is first painted. Subclasses define how to get each
-    part of a card from an item.
+    part of a card from an item. By default, items are expected to have ``id`` and
+    ``default_photo`` attributes (like taxa and observations).
     """
 
     card_height = 90  #: Height of each card, in device-independent pixels
@@ -91,14 +98,14 @@ class InfoCardModel(QAbstractListModel):
         self._titles: dict[int, QStaticText] = {}
         self._thumbnails: dict[int, QPixmap] = {}
         self._requested_thumbnails: set[int] = set()
-        # Incremented when all rows are replaced, so thumbnails requested earlier are ignored
-        self._generation = 0
+        # All thumbnails for the same set of rows share a request ID
+        self._thumbnail_requests = RequestTracker(self)
 
     # Subclass hooks
     # ----------------------------------------
 
     def item_id(self, item: Any) -> int:
-        raise NotImplementedError
+        return item.id
 
     def title(self, item: Any) -> str:
         """Title as rich text. Any values in it should be escaped with :py:func:`html.escape`."""
@@ -114,7 +121,7 @@ class InfoCardModel(QAbstractListModel):
         return None
 
     def thumbnail_url(self, item: Any) -> Optional[str]:
-        return None
+        return item.default_photo.thumbnail_url if item.default_photo else None
 
     # Model API
     # ----------------------------------------
@@ -238,14 +245,14 @@ class InfoCardModel(QAbstractListModel):
         return None
 
     def _request_thumbnail(self, item_id: int, url: str):
-        generation = self._generation
+        request_id = self._thumbnail_requests.latest
 
         def on_image(image: QImage):
             if not isValid(self):
                 return
             pixmap = QPixmap.fromImage(image)
             _cache_pixmap(pixmap, url=url)
-            if pixmap.isNull() or generation != self._generation:
+            if pixmap.isNull() or not self._thumbnail_requests.is_current(request_id):
                 return
             # Rows may have moved since this was requested, so look up the row by ID
             if (row := self.row_of(item_id)) is None:
@@ -265,7 +272,7 @@ class InfoCardModel(QAbstractListModel):
         """Cancel queued thumbnail requests, and ignore any that are still running"""
         from naturtag.controllers import get_app
 
-        self._generation += 1
+        self._thumbnail_requests.new()
         if self._requested_thumbnails:
             get_app().threadpool.cancel(self.group)
 
@@ -332,30 +339,51 @@ class InfoCardDelegate(QStyledItemDelegate):
 
         # Text
         text_left = thumb_rect.right() + 2 * CARD_PADDING
-        available = max(card.right() - CARD_PADDING - text_left, 1)
+        available = max(int(card.right() - CARD_PADDING - text_left), 1)
         y = card.top() + CARD_PADDING
         painter.setPen(palette.text().color())
 
+        metrics = QFontMetrics(option.font)
+        subtitle = index.data(SubtitleRole)
+        rows = index.data(DetailRowsRole) or []
+        row_height = max(SIZE_ICON_SM[1], metrics.height())
+        title_height = card.bottom() - y - len(rows) * (row_height + TEXT_SPACING)
+        if subtitle:
+            title_height -= metrics.height() + TEXT_SPACING
+
         title: QStaticText = index.data(TitleRole)
         if title is not None:
+            font = self.title_font(option.font)
+            # Use the body font size when fewer than 20 average characters fit per line.
+            if available < 20 * QFontMetrics(font).averageCharWidth():
+                font = QFont(option.font)
+                font.setBold(True)
+            painter.setFont(font)
             # Only re-layout the title when the width changes
             if title.textWidth() != available:
                 title.setTextWidth(available)
-            painter.setFont(self.title_font(option.font))
-            painter.drawStaticText(QPointF(text_left, y), title)
-            y += title.size().height() + TEXT_SPACING
+                title.prepare(painter.transform(), painter.font())
+            if title.size().height() <= title_height and title.size().width() <= available:
+                painter.drawStaticText(QPointF(text_left, y), title)
+                y += title.size().height() + TEXT_SPACING
+            else:
+                title_metrics = painter.fontMetrics()
+                text = title_metrics.elidedText(
+                    index.data(Qt.DisplayRole), Qt.ElideRight, available
+                )
+                painter.drawText(QPointF(text_left, y + title_metrics.ascent()), text)
+                y += title_metrics.height() + TEXT_SPACING
 
         painter.setFont(option.font)
-        metrics = QFontMetrics(option.font)
-        if subtitle := index.data(SubtitleRole):
-            text = metrics.elidedText(subtitle, Qt.ElideRight, int(available))
+        if subtitle:
+            text = metrics.elidedText(subtitle, Qt.ElideRight, available)
             painter.drawText(QPointF(text_left, y + metrics.ascent()), text)
             y += metrics.height() + TEXT_SPACING
 
         dpr = painter.device().devicePixelRatioF()
-        for detail_row in index.data(DetailRowsRole) or []:
-            self._paint_detail_row(painter, detail_row, text_left, y, metrics, dpr)
-            y += max(SIZE_ICON_SM[1], metrics.height()) + TEXT_SPACING
+        for detail_row in rows:
+            self._paint_detail_row(painter, detail_row, text_left, y, available, metrics, dpr)
+            y += row_height + TEXT_SPACING
 
         painter.restore()
 
@@ -363,10 +391,8 @@ class InfoCardDelegate(QStyledItemDelegate):
     def _paint_thumbnail(
         painter: QPainter, rect: QRectF, thumbnail: Optional[QPixmap], hover: bool
     ):
-        path = QPainterPath()
-        path.addRoundedRect(rect, THUMBNAIL_RADIUS, THUMBNAIL_RADIUS)
         if thumbnail is None or thumbnail.isNull():
-            painter.fillPath(path, QColor(60, 60, 60))
+            fill_rounded(painter, rect, PLACEHOLDER_COLOR, THUMBNAIL_RADIUS)
         else:
             # Center the (aspect-preserved) thumbnail within its box
             size = thumbnail.deviceIndependentSize()
@@ -374,7 +400,7 @@ class InfoCardDelegate(QStyledItemDelegate):
             y = rect.top() + (rect.height() - size.height()) / 2
             painter.drawPixmap(QPointF(x, y), thumbnail)
         if hover:
-            painter.fillPath(path, QColor(0, 0, 0, 77))
+            fill_rounded(painter, rect, SHADE_COLOR, THUMBNAIL_RADIUS)
 
     @staticmethod
     def _paint_detail_row(
@@ -382,20 +408,29 @@ class InfoCardDelegate(QStyledItemDelegate):
         detail_row: DetailRow,
         x: float,
         y: float,
+        available: int,
         metrics: QFontMetrics,
         dpr: float,
     ):
         icon_w, icon_h = SIZE_ICON_SM
         row_height = max(icon_h, metrics.height())
+        icon_gap, gap = ICON_SPACING, DETAIL_SPACING
+        if len(detail_row) > 1 and _detail_width(detail_row, metrics) > available:
+            icon_w = icon_h = 16
+            icon_gap, gap = 2, 4
+        right = x + available
         for icon_name, text in detail_row:
+            if x + icon_w + icon_gap >= right:
+                break
             painter.drawPixmap(
                 QPointF(x, y + (row_height - icon_h) / 2),
                 fa_pixmap(icon_name, (icon_w, icon_h), dpr=dpr),
             )
-            x += icon_w + ICON_SPACING
+            x += icon_w + icon_gap
             text_y = y + (row_height - metrics.height()) / 2 + metrics.ascent()
+            text = metrics.elidedText(text, Qt.ElideRight, int(right - x))
             painter.drawText(QPointF(x, text_y), text)
-            x += metrics.horizontalAdvance(text) + DETAIL_SPACING
+            x += metrics.horizontalAdvance(text) + gap
 
 
 class InfoCardList(QListView):
@@ -425,6 +460,14 @@ class InfoCardList(QListView):
 
     def model(self) -> InfoCardModel:
         return super().model()  # type: ignore[return-value]
+
+    def card_width(self, row: int) -> int:
+        """Fit the thumbnail and counts, allowing long free-text fields to be elided."""
+        self.ensurePolished()
+        details = self.model().index(row).data(DetailRowsRole) or []
+        metrics = self.fontMetrics()
+        width = max((_detail_width(r, metrics) for r in details if len(r) > 1), default=0)
+        return 2 * (self.frameWidth() + CARD_MARGIN) + 4 * CARD_PADDING + SIZE_SM[0] + width
 
     def _on_clicked(self, index: QModelIndex):
         if index.isValid():

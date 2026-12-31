@@ -116,24 +116,13 @@ class TaxonSearch(CollapsiblePanel):
             taxon_ids.append(self.selected_taxon.id)
 
         request_id = self._new_search_request()
-
-        def on_result(taxa: list[Taxon]):
-            if self._search_requests.is_current(request_id):
-                logger.debug('\n'.join([str(t) for t in taxa[:10]]))
-                self.on_results.emit(taxa)
-
-        def on_error(exc: Exception):
-            if self._search_requests.is_current(request_id):
-                logger.warning(f'Taxon search failed: {exc}')
-                self.on_message.emit('Taxon search failed')
-
         app.threadpool.schedule(
             _search_taxa,
             client=app.client,
             priority=Priority.HIGH,
             group=SEARCH_GROUP,
-            on_result=on_result,
-            on_error=on_error,
+            on_result=self._search_requests.bind(self._on_search_results, request_id),
+            on_error=self._search_requests.bind(self._on_search_error, request_id),
             q=self.autocomplete.text(),
             taxon_id=taxon_ids,
             rank=self.exact_rank.text,
@@ -143,6 +132,14 @@ class TaxonSearch(CollapsiblePanel):
             locale=app.settings.locale,
             limit=30,
         )
+
+    def _on_search_results(self, taxa: list[Taxon]):
+        logger.debug('\n'.join([str(t) for t in taxa[:10]]))
+        self.on_results.emit(taxa)
+
+    def _on_search_error(self, exc: Exception):
+        logger.warning(f'Taxon search failed: {exc}')
+        self.on_message.emit('Taxon search failed')
 
     def _new_search_request(self) -> int:
         """Supersede any previous search, and drop it if it hasn't started yet"""

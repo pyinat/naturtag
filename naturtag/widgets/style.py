@@ -19,6 +19,12 @@ AMBER = '#f5c518'
 AMBER_DARK = '#b8900e'
 RED = '#e53935'
 
+# Colors and sizes for painted cards and thumbnails
+PLACEHOLDER_COLOR = QColor(60, 60, 60)  #: Background for images that aren't loaded
+SHADE_COLOR = QColor(0, 0, 0, 77)  #: Translucent shade for hover overlays and labels
+DARK_SHADE_COLOR = QColor(0, 0, 0, 128)  #: Translucent background for icons
+CARD_RADIUS = 6  #: Corner radius for cards and thumbnails
+
 # SILVER = '#ada8b6'
 # GRANITE = '#8b9f95'
 # GRAYBLUE = '#3f71ac'

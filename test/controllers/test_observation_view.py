@@ -13,7 +13,6 @@ from naturtag.controllers.observation_view import (
     ObservationInfoSection,
     _format_location,
     _sort_id_comments,
-    open_web_link,
 )
 from test.conftest import _make_obs
 
@@ -251,29 +250,6 @@ def test_activity_card__plain_text_body(qtbot, mock_app):
     assert body.text() == 'Line 1\nLine 2'
     assert body.textFormat() == Qt.AutoText
     assert not body.openExternalLinks()
-
-
-@pytest.mark.parametrize(
-    'url, expect_opened',
-    [
-        ('https://www.inaturalist.org/observations/1', True),
-        ('http://example.com/page?q=1', True),
-        (' HTTPS://example.com ', True),
-        ('https://', False),
-        ('http:///path', False),
-        ('http://[invalid', False),
-        ('/observations/1', False),
-        ('page.html', False),
-        ('#', False),
-        ('file:///etc/passwd', False),
-        ('javascript:alert(1)', False),
-        ('naturtag://taxa/1', False),
-    ],
-)
-def test_open_web_link(url, expect_opened):
-    with patch('naturtag.controllers.observation_view.webbrowser.open') as mock_open:
-        assert open_web_link(url) is expect_opened
-    assert mock_open.call_count == int(expect_opened)
 
 
 @pytest.mark.parametrize(

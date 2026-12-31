@@ -10,7 +10,7 @@ from PySide6.QtGui import QImage, QResizeEvent
 from naturtag.constants import SELECTABLE_ICONIC_TAXA, Priority
 from naturtag.controllers.taxon_controller import TaxonController, TaxonTabs
 from naturtag.controllers.taxon_search import IconicTaxonButton, IconicTaxonFilters, _search_taxa
-from test.conftest import _make_taxon
+from test.conftest import ScheduledTask, _make_taxon
 
 
 @pytest.fixture
@@ -78,39 +78,45 @@ def test_display_taxon(controller, notify, expected_signal_count):
     assert on_select.call_count == expected_signal_count
 
 
-def _start_search(controller, mock_app):
-    """Start a search, and return its scheduled call and signals"""
+def test_lookup_during_startup(controller: TaxonController, mock_app: MagicMock) -> None:
+    """Cancelling an older lookup leaves both startup jobs alone."""
+    controller.tabs.load_user_taxa()
+    recent, observed = mock_app._futures[-2:]
+    controller.display_taxon_by_id(1)
+    first_lookup = mock_app._futures[-1]
+    controller.display_taxon_by_id(2)
+
+    mock_app.threadpool.cancel.assert_called_with(group=first_lookup.group)
+    assert first_lookup.group is not None
+    assert first_lookup.group not in (recent.group, observed.group)
+
+
+def _start_search(controller: TaxonController, mock_app: MagicMock) -> ScheduledTask:
     controller.search.search()
-    call = mock_app.threadpool.schedule.call_args
-    assert call.args[0] is _search_taxa
-    return call, mock_app._futures[-1]
-
-
-def _run_search(call):
-    """Run a scheduled search callback with its arguments, like a worker would"""
-    handler_args = {'priority', 'group', 'on_result', 'on_error', 'on_finished'}
-    return call.args[0](**{k: v for k, v in call.kwargs.items() if k not in handler_args})
+    task = mock_app._futures[-1]
+    assert task.callback is _search_taxa
+    return task
 
 
 def test_search_children(controller, mock_app):
     taxon = _make_taxon(id=99)
     controller.search.selected_taxon = taxon
     controller.search.search_children_switch.setChecked(True)
-    call, _ = _start_search(controller, mock_app)
+    task = _start_search(controller, mock_app)
 
-    _run_search(call)
+    task.run()
 
     call_kwargs = mock_app.client.taxa.search.call_args.kwargs
     assert 99 in call_kwargs['taxon_id']
-    assert call.kwargs['priority'] == Priority.HIGH
+    assert task.priority == Priority.HIGH
 
 
 def test_search_children__no_taxon_selected(controller, mock_app):
     """Searching with 'search children' checked but no taxon selected should not raise."""
     assert controller.search.selected_taxon is None
     controller.search.search_children_switch.setChecked(True)
-    call, _ = _start_search(controller, mock_app)
-    _run_search(call)
+    task = _start_search(controller, mock_app)
+    task.run()
 
 
 def test_search__only_latest_results(controller, mock_app):
@@ -121,8 +127,8 @@ def test_search__only_latest_results(controller, mock_app):
     on_message = MagicMock()
     controller.search.on_results.connect(on_results)
     controller.search.on_message.connect(on_message)
-    _, first = _start_search(controller, mock_app)
-    _, second = _start_search(controller, mock_app)
+    first = _start_search(controller, mock_app)
+    second = _start_search(controller, mock_app)
 
     mock_app.threadpool.cancel.assert_called_with('taxon_search')
     first.on_result.emit([_make_taxon(id=1)])
@@ -140,7 +146,7 @@ def test_search__reset_ignores_pending_search(controller, mock_app, outcome):
     on_message = MagicMock()
     controller.search.on_results.connect(on_results)
     controller.search.on_message.connect(on_message)
-    _, signals = _start_search(controller, mock_app)
+    signals = _start_search(controller, mock_app)
 
     controller.search.reset()
     if outcome == 'result':
@@ -155,7 +161,7 @@ def test_search__reset_ignores_pending_search(controller, mock_app, outcome):
 def test_search__error_shows_message(controller, mock_app):
     on_message = MagicMock()
     controller.on_message.connect(on_message)
-    _, signals = _start_search(controller, mock_app)
+    signals = _start_search(controller, mock_app)
 
     signals.on_error.emit(RuntimeError('offline'))
 

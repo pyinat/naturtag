@@ -1,18 +1,16 @@
 # TODO: Placeholder "spinner" for loading images
-import copy
 import itertools
 import re
 import webbrowser
-from dataclasses import dataclass, field
 from functools import partial
 from logging import getLogger
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Optional
+from typing import Any, Callable, Iterable, Literal, Optional
 
+from attr import define, field, frozen
 from PySide6.QtCore import (
     QAbstractListModel,
-    QEasingCurve,
     QModelIndex,
     QObject,
     QPersistentModelIndex,
@@ -21,14 +19,13 @@ from PySide6.QtCore import (
     QRectF,
     QSize,
     Qt,
+    QTimer,
     QUrl,
-    QVariantAnimation,
     Signal,
     Slot,
 )
 from PySide6.QtGui import (
     QAction,
-    QColor,
     QDesktopServices,
     QDropEvent,
     QFont,
@@ -36,7 +33,6 @@ from PySide6.QtGui import (
     QIcon,
     QImage,
     QPainter,
-    QPainterPath,
     QPixmap,
 )
 from PySide6.QtWidgets import (
@@ -56,16 +52,21 @@ from shiboken6 import isValid
 
 from naturtag.constants import IMAGE_FILETYPES, RAW_FILETYPES, SIZE_DEFAULT, Dimensions, PathOrStr
 from naturtag.controllers import BaseController
-from naturtag.metadata import DerivedMetadata, refresh_metadata_tags
+from naturtag.metadata import DerivedMetadata
 from naturtag.utils import generate_thumbnail, get_valid_image_paths
 from naturtag.utils.tasks import task_group
 from naturtag.widgets import ImageWindow, VerticalLayout
-from naturtag.widgets.images import rounded_pixmap
+from naturtag.widgets.images import fill_rounded, rounded_pixmap
 from naturtag.widgets.item_views import ROOT_INDEX
-from naturtag.widgets.style import RED, fa_icon, fa_pixmap
-
-if TYPE_CHECKING:
-    from naturtag.storage import Settings, iNatDbClient
+from naturtag.widgets.style import (
+    CARD_RADIUS,
+    DARK_SHADE_COLOR,
+    PLACEHOLDER_COLOR,
+    RED,
+    SHADE_COLOR,
+    fa_icon,
+    fa_pixmap,
+)
 
 logger = getLogger(__name__)
 
@@ -91,7 +92,6 @@ PulseRole = Qt.UserRole + 6  #: Progress (0-1) of the 'updated' highlight, if ac
 # Thumbnail card layout
 CELL_MARGIN = 6
 LABEL_HEIGHT = 44
-CARD_RADIUS = 6
 META_ICON_SIZE = 20  #: Size of each metadata icon
 META_ICON_SPACING = 6  #: Space between metadata icons
 META_ICON_PADDING = 3  #: Padding around metadata icons, within their background
@@ -100,7 +100,7 @@ META_ICON_PADDING = 3  #: Padding around metadata icons, within their background
 OperationKind = Literal['load', 'tag', 'refresh']
 
 
-@dataclass(frozen=True)
+@frozen
 class MetadataState:
     """Metadata for an image, plus values derived from it for display. These are computed in a
     worker thread, so painting and tooltips don't need to do any file I/O.
@@ -144,34 +144,26 @@ def load_thumbnail_meta(
     return image, MetadataState.from_metadata(DerivedMetadata(path)), error
 
 
-def refresh_metadata(
-    metadata: DerivedMetadata, client: 'iNatDbClient', settings: 'Settings'
-) -> Optional[MetadataState]:
-    """Refresh tags for an image (thread-safe). The displayed metadata isn't modified; a private
-    copy is refreshed and returned.
-    """
-    refreshed = refresh_metadata_tags(copy.deepcopy(metadata), client, settings)
-    return MetadataState.from_metadata(refreshed) if refreshed else None
-
-
-@dataclass(frozen=True)
+@frozen
 class MetadataOperation:
     """Context for a scheduled metadata read or write for a single gallery row
 
     Args:
+        path: Image path used to look up the current row
         key: Identity of the row (which changes if an image is removed and added again)
         number: Operation number for the row, so older results can be ignored
         kind: Operation type: ``'load'``, ``'tag'``, or ``'refresh'``
         revision: The pending selection revision when the operation was scheduled
     """
 
+    path: Path
     key: int
     number: int
     kind: OperationKind
     revision: int
 
 
-@dataclass(eq=False)
+@define(eq=False)
 class GalleryItem:
     """State for a single gallery row"""
 
@@ -181,7 +173,6 @@ class GalleryItem:
     state: Optional[MetadataState] = None
     error: Optional[str] = None
     loaded: bool = False
-    pulse_start: Optional[float] = None
     #: Number of the latest operation scheduled for this row
     operation: int = 0
     #: Number of the operation that produced the current metadata (-1 if none)
@@ -190,7 +181,7 @@ class GalleryItem:
     tagged_revision: int = -1
     label: str = field(init=False)
 
-    def __post_init__(self):
+    def __attrs_post_init__(self) -> None:
         # Allow word wrapping after separators
         self.label = re.sub('([_-])', '\\1\u200b', self.path.name)
 
@@ -203,6 +194,8 @@ class ImageGalleryModel(QAbstractListModel):
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
         self._items: list[GalleryItem] = []
+        self._rows_by_path: dict[Path, int] = {}
+        self._pulse_starts: dict[Path, float] = {}
         self._keys = itertools.count(1)
         self._pending: frozenset[str] = frozenset()
         # Incremented each time a metadata source is selected (or cleared)
@@ -221,7 +214,7 @@ class ImageGalleryModel(QAbstractListModel):
         return any(not item.loaded for item in self._items)
 
     def contains(self, path: Path) -> bool:
-        return self.row_of(path) is not None
+        return path in self._rows_by_path
 
     def metadata(self, path: Path) -> Optional[DerivedMetadata]:
         item = self.item(path)
@@ -232,10 +225,7 @@ class ImageGalleryModel(QAbstractListModel):
         return self._items[row] if row is not None else None
 
     def row_of(self, path: Path) -> Optional[int]:
-        for row, item in enumerate(self._items):
-            if item.path == path:
-                return row
-        return None
+        return self._rows_by_path.get(path)
 
     def rowCount(self, parent: QModelIndex | QPersistentModelIndex = ROOT_INDEX) -> int:
         return 0 if parent.isValid() else len(self._items)
@@ -277,39 +267,44 @@ class ImageGalleryModel(QAbstractListModel):
             return self._pending
         return frozenset()
 
-    @staticmethod
-    def _pulse_progress(item: GalleryItem) -> Optional[float]:
-        if item.pulse_start is None:
+    def _pulse_progress(self, item: GalleryItem) -> Optional[float]:
+        if (start := self._pulse_starts.get(item.path)) is None:
             return None
-        progress = (monotonic() - item.pulse_start) * 1000 / PULSE_DURATION_MS
+        progress = (monotonic() - start) * 1000 / PULSE_DURATION_MS
         return progress if progress < 1 else None
 
     # Changes
     # ----------------------------------------
 
-    def add_paths(self, paths: Iterable[Path]) -> list[MetadataOperation]:
-        """Add rows for new images, and get the operation context for loading each one"""
-        new_paths = [path for path in paths if not self.contains(path)]
+    def add_paths(self, paths: Iterable[Path]) -> dict[Path, MetadataOperation]:
+        """Add each new path once, returning its load operation in insertion order"""
+        new_paths = [path for path in dict.fromkeys(paths) if path not in self._rows_by_path]
         if not new_paths:
-            return []
+            return {}
         first = len(self._items)
         self.beginInsertRows(QModelIndex(), first, first + len(new_paths) - 1)
         new_items = [GalleryItem(path=path, key=next(self._keys)) for path in new_paths]
         self._items.extend(new_items)
+        for row, path in enumerate(new_paths, start=first):
+            self._rows_by_path[path] = row
         self.endInsertRows()
-        return [self._new_operation(item, 'load') for item in new_items]
+        return {item.path: self._new_operation(item, 'load') for item in new_items}
 
     def remove(self, path: Path) -> bool:
         if (row := self.row_of(path)) is None:
             return False
         self.beginRemoveRows(QModelIndex(), row, row)
         del self._items[row]
+        self._pulse_starts.pop(path, None)
+        self._rows_by_path = {item.path: i for i, item in enumerate(self._items)}
         self.endRemoveRows()
         return True
 
     def clear(self):
         self.beginResetModel()
         self._items = []
+        self._rows_by_path.clear()
+        self._pulse_starts.clear()
         self.endResetModel()
 
     def begin_operation(self, path: Path, kind: OperationKind) -> Optional[MetadataOperation]:
@@ -321,7 +316,7 @@ class ImageGalleryModel(QAbstractListModel):
     def _new_operation(self, item: GalleryItem, kind: OperationKind) -> MetadataOperation:
         if kind != 'load':
             item.operation += 1
-        return MetadataOperation(item.key, item.operation, kind, self._revision)
+        return MetadataOperation(item.path, item.key, item.operation, kind, self._revision)
 
     def apply_load(
         self,
@@ -329,12 +324,12 @@ class ImageGalleryModel(QAbstractListModel):
         image: Optional[QImage],
         state: Optional[MetadataState],
         error: Optional[str],
-    ):
+    ) -> bool:
         """Apply the results of an initial image load. If metadata was written to the image since
-        the load was started, the newer metadata is kept.
+        the load was started, the newer metadata is kept. Return False if the row is gone.
         """
-        if (row := self._row_of_key(operation.key)) is None:
-            return
+        if (row := self._operation_row(operation)) is None:
+            return False
         item = self._items[row]
         item.loaded = True
         item.error = error
@@ -344,6 +339,7 @@ class ImageGalleryModel(QAbstractListModel):
             item.state = state
             item.metadata_operation = operation.number
         self._emit_changed(row)
+        return True
 
     def update_metadata(self, operation: MetadataOperation, state: Optional[MetadataState]) -> bool:
         """Apply the result of a metadata write, if it's for a current row and newer than the
@@ -353,7 +349,7 @@ class ImageGalleryModel(QAbstractListModel):
         Returns:
             ``True`` if the result was applied
         """
-        if state is None or (row := self._row_of_key(operation.key)) is None:
+        if state is None or (row := self._operation_row(operation)) is None:
             return False
         item = self._items[row]
         if operation.number <= item.metadata_operation:
@@ -382,32 +378,26 @@ class ImageGalleryModel(QAbstractListModel):
             self._start_pulse(self._items[row])
             self._emit_changed(row)
 
-    def _start_pulse(self, item: GalleryItem):
-        item.pulse_start = monotonic()
+    def _start_pulse(self, item: GalleryItem) -> None:
+        self._pulse_starts[item.path] = monotonic()
         self.on_pulse.emit()
 
     def pulsing_rows(self) -> list[int]:
-        """Rows that have started the 'updated' highlight, and haven't been ended with
-        :py:meth:`end_pulses`
-        """
-        return [row for row, item in enumerate(self._items) if item.pulse_start is not None]
+        """Rows that need repainting for the 'updated' highlight."""
+        return [self._rows_by_path[path] for path in self._pulse_starts]
 
-    def end_pulses(self) -> list[int]:
-        """End the 'updated' highlight for all rows
+    def expire_pulses(self) -> None:
+        """End each highlight independently while other images are still being tagged."""
+        cutoff = monotonic() - PULSE_DURATION_MS / 1000
+        for path in [p for p, start in self._pulse_starts.items() if start <= cutoff]:
+            del self._pulse_starts[path]
 
-        Returns:
-            Rows that were pulsing
-        """
-        rows = self.pulsing_rows()
-        for row in rows:
-            self._items[row].pulse_start = None
-        return rows
-
-    def _row_of_key(self, key: int) -> Optional[int]:
-        for row, item in enumerate(self._items):
-            if item.key == key:
-                return row
-        return None
+    def _operation_row(self, operation: MetadataOperation) -> Optional[int]:
+        """Reject results for a path that was removed, even if it was added again."""
+        row = self.row_of(operation.path)
+        if row is None or self._items[row].key != operation.key:
+            return None
+        return row
 
     def _emit_changed(self, row: int):
         index = self.index(row)
@@ -481,7 +471,7 @@ class ThumbnailDelegate(QStyledItemDelegate):
         thumbnail = index.data(Qt.DecorationRole)
         painter.drawPixmap(thumb.topLeft(), thumbnail if thumbnail else self._get_placeholder())
         if option.state & QStyle.State_MouseOver:
-            self._fill_rounded(painter, QRectF(thumb), QColor(0, 0, 0, 77), CARD_RADIUS)
+            fill_rounded(painter, QRectF(thumb), SHADE_COLOR, CARD_RADIUS)
         if option.state & QStyle.State_HasFocus:
             painter.setPen(option.palette.highlight().color())
             painter.drawRoundedRect(
@@ -490,7 +480,7 @@ class ThumbnailDelegate(QStyledItemDelegate):
 
         # Metadata icons
         icons_rect = self.icons_rect(cell)
-        self._fill_rounded(painter, QRectF(icons_rect), QColor(0, 0, 0, 128), 4)
+        fill_rounded(painter, QRectF(icons_rect), DARK_SHADE_COLOR, 4)
         flags = index.data(FlagsRole) or frozenset()
         pending = index.data(PendingRole) or frozenset()
         x = icons_rect.left() + META_ICON_PADDING
@@ -506,7 +496,7 @@ class ThumbnailDelegate(QStyledItemDelegate):
         # Pending and error icons
         if pending:
             rect = self.pending_icon_rect(cell)
-            self._fill_rounded(painter, QRectF(rect), QColor(0, 0, 0, 128), 4)
+            fill_rounded(painter, QRectF(rect), DARK_SHADE_COLOR, 4)
             painter.drawPixmap(rect.topLeft(), fa_pixmap('fa6s.floppy-disk', 40, dpr=dpr))
         if error:
             rect = self.error_icon_rect(cell)
@@ -523,11 +513,11 @@ class ThumbnailDelegate(QStyledItemDelegate):
 
         # Filename, with highlight tint while pulsing
         label_rect = self.label_rect(cell)
-        self._fill_rounded(painter, QRectF(label_rect), QColor(0, 0, 0, 77), 4)
+        fill_rounded(painter, QRectF(label_rect), SHADE_COLOR, 4)
         if pulse is not None:
             tint = option.palette.highlight().color()
             tint.setAlphaF((1 - pulse) ** 2)
-            self._fill_rounded(painter, QRectF(label_rect), tint, 4)
+            fill_rounded(painter, QRectF(label_rect), tint, 4)
         painter.setFont(self.label_font(option.font))
         painter.setPen(option.palette.text().color())
         painter.drawText(
@@ -565,7 +555,7 @@ class ThumbnailDelegate(QStyledItemDelegate):
         if self._placeholder is None:
             width, height = self.thumbnail_size
             pixmap = QPixmap(width, height)
-            pixmap.fill(QColor(60, 60, 60))
+            pixmap.fill(PLACEHOLDER_COLOR)
             painter = QPainter(pixmap)
             painter.drawPixmap(
                 (width - 64) // 2, (height - 64) // 2, fa_pixmap('ph.camera-slash', 64)
@@ -573,12 +563,6 @@ class ThumbnailDelegate(QStyledItemDelegate):
             painter.end()
             self._placeholder = rounded_pixmap(pixmap, CARD_RADIUS)
         return self._placeholder
-
-    @staticmethod
-    def _fill_rounded(painter: QPainter, rect: QRectF, color: QColor, radius: float):
-        path = QPainterPath()
-        path.addRoundedRect(rect, radius, radius)
-        painter.fillPath(path, color)
 
 
 class ImageGalleryView(QListView):
@@ -629,13 +613,9 @@ class ImageGalleryView(QListView):
         model.modelReset.connect(self._update_help)
 
         # Repaint rows that are showing the 'updated' highlight
-        self.pulse_anim = QVariantAnimation(self)
-        self.pulse_anim.setStartValue(0.0)
-        self.pulse_anim.setEndValue(1.0)
-        self.pulse_anim.setDuration(PULSE_DURATION_MS)
-        self.pulse_anim.setEasingCurve(QEasingCurve.Linear)
-        self.pulse_anim.valueChanged.connect(self._repaint_pulsing)
-        self.pulse_anim.finished.connect(self._end_pulses)
+        self.pulse_timer = QTimer(self)
+        self.pulse_timer.setInterval(16)
+        self.pulse_timer.timeout.connect(self._repaint_pulsing)
         model.on_pulse.connect(self._start_pulse_animation)
 
     def model(self) -> ImageGalleryModel:
@@ -644,23 +624,24 @@ class ImageGalleryView(QListView):
     def _update_help(self):
         self.help.setVisible(self.model().rowCount() == 0)
 
-    def _start_pulse_animation(self):
-        self.pulse_anim.stop()
-        self.pulse_anim.start()
+    def _start_pulse_animation(self) -> None:
+        if not self.pulse_timer.isActive():
+            self.pulse_timer.start()
 
-    def _repaint_pulsing(self):
-        self._repaint_rows(self.model().pulsing_rows())
-
-    def _end_pulses(self):
-        """Once the animation has finished, no pulse has been started for at least its duration, so
-        all of them have finished
-        """
-        self._repaint_rows(self.model().end_pulses())
-
-    def _repaint_rows(self, rows: list[int]):
+    def _repaint_pulsing(self) -> None:
         model = self.model()
+        rows = model.pulsing_rows()
+        if not rows:
+            self.pulse_timer.stop()
+            return
+        # Include expired rows for one last repaint to clear their highlights.
+        model.expire_pulses()
+        viewport = self.viewport()
+        visible = viewport.rect()
         for row in rows:
-            self.viewport().update(self.visualRect(model.index(row)))
+            rect = self.visualRect(model.index(row))
+            if visible.intersects(rect):
+                viewport.update(rect)
 
     def path_at(self, index: QModelIndex) -> Optional[Path]:
         return index.data(PathRole) if index.isValid() else None
@@ -852,12 +833,12 @@ class ImageGallery(BaseController):
     def load_images(self, image_paths: Iterable[PathOrStr]):
         """Load multiple images, and ignore any duplicates"""
         images = get_valid_image_paths(image_paths, recursive=True, include_raw=True)
-        new_images = sorted(p for p in images if p.is_file() and not self.model.contains(p))
-        if not new_images:
+        operations = self.model.add_paths(sorted(p for p in images if p.is_file()))
+        if not operations:
             return
 
-        logger.info(f'Loading {len(new_images)} ({len(images) - len(new_images)} already loaded)')
-        for operation, path in zip(self.model.add_paths(new_images), new_images, strict=False):
+        logger.info(f'Loading {len(operations)} ({len(images) - len(operations)} already loaded)')
+        for path, operation in operations.items():
             self.app.threadpool.schedule(
                 load_thumbnail_meta,
                 path=path,
@@ -865,7 +846,7 @@ class ImageGallery(BaseController):
                 on_result=partial(self._on_image_loaded, operation),
                 on_error=partial(self._on_image_load_error, operation),
             )
-        self.on_load_images.emit(new_images)
+        self.on_load_images.emit(list(operations))
 
     def _on_image_loaded(
         self,
@@ -875,18 +856,12 @@ class ImageGallery(BaseController):
         if not isValid(self):
             return
         image, state, error = result
-        self.model.apply_load(operation, image, state, error)
-        if error:
+        if self.model.apply_load(operation, image, state, error) and error:
             self.on_message.emit(error)
 
     def _on_image_load_error(self, operation: MetadataOperation, exc: Exception):
-        if isValid(self):
-            self.model.apply_load(operation, None, None, str(exc))
+        if isValid(self) and self.model.apply_load(operation, None, None, str(exc)):
             self.on_message.emit(f'Failed to load image: {exc}')
-
-    def connect_pending_signal(self, signal: Signal):
-        """Connect a signal for pending tag state updates to all current and future thumbnails."""
-        signal.connect(self.model.set_pending)
 
     def _on_copy(self, path: Path, message: str):
         self.model.pulse(path)

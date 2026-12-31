@@ -15,20 +15,16 @@
 * Fix signal cleanup for settings menu and welcome dialog
 * Fix missed results, memory leaks, and log output from background threads, and improve log performance during heavy output
 * Fix saving Recent and Favorite directories, and keep unsaved changes when reopening the settings menu
-* Fix drag and drop and pasting of file paths containing `+`, and ignore non-file drops
-* Fix rank filters after changing the "all ranks" setting, and other leftover widgets
+* Fix rank filters after changing the "all ranks" setting
 * Fix app not exiting when the settings menu or a fullscreen image is still open
-* Fix fullscreen image viewer ignoring EXIF orientation (rotated photos)
 * Fix out-of-date thumbnails, observation pages, taxa, and observations occasionally replacing newer ones when loaded out of order
-* Improve responsiveness: taxon search, fullscreen images, and iconic taxon icons now load without freezing the UI, thumbnail pre-caching runs separately from other work, and navigating during an observation sync no longer waits for the sync to finish
-* Show a cached preview while loading fullscreen observation and taxon photos, and a placeholder for images that can't be loaded
-* Fix gallery thumbnails and RAW previews ignoring EXIF orientation
-* Improve image loading speed and memory usage: decode large photos at screen size, preload the next and previous fullscreen images, keep recently viewed remote images in memory, and render icons and rounded thumbnails once instead of on every repaint
-* Show sharper images and icons on high-DPI displays
-* Improve speed and memory usage of the image gallery and the taxon and observation lists, especially with large numbers of images: thumbnails appear as they load, and scrolling, clearing, and tagging no longer freeze the UI
-* Add keyboard navigation to the image gallery and the taxon and observation lists (arrow keys, Enter to open, Delete to remove an image)
 * Fix icons and toggle switches keeping their previous colors after switching between light and dark mode
 * Fix observation details, comments, and taxon names containing characters like `<` or `&` displaying incorrectly, and only open web (HTTP/HTTPS) links from observation descriptions and comments
+* Support EXIF rotation
+* Improve GUI responsiveness during searches, syncs, and other operations
+* Improve image loading speed and memory usage
+* Show sharper images on high-DPI displays
+* Add more keyboard navigation shortcuts for image gallery and the taxon and observation lists
 
 ## 0.9.2 (Unreleased)
 

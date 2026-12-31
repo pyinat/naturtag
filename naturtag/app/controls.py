@@ -209,29 +209,29 @@ class UserDirs(QObject):
         # Populate directory submenus from settings
         self.settings = settings
         for image_dir in settings.favorite_image_dirs:
-            self.add_favorite_dir(image_dir, save=False)
+            self._add_favorite_action(image_dir)
         for image_dir in settings.recent_image_dirs[::-1]:
-            self.add_recent_dir(image_dir, save=False)
+            self._add_recent_action(image_dir)
 
-    def add_favorite_dir(self, image_dir: Path, save: bool = True) -> Optional[QAction]:
+    def add_favorite_dir(self, image_dir: Path, write: bool = True) -> Optional[QAction]:
         """Add an image directory to Favorites (if not already added)
 
         Args:
             image_dir: Image directory to add
-            save: Add the directory to settings, and write settings to disk
+            write: Write settings to disk. Set to ``False`` to combine several changes into one
+                write.
         """
-        action = self._add_favorite_dir(image_dir, update_settings=save)
-        if save and action:
-            self.settings.write()
+        if action := self._add_favorite_action(image_dir):
+            logger.debug(f'Adding favorite: {image_dir}')
+            self.settings.add_favorite_dir(image_dir)
+            if write:
+                self.settings.write()
         return action
 
-    def _add_favorite_dir(self, image_dir: Path, update_settings: bool) -> Optional[QAction]:
+    def _add_favorite_action(self, image_dir: Path) -> Optional[QAction]:
+        """Add an image directory to the Favorites submenu (if not already added)"""
         if image_dir in self.favorite_dirs:
             return None
-        if update_settings:
-            self.settings.add_favorite_dir(image_dir)
-            logger.debug(f'Adding favorite: {image_dir}')
-
         action = self.favorite_dirs_submenu.addAction(
             fa_icon('mdi.folder-star'),
             str(image_dir).replace(HOME_DIR, '~'),
@@ -251,26 +251,29 @@ class UserDirs(QObject):
         """
         unique_image_dirs = {p.parent if p.is_file() else p for p in paths}
         for image_dir in unique_image_dirs:
-            self._add_recent_dir(image_dir, update_settings=save)
+            if save:
+                self.add_recent_dir(image_dir, write=False)
+            else:
+                self._add_recent_action(image_dir)
         if save and unique_image_dirs:
             self.settings.write()
 
-    def add_recent_dir(self, image_dir: Path, save: bool = True) -> Optional[QAction]:
+    def add_recent_dir(self, image_dir: Path, write: bool = True) -> Optional[QAction]:
         """Add an image directory to Recent (if not already added), or move it to the top
 
         Args:
             image_dir: Image directory to add
-            save: Add the directory to settings, and write settings to disk
+            write: Write settings to disk
         """
-        action = self._add_recent_dir(image_dir, update_settings=save)
-        if save:
+        self.settings.add_recent_dir(image_dir)
+        if write:
             self.settings.write()
-        return action
+        return self._add_recent_action(image_dir)
 
-    def _add_recent_dir(self, image_dir: Path, update_settings: bool) -> Optional[QAction]:
-        if update_settings:
-            self.settings.add_recent_dir(image_dir)
-
+    def _add_recent_action(self, image_dir: Path) -> Optional[QAction]:
+        """Add an image directory to the top of the Recent submenu, or move it to the top if it's
+        already there
+        """
         # Move existing item to top of Recent submenu
         if image_dir in self.recent_dirs:
             self._move_to_top(image_dir)
@@ -307,24 +310,32 @@ class UserDirs(QObject):
         self.recent_dirs_submenu.insertAction(self.last_opened_action, action)
         self.last_opened_action = action
 
-    def remove_favorite_dir(self, image_dir: Path):
-        """Remove an image directory from Favorites menu and settings, and write settings"""
-        self._remove_favorite_dir(image_dir)
-        self.settings.write()
+    def remove_favorite_dir(self, image_dir: Path, write: bool = True):
+        """Remove an image directory from Favorites menu and settings
 
-    def _remove_favorite_dir(self, image_dir: Path):
+        Args:
+            image_dir: Image directory to remove
+            write: Write settings to disk. Set to ``False`` to combine several changes into one
+                write.
+        """
         logger.debug(f'Removing favorite: {image_dir}')
         self.settings.remove_favorite_dir(image_dir)
+        if write:
+            self.settings.write()
         if action := self.favorite_dirs.pop(image_dir, None):
             self.favorite_dirs_submenu.removeAction(action)
 
-    def remove_recent_dir(self, image_dir: Path):
-        """Remove an image directory from Recent menu and settings, and write settings"""
-        self._remove_recent_dir(image_dir)
-        self.settings.write()
+    def remove_recent_dir(self, image_dir: Path, write: bool = True):
+        """Remove an image directory from Recent menu and settings
 
-    def _remove_recent_dir(self, image_dir: Path):
+        Args:
+            image_dir: Image directory to remove
+            write: Write settings to disk. Set to ``False`` to combine several changes into one
+                write.
+        """
         self.settings.remove_recent_dir(image_dir)
+        if write:
+            self.settings.write()
         if action := self.recent_dirs.pop(image_dir, None):
             self.recent_dirs_submenu.removeAction(action)
 
@@ -332,8 +343,8 @@ class UserDirs(QObject):
     def open_or_add_favorite_dir(self, image_dir: Path):
         """Open a directory from the 'Open Recent' submenu, or Ctrl-click to add it as a favorite"""
         if QApplication.keyboardModifiers() == Qt.ControlModifier:
-            self._add_favorite_dir(image_dir, update_settings=True)
-            self._remove_recent_dir(image_dir)
+            self.add_favorite_dir(image_dir, write=False)
+            self.remove_recent_dir(image_dir, write=False)
             self.settings.write()
         else:
             self.on_dir_open.emit(image_dir)
@@ -343,8 +354,8 @@ class UserDirs(QObject):
         """Open a directory from the 'Open Favorites' submenu, or Ctrl-click to add it as a
         favorite"""
         if QApplication.keyboardModifiers() == Qt.ControlModifier:
-            self._remove_favorite_dir(image_dir)
-            self._add_recent_dir(image_dir, update_settings=True)
+            self.remove_favorite_dir(image_dir, write=False)
+            self.add_recent_dir(image_dir, write=False)
             self.settings.write()
         else:
             self.on_dir_open.emit(image_dir)

@@ -1,8 +1,7 @@
-from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
-from pyinaturalist import Observation, Photo, Taxon
+from pyinaturalist import Photo, Taxon
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QImage, QPixmap
 
@@ -12,33 +11,7 @@ from naturtag.widgets.observation_images import (
     ObservationList,
     ObservationPhoto,
 )
-
-THUMB_URL = 'https://static.inaturalist.org/photos/10/square.jpg'
-
-
-def _make_obs(**kwargs) -> Observation:
-    """Build a minimal Observation with sensible defaults, overridable via kwargs"""
-    defaults = {
-        'id': 100,
-        'taxon': Taxon(
-            id=1,
-            name='Danaus plexippus',
-            rank='species',
-            preferred_common_name='Monarch Butterfly',
-        ),
-        'photos': [Photo(id=10, url=THUMB_URL)],
-        'observed_on': datetime(2024, 6, 15),
-        'created_at': datetime(2024, 6, 16),
-        'place_guess': 'Portland, OR',
-        'location': (45.5, -122.6),
-        'quality_grade': 'research',
-        'identifications_count': 3,
-        'num_identification_agreements': 2,
-        'positional_accuracy': 10,
-        'sounds': [],
-    }
-    defaults.update(kwargs)
-    return Observation(**defaults)
+from test.conftest import _make_obs
 
 
 @pytest.fixture

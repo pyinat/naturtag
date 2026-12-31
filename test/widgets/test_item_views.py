@@ -1,12 +1,15 @@
 """Tests for InfoCardModel, InfoCardDelegate, and InfoCardList"""
 
-from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
 import pytest
 import shiboken6
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QImage, QPixmap
+from attr import define
+from pyinaturalist import Observation, Taxon
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QImage, QPainter, QPixmap
+from PySide6.QtWidgets import QStyleOptionViewItem
+from pytestqt.qtbot import QtBot
 
 from naturtag.widgets.images import _cache_pixmap
 from naturtag.widgets.item_views import (
@@ -18,9 +21,12 @@ from naturtag.widgets.item_views import (
     SubtitleRole,
     TitleRole,
 )
+from naturtag.widgets.observation_images import ObservationList
+from naturtag.widgets.taxon_images import TaxonList
+from test.conftest import _make_obs, _make_taxon
 
 
-@dataclass
+@define
 class Item:
     id: int
     name: str = 'item'
@@ -32,9 +38,6 @@ class Item:
 
 class ItemModel(InfoCardModel):
     card_height = 80
-
-    def item_id(self, item: Item) -> int:
-        return item.id
 
     def title(self, item: Item) -> str:
         return f'<b>{item.name}</b> &amp; {item.id}'
@@ -230,6 +233,41 @@ def test_paint(card_list, mock_fetch):
     mock_fetch.call_args_list[0].args[0](_image())
     assert not card_list.grab().isNull()
     assert card_list.sizeHintForRow(0) == 80
+
+
+@pytest.mark.parametrize(
+    'item, width, expected',
+    [
+        (_make_taxon(), 240, ['50K']),
+        (_make_taxon(name='A very long scientific name that needs multiple lines'), 240, ['50K']),
+        (_make_obs(), 380, ['Research', 'Portland, OR']),
+    ],
+    ids=['taxon', 'long-taxon', 'observation'],
+)
+def test_narrow_card_details_fit(
+    qtbot: QtBot, item: Taxon | Observation, width: int, expected: list[str]
+) -> None:
+    """Wrapped titles and long rows must leave the full detail labels inside the card."""
+    bounds: dict[str, QRectF] = {}
+
+    class TextPainter(QPainter):
+        def drawText(self, point: QPointF, text: str) -> None:
+            bounds[text] = QRectF(self.fontMetrics().boundingRect(text)).translated(point)
+            super().drawText(point, text)
+
+    view = TaxonList(MagicMock(observed={})) if isinstance(item, Taxon) else ObservationList()
+    qtbot.addWidget(view)
+    view.set_items([item])
+    image = QImage(width, view.model().card_height, QImage.Format_RGB32)
+    option = QStyleOptionViewItem()
+    option.initFrom(view)
+    option.font.setPixelSize(12)
+    option.rect = image.rect()
+    with TextPainter(image) as painter:
+        view.itemDelegate().paint(painter, option, view.model().index(0))
+
+    for text in expected:
+        assert QRectF(option.rect).contains(bounds[text])
 
 
 def test_on_select__click(qtbot, card_list):

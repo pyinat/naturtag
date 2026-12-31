@@ -1,7 +1,7 @@
 """Helpers for tracking asynchronous requests made from GUI components"""
 
 import weakref
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QObject
 from shiboken6 import isValid
@@ -12,10 +12,8 @@ class RequestTracker:
     results for superseded requests can be ignored.
 
     Example:
-        >>> request_id = self.requests.new()
-        >>> def on_result(result):
-        ...     if self.requests.is_current(request_id):
-        ...         ...
+        >>> on_result = self.requests.bind(self.show_result)
+        >>> threadpool.schedule(load_result, on_result=on_result)
 
     Args:
         owner: Object that handles the results. If it's deleted, no request is current.
@@ -38,6 +36,25 @@ class RequestTracker:
             if owner is None or not isValid(owner):
                 return False
         return request_id == self.latest
+
+    def bind(
+        self, callback: Callable[..., Any], request_id: Optional[int] = None
+    ) -> Callable[..., None]:
+        """Wrap a result handler so it's only called while its request is still current
+
+        Args:
+            callback: Function to call with the request's results
+            request_id: The request that the results belong to. If not specified, a new request is
+                started.
+        """
+        if request_id is None:
+            request_id = self.new()
+
+        def call_if_current(*args: Any) -> None:
+            if self.is_current(request_id):
+                callback(*args)
+
+        return call_if_current
 
 
 def task_group(obj: object, prefix: str) -> str:

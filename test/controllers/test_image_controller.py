@@ -4,10 +4,14 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from PIL import Image
+from pyinaturalist import Observation
 from PySide6.QtGui import QImage
+from PySide6.QtWidgets import QApplication
 
-from naturtag.controllers.image_controller import ImageController
-from naturtag.controllers.image_gallery import MetadataState, refresh_metadata
+from naturtag.controllers.image_controller import ImageController, refresh_metadata
+from naturtag.controllers.image_gallery import MetadataState, PendingRole
+from naturtag.metadata import DerivedMetadata
 from naturtag.widgets import ObservationList, TaxonList
 from test.conftest import _make_obs, _make_taxon
 
@@ -88,12 +92,77 @@ def test_run__schedules_tagging(controller, mock_app, image_path, taxon_id, obs_
         patch.object(MetadataState, 'from_metadata', return_value=_state('Tagged')),
     ):
         controller.run()
-        (call,) = mock_app.threadpool.schedule.call_args_list
-        result = call.args[0](image_path)
-    mock_app._futures[-1].on_result.emit(result)
+        (task,) = mock_app._futures
+        result = task.run()
+    task.on_result.emit(result)
 
     assert mock_tag.call_args.args[:3] == ([image_path], obs_id, taxon_id)
     assert controller.gallery.get_metadata(image_path) is result.metadata
+
+
+def test_overlapping_runs_write_in_order(
+    controller: ImageController, mock_app: QApplication, image_path: Path
+) -> None:
+    """Delay the first write until both runs have been requested, then check the saved JPEG."""
+    Image.new('RGB', (64, 64)).save(image_path)
+    _add_image(controller, mock_app, image_path)
+    first, second = _make_taxon(id=101), _make_taxon(id=202)
+    mock_app.client.from_id.side_effect = lambda _, taxon_id: Observation(
+        taxon=_make_taxon(id=taxon_id)
+    )
+
+    controller.select_taxon(first)
+    controller.run()
+    controller.select_taxon(second)
+    controller.run()
+
+    (task,) = mock_app._futures
+    task.on_result.emit(task.run())
+    task.on_finished.emit()
+    assert DerivedMetadata(image_path).taxon_id == first.id
+    assert controller.gallery.model.index(0).data(PendingRole)
+
+    _, task = mock_app._futures
+    task.on_result.emit(task.run())
+    task.on_finished.emit()
+    assert DerivedMetadata(image_path).taxon_id == second.id
+    assert controller.gallery.get_metadata(image_path).taxon_id == second.id
+    assert not controller.gallery.model.index(0).data(PendingRole)
+
+
+def test_writes_only_queue_for_shared_files(
+    controller: ImageController, mock_app: QApplication, tmp_path: Path
+) -> None:
+    """An unrelated file can proceed while a RAW and JPEG sharing an XMP file take turns."""
+    jpg, raw, other = (tmp_path / name for name in ('a.jpg', 'a.orf', 'b.jpg'))
+    controller.gallery.model.add_paths([jpg, raw, other])
+    controller.select_taxon(_make_taxon())
+    controller.run()
+
+    assert [job.kwargs['image_path'] for job in mock_app._futures] == [jpg, other]
+    mock_app._futures[0].on_finished.emit()
+    assert mock_app._futures[-1].kwargs['image_path'] == raw
+
+
+@pytest.mark.parametrize('success', [True, False])
+def test_refresh_waits_for_tag(
+    controller: ImageController, mock_app: QApplication, image_path: Path, success: bool
+) -> None:
+    _add_image(controller, mock_app, image_path)
+    original = controller.gallery.get_metadata(image_path)
+    controller.select_taxon(_make_taxon())
+    controller.run()
+    controller.refresh()
+
+    (tag,) = mock_app._futures
+    tagged = _state('Tagged')
+    if success:
+        tag.on_result.emit(tagged)
+    else:
+        tag.on_error.emit(OSError('write failed'))
+    tag.on_finished.emit()
+    _, refresh = mock_app._futures
+    assert refresh.kwargs['metadata'] is (tagged.metadata if success else original)
 
 
 def test_select_taxon(controller):
@@ -150,6 +219,15 @@ def test_select_observation(controller):
 
     assert controller.selected_observation_id == 99
     assert controller.selected_taxon_id is None
+
+
+def test_observation_card_width_follows_counts(controller: ImageController) -> None:
+    """Make room for extra icons without expanding the card for long location names."""
+    controller.select_observation(_make_obs(id=1, place_guess='Long location ' * 50))
+    first = controller.data_source_card.itemAt(0).widget()
+    controller.select_observation(_make_obs(id=2, sounds=[{'id': 1}], identifications_count=1000))
+    second = controller.data_source_card.itemAt(0).widget()
+    assert second.minimumWidth() > first.minimumWidth()
 
 
 def test_select_observation__same_id_skipped(controller):
@@ -338,11 +416,11 @@ def test_refresh__updates_gallery(controller, mock_app, image_path):
 
     controller.refresh()
 
-    (call,) = mock_app.threadpool.schedule.call_args_list
-    assert call.args[0] is refresh_metadata
-    assert call.kwargs['metadata'] is loaded
+    (task,) = mock_app._futures
+    assert task.callback is refresh_metadata
+    assert task.kwargs['metadata'] is loaded
     refreshed = _state('Refreshed')
-    mock_app._futures[-1].on_result.emit(refreshed)
+    task.on_result.emit(refreshed)
     assert controller.gallery.get_metadata(image_path) is refreshed.metadata
 
 
@@ -351,9 +429,9 @@ def test_refresh_metadata__copies_metadata():
     metadata = MagicMock()
     copied = MagicMock()
     with (
-        patch('naturtag.controllers.image_gallery.copy.deepcopy', return_value=copied),
+        patch('naturtag.controllers.image_controller.copy.deepcopy', return_value=copied),
         patch(
-            'naturtag.controllers.image_gallery.refresh_metadata_tags', return_value=copied
+            'naturtag.controllers.image_controller.refresh_metadata_tags', return_value=copied
         ) as mock_refresh,
         patch.object(MetadataState, 'from_metadata', side_effect=lambda m: _state()) as mock_state,
     ):

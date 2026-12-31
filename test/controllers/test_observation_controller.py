@@ -6,15 +6,37 @@ import pytest
 from pyinaturalist import Photo
 
 from naturtag.constants import Priority
-from naturtag.controllers.observation_controller import DbPageResult, ObservationController
-from test.conftest import THUMB_URL, _make_obs, _make_taxon
+from naturtag.controllers.observation_controller import (
+    DbPageResult,
+    ObservationController,
+    SyncPage,
+)
+from test.conftest import THUMB_URL, ScheduledTask, _make_obs, _make_taxon
 
 
 @pytest.fixture
 def controller(qtbot, mock_app):
-    ctrl = ObservationController()
+    """A controller without the delayed startup load and sync. Otherwise, startup may or may not
+    run before the test, depending on whether its timer fires while pytest-qt processes events
+    after setup.
+    """
+    with patch('naturtag.controllers.observation_controller.QTimer'):
+        ctrl = ObservationController()
     qtbot.addWidget(ctrl)
     return ctrl
+
+
+@pytest.mark.parametrize('username', ['testuser', None])
+def test_startup(qtbot, mock_app, username):
+    """On startup, cached observations are loaded from the DB, and then a sync is started"""
+    mock_app.settings.username = username
+    ctrl = ObservationController()
+    qtbot.addWidget(ctrl)
+    qtbot.wait(10)
+
+    assert mock_app.threadpool.schedule.called is bool(username)
+    assert mock_app.threadpool.schedule_paginator.called is bool(username)
+    assert ctrl._sync_in_progress is bool(username)
 
 
 def test_init(controller):
@@ -109,6 +131,7 @@ def test_update_pagination_buttons(
 def test_cold_start(controller, mock_app):
     """When DB count is 0: _is_cold_start=True, returns empty list, title shows 'loading...'."""
     mock_app.client.observations.count_db.return_value = 0
+    controller.start_background_sync()
 
     result = controller._get_db_page(page=1, generation=controller._cache_generation)
 
@@ -144,7 +167,7 @@ def test_warm_start(controller, mock_app):
 def test_on_sync_page_received(controller, mock_app):
     controller.loaded_pages = 0
 
-    controller.on_sync_page_received([_make_obs(id=i) for i in range(10)])
+    controller.on_sync_page_received(SyncPage([_make_obs(id=i) for i in range(10)], 10))
 
     assert controller.loaded_pages == 1
 
@@ -154,7 +177,7 @@ def test_on_sync_page_received__persists_resume_id(controller, mock_app):
     controller.loaded_pages = 0
     observations = [_make_obs(id=5), _make_obs(id=20), _make_obs(id=12)]
 
-    controller.on_sync_page_received(observations)
+    controller.on_sync_page_received(SyncPage(observations, len(observations)))
 
     assert mock_app.state.sync_resume_id == 20
     mock_app.state.write.assert_called()
@@ -166,7 +189,7 @@ def test_on_sync_page_received__cold_start_trigger(controller, mock_app):
     controller.loaded_pages = 0
     mock_app._futures.clear()
 
-    controller.on_sync_page_received([_make_obs(id=i) for i in range(10)])
+    controller.on_sync_page_received(SyncPage([_make_obs(id=i) for i in range(10)], 10))
 
     assert controller.loaded_pages == 1
     assert len(mock_app._futures) >= 1
@@ -447,11 +470,10 @@ def test_start_precache_thumbnails__skips_when_no_urls(controller, mock_app):
 def test_on_sync_page_received__precache_setting(controller, mock_app, enabled, should_schedule):
     """on_sync_page_received schedules per-page precache only when setting is enabled."""
     mock_app.settings.precache_thumbnails = enabled
-    controller.loaded_pages = 1  # Not the first sync page, so no DB reload is needed
     mock_app.threadpool.schedule_paginator.reset_mock()
     observations = [_make_obs(id=i) for i in range(3)]
 
-    controller.on_sync_page_received(observations)
+    controller.on_sync_page_received(SyncPage(observations, len(observations)))
 
     precache_calls = [
         c
@@ -608,7 +630,7 @@ def test_cold_start__first_sync_page_bypasses_empty_read(controller, mock_app, p
         controller.on_db_page_loaded(_page_result(1, pre_sync_read['generation'], n_obs=0))
         assert controller._is_cold_start is True
 
-    controller.on_sync_page_received([_make_obs(id=i) for i in range(3)])
+    controller.on_sync_page_received(SyncPage([_make_obs(id=i) for i in range(3)], 3))
     reads = _db_reads(controller, mock_app)
     assert len(reads) == 2
     fresh_read = reads[-1]
@@ -622,11 +644,82 @@ def test_cold_start__first_sync_page_bypasses_empty_read(controller, mock_app, p
     assert controller._is_cold_start is False
 
 
+def test_sync_navigation_uses_saved_count(
+    controller: ObservationController, mock_app: MagicMock
+) -> None:
+    """The welcome dialog knows the API total before most observations are available."""
+    controller.total_results = 1200
+    controller.start_background_sync()
+    client = mock_app.client.observations
+    client.search_user_paginated.return_value = [[_make_obs(id=i)] for i in (1, 2, 3)]
+    client.count_db.side_effect = [200, 200, 400]
+    pages = controller._sync_observations()
+    controller.on_sync_page_received(next(pages))
+    controller.on_db_page_loaded(_page_result(1, controller._cache_generation, 50, 200))
+    assert controller.total_pages == 24
+    for page in range(2, 5):
+        controller.next_page()
+        controller.on_db_page_loaded(_page_result(page, controller._cache_generation, 50, 200))
+
+    # Updating existing observations doesn't unlock another display page.
+    controller.on_sync_page_received(next(pages))
+    assert not controller.next_button.isEnabled()
+    controller.next_page()
+    assert controller.page == 4
+    controller.on_sync_page_received(next(pages))
+    assert controller.next_button.isEnabled()
+    controller.next_page()
+    assert controller.page == 5
+    assert controller.loaded_pages == 8
+
+
+@pytest.mark.parametrize('read_finished', [True, False])
+def test_sync_refills_partial_page(
+    controller: ObservationController, mock_app: MagicMock, read_finished: bool
+) -> None:
+    """A partial last page is replaced even if its old DB read completes late."""
+    controller.start_background_sync()
+    controller.on_db_page_loaded(_page_result(1, controller._cache_generation, 50, 51))
+    controller.next_page()
+    old = _page_result(2, controller._cache_generation, 1, 51)
+    if read_finished:
+        controller.on_db_page_loaded(old)
+    mock_app.threadpool.schedule.reset_mock()
+    controller.on_sync_page_received(SyncPage([_make_obs(id=999)], 52))
+    (read,) = _db_reads(controller, mock_app)
+    assert read['page'] == 2
+    controller.on_db_page_loaded(_page_result(2, read['generation'], 2, 52))
+    if not read_finished:
+        controller.on_db_page_loaded(old)
+    assert _displayed_ids(controller) == [200, 201]
+
+
 def _start_sync(controller, mock_app):
     """Start a sync and return its signals, which are emitted in worker order by the test"""
     mock_app._futures.clear()
     controller.start_background_sync()
     return mock_app._futures[-1]
+
+
+@pytest.mark.parametrize('n_obs', [0, 3], ids=['empty_db', 'cached_observations'])
+def test_sync__failure_before_db_read(
+    controller: ObservationController, mock_app: MagicMock, n_obs: int
+) -> None:
+    """An offline startup still displays cached observations and keeps the sync error."""
+    on_message = MagicMock()
+    controller.on_message.connect(on_message)
+    controller.load_observations_from_db()
+    read = mock_app._futures[-1]
+    sync = _start_sync(controller, mock_app)
+    sync.on_error.emit(RuntimeError('offline'))
+    sync.on_finished.emit()
+
+    read.on_result.emit(_page_result(1, read.kwargs['generation'], n_obs=n_obs))
+
+    assert _displayed_ids(controller) == [100 + i for i in range(n_obs)]
+    assert 'loading...' not in controller.user_obs_group_box.box.title()
+    on_message.assert_called_with('Observation sync failed: offline')
+    mock_app.state.set_obs_checkpoint.assert_not_called()
 
 
 @pytest.mark.parametrize('warm_cache', [True, False], ids=['warm_cache', 'cache_miss'])
@@ -638,7 +731,7 @@ def test_sync__success_signal_sequence(controller, mock_app, warm_cache):
         controller.on_db_page_loaded(_page_result(1, controller._cache_generation))
     mock_app.state.sync_resume_id = None
     signals = _start_sync(controller, mock_app)
-    signals.on_result.emit([_make_obs(id=999)])
+    signals.on_result.emit(SyncPage([_make_obs(id=999)], 151))
     assert mock_app.state.sync_resume_id == 999
     mock_app.threadpool.schedule.reset_mock()
     on_sync_finished = MagicMock()
@@ -663,7 +756,7 @@ def test_sync__success_signal_sequence(controller, mock_app, warm_cache):
 def test_sync__error_or_cancelled(controller, mock_app, error):
     """A failed or cancelled sync keeps the resume ID and checkpoint, and doesn't reload"""
     signals = _start_sync(controller, mock_app)
-    signals.on_result.emit([_make_obs(id=999)])
+    signals.on_result.emit(SyncPage([_make_obs(id=999)], 151))
     mock_app.threadpool.schedule.reset_mock()
     on_sync_finished = MagicMock()
     controller.on_sync_finished.connect(on_sync_finished)
@@ -683,17 +776,32 @@ def test_sync__error_or_cancelled(controller, mock_app, error):
         on_message.assert_any_call('Observation sync failed: network down')
 
 
+@pytest.mark.parametrize('error', [True, False], ids=['error', 'cancelled'])
+def test_sync__error_or_cancelled__keeps_pending_read(warm_controller, mock_app, error):
+    """A DB read that's still in progress when a sync fails or is cancelled is still displayed,
+    since nothing else will reload the page
+    """
+    controller = warm_controller
+    signals = _start_sync(controller, mock_app)
+    signals.on_result.emit(SyncPage([_make_obs(id=999)], 151))
+    mock_app.threadpool.schedule.reset_mock()
+    controller.next_page()
+    pending_read = _db_reads(controller, mock_app)[-1]
+
+    if error:
+        signals.on_error.emit(RuntimeError('network down'))
+    signals.on_finished.emit()
+    controller.on_db_page_loaded(_page_result(2, pending_read['generation']))
+
+    assert _displayed_ids(controller) == [200, 201, 202]
+    assert controller.page_label.text() == 'Page 2 / 3'
+
+
 # --- Stale observation lookups ---
 
 
-def _lookup_signals(mock_app) -> list:
-    return [
-        signals
-        for c, signals in zip(
-            mock_app.threadpool.schedule.call_args_list, mock_app._futures, strict=False
-        )
-        if c.kwargs.get('priority') == Priority.HIGH
-    ]
+def _lookup_signals(mock_app: MagicMock) -> list[ScheduledTask]:
+    return [task for task in mock_app._futures if task.priority == Priority.HIGH]
 
 
 def test_display_observation_by_id__out_of_order(controller, mock_app):

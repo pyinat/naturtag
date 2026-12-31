@@ -2,9 +2,7 @@
 Includes plain images, cards, scrollable lists, and fullscreen image views.
 """
 
-import itertools
 from collections import OrderedDict
-from dataclasses import dataclass
 from logging import getLogger
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional, TypeAlias, Union
@@ -34,11 +32,11 @@ from naturtag.constants import (
     Priority,
 )
 from naturtag.storage.remote_images import resolve_url
-from naturtag.utils import generate_preview, is_raw_path, read_qimage
 from naturtag.utils.tasks import RequestTracker, task_group
+from naturtag.utils.thumbnails import FrameKey, load_local_frame
 from naturtag.widgets import StylableWidget, VerticalLayout
 from naturtag.widgets.layouts import GridLayout, HorizontalLayout
-from naturtag.widgets.style import fa_icon, fa_pixmap
+from naturtag.widgets.style import PLACEHOLDER_COLOR, fa_icon, fa_pixmap
 
 if TYPE_CHECKING:
     from naturtag.app.threadpool import WorkerSignals
@@ -65,11 +63,6 @@ class ClickableMixin(MIXIN_BASE):
         super().mouseReleaseEvent(event)
 
 
-#: Request IDs for image labels, so late results for superseded requests can be ignored
-_pixmap_requests = itertools.count(1)
-PIXMAP_REQUEST_PROPERTY = 'pixmap_request'
-
-
 def fetch_image_async(
     on_image: Callable[[QImage], None],
     priority: Priority = Priority.NORMAL,
@@ -91,13 +84,6 @@ def fetch_image_async(
         on_error=on_error,
         **kwargs,
     )
-
-
-def _new_pixmap_request(pixmap_label: QLabel) -> int:
-    """Start a new image request for a label, superseding any previous ones"""
-    request_id = next(_pixmap_requests)
-    pixmap_label.setProperty(PIXMAP_REQUEST_PROPERTY, request_id)
-    return request_id
 
 
 def _pixmap_cache_key(
@@ -147,24 +133,26 @@ def set_pixmap_async(
     Returns:
         Signals for the scheduled work, or ``None`` if the image was already cached
     """
-    request_id = _new_pixmap_request(pixmap_label)
+    requests = pixmap_label.property('pixmap_requests')
+    if requests is None:
+        requests = RequestTracker(pixmap_label)
+        pixmap_label.setProperty('pixmap_requests', requests)
+    request_id = requests.new()
     if (cached := get_cached_pixmap(**kwargs)) is not None:
         pixmap_label.setPixmap(cached)
         return None
 
-    def is_current() -> bool:
-        return (
-            isValid(pixmap_label) and pixmap_label.property(PIXMAP_REQUEST_PROPERTY) == request_id
-        )
+    # The label's associated taxon or observation has already changed.
+    pixmap_label.clear()
 
     def on_image(image: QImage):
         pixmap = QPixmap.fromImage(image)
         _cache_pixmap(pixmap, **kwargs)
-        if is_current():
+        if requests.is_current(request_id):
             pixmap_label.setPixmap(pixmap)
 
     def on_error(exc: Exception):
-        if is_current():
+        if requests.is_current(request_id):
             logger.debug(f'Failed to load image: {exc}')
 
     return fetch_image_async(on_image, priority=priority, group=group, on_error=on_error, **kwargs)
@@ -298,6 +286,13 @@ def rounded_pixmap(pixmap: QPixmap, radius: float) -> QPixmap:
     painter.drawPixmap(0, 0, pixmap)
     painter.end()
     return result
+
+
+def fill_rounded(painter: QPainter, rect: QRectF, color: QColor, radius: float):
+    """Fill a rectangle with rounded corners"""
+    path = QPainterPath()
+    path.addRoundedRect(rect, radius, radius)
+    painter.fillPath(path, color)
 
 
 class PixmapLabel(ClickableMixin, QLabel):
@@ -489,55 +484,6 @@ class FullscreenPhoto(NavButtonsMixin, PixmapLabel):
     """A fullscreen photo widget with nav buttons"""
 
 
-def load_local_image(path: Path, max_size: Optional[Dimensions] = None) -> QImage:
-    """Decode a local image file for display (thread-safe). RAW files use their embedded preview.
-
-    Args:
-        path: Image file path
-        max_size: Fit the image within these dimensions, without enlarging smaller images
-
-    Raises:
-        Exception: If the image can't be decoded
-    """
-    if is_raw_path(path):
-        return generate_preview(path, max_size)
-    return read_qimage(path, max_size)
-
-
-@dataclass(frozen=True)
-class FrameKey:
-    """Identifies a decoded fullscreen image: a version of an image file, at a target size in
-    physical pixels
-    """
-
-    path: Path
-    mtime_ns: int
-    file_size: int
-    target_size: Dimensions
-
-
-def load_local_frame(
-    path: Path, target_size: Dimensions, cached: frozenset[FrameKey] = frozenset()
-) -> tuple[FrameKey, Optional[QImage]]:
-    """Get the current version of an image file, and decode it to fit within the target size
-    (thread-safe).
-
-    Args:
-        path: Image file path
-        target_size: Maximum image size, in physical pixels
-        cached: Frames that are already decoded. If the current version is one of these, it's not
-            decoded again.
-
-    Returns:
-        The frame key, and the decoded image (or ``None`` if it's already cached)
-    """
-    stat = path.stat()
-    key = FrameKey(path, stat.st_mtime_ns, stat.st_size, target_size)
-    if key in cached:
-        return key, None
-    return key, load_local_image(path, target_size)
-
-
 class ImageWindow(StylableWidget):
     """Display local images in fullscreen as a separate window
 
@@ -613,7 +559,7 @@ class ImageWindow(StylableWidget):
         request_id = self.new_request()
         target_size, dpr = self.target_size()
         self._load_frame(path, target_size, dpr, request_id)
-        self._preload_neighbors(target_size, dpr)
+        self._preload_neighbors(target_size, dpr, request_id)
 
     def target_size(self) -> tuple[Dimensions, float]:
         """Get the size to decode fullscreen images at (in physical pixels), and the screen's
@@ -629,31 +575,26 @@ class ImageWindow(StylableWidget):
         path: Path,
         target_size: Dimensions,
         dpr: float,
-        request_id: Optional[int] = None,
+        request_id: int,
+        *,
+        display: bool = True,
         cached: Optional[frozenset[FrameKey]] = None,
-    ):
-        """Load an image in a separate thread. If it's for the current request, display it;
-        otherwise (``request_id=None``), just preload it into the frame cache.
-        """
+    ) -> None:
+        """Decode a frame for the current request, optionally displaying it after caching."""
         from naturtag.controllers import get_app
 
-        display = request_id is not None
-
-        def should_display() -> bool:
-            return display and self.is_current(request_id)  # type: ignore[arg-type]
-
         def on_frame(result: tuple[FrameKey, Optional[QImage]]):
-            if not isValid(self):
+            if not self.is_current(request_id):
                 return
             key, image = result
             if image is None and key not in self._frames:
                 # Removed from the cache since this was requested; decode it again
-                if should_display():
+                if display:
                     self._load_frame(path, target_size, dpr, request_id, cached=frozenset())
                 return
 
             pixmap = self._get_frame(key, image, dpr)
-            if not should_display():
+            if not display:
                 return
             if pixmap.isNull():
                 self.show_error(path, str(path))
@@ -661,7 +602,7 @@ class ImageWindow(StylableWidget):
                 self.show_image(pixmap, path, str(path))
 
         def on_error(exc: Exception):
-            if should_display():
+            if display and self.is_current(request_id):
                 logger.warning(f'Failed to load image: {path}: {exc}')
                 self.show_error(path, str(path))
 
@@ -690,7 +631,7 @@ class ImageWindow(StylableWidget):
             self._add_frame(key, pixmap)
         return pixmap
 
-    def _preload_neighbors(self, target_size: Dimensions, dpr: float):
+    def _preload_neighbors(self, target_size: Dimensions, dpr: float, request_id: int) -> None:
         """Preload the next and previous images, if they're different from the selected one"""
         if len(self.image_paths) < 2:
             return
@@ -699,7 +640,7 @@ class ImageWindow(StylableWidget):
         )
         for path in neighbors:
             if path != self.selected_path:
-                self._load_frame(path, target_size, dpr)
+                self._load_frame(path, target_size, dpr, request_id, display=False)
 
     def _add_frame(self, key: FrameKey, pixmap: QPixmap):
         """Add a decoded image to the frame cache, replacing any other versions or sizes of the
@@ -745,7 +686,7 @@ class ImageWindow(StylableWidget):
     def _make_placeholder(size: QSize, icon_str: Optional[str] = 'ph.camera-slash') -> QPixmap:
         """Create a placeholder pixmap for images that are loading or can't be loaded"""
         pixmap = QPixmap(size)
-        pixmap.fill(QColor(60, 60, 60))
+        pixmap.fill(PLACEHOLDER_COLOR)
         if not icon_str:
             return pixmap
 

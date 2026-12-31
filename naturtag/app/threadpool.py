@@ -140,15 +140,7 @@ class ThreadPool(QThreadPool):
 
         worker = PaginatedWorker(callback, **kwargs)
         return self._start_worker(
-            worker,
-            priority,
-            total_results,
-            group,
-            background,
-            on_result=on_result,
-            on_error=on_error,
-            on_complete=on_complete,
-            on_finished=on_finished,
+            worker, priority, total_results, group, background, track_progress=True, **handlers
         )
 
     def _start_worker(
@@ -360,7 +352,6 @@ class BaseWorker(QRunnable):
                 warnings.simplefilter('ignore', RuntimeWarning)
                 for signal in (
                     signals.on_error,
-                    signals.on_result_total,
                     signals.on_result,
                     signals.on_progress,
                     signals.on_complete,
@@ -390,7 +381,6 @@ class Worker(BaseWorker):
             logger.warning('Worker error:', exc_info=True)
             if isValid(signals):
                 signals.on_error.emit(e)
-                signals.on_progress.emit(1)
         else:
             self.succeeded = True
             if isValid(signals):
@@ -422,11 +412,8 @@ class PaginatedWorker(BaseWorker):
             self.succeeded = True
             if isValid(signals):
                 signals.on_complete.emit()
-        # Always consume the reserved progress slot. If pages were yielded, their advances may
-        # already have used the job's reservation, so this extra '1' is ignored.
         finally:
             if isValid(signals):
-                signals.on_progress.emit(1)
                 signals.on_finished.emit()
 
 
@@ -544,7 +531,6 @@ class WorkerSignals(QObject):
     """Signals used by a worker thread (can't be set directly on a QRunnable)"""
 
     on_error = Signal(Exception)  #: Return exception info on error
-    on_result_total = Signal(int)  #: Return total results
     on_result = Signal(object)  #: Return result on completion
     on_progress = Signal(int)  #: Increment progress bar
     on_complete = Signal()  #: Emitted when the worker has finished successfully
@@ -594,9 +580,8 @@ class ProgressBar(QProgressBar):
 
     def schedule_reset(self):
         """After a delay, if no new tasks have been added, reset and hide the progress bar"""
-        if self.value() > 0:
-            self.reset_timer.start(2000)
-            self.fadeout()
+        self.reset_timer.start(2000)
+        self.fadeout()
 
     def reset(self):
         if not isValid(self):

@@ -8,23 +8,7 @@ from PySide6.QtGui import QImage, QPixmap
 from naturtag.constants import Priority
 from naturtag.widgets.item_views import DetailRowsRole, IdRole, ObjectRole, SubtitleRole
 from naturtag.widgets.taxon_images import TaxonImageWindow, TaxonList, TaxonPhoto
-
-THUMB_URL = 'https://static.inaturalist.org/photos/10/square.jpg'
-
-
-def _make_taxon(**kwargs) -> Taxon:
-    """Build a minimal Taxon with sensible defaults, overridable via kwargs"""
-    defaults = {
-        'id': 200,
-        'name': 'Danaus plexippus',
-        'rank': 'species',
-        'preferred_common_name': 'Monarch Butterfly',
-        'observations_count': 50000,
-        'complete_species_count': None,
-        'default_photo': Photo(id=10, url=THUMB_URL),
-    }
-    defaults.update(kwargs)
-    return Taxon(**defaults)
+from test.conftest import _make_taxon, _qimage
 
 
 @pytest.fixture
@@ -127,12 +111,6 @@ def _photo(photo_id: int) -> Photo:
     )
 
 
-def _qimage(width: int, height: int) -> QImage:
-    image = QImage(width, height, QImage.Format_RGB32)
-    image.fill(0)
-    return image
-
-
 @pytest.fixture
 def window_taxon():
     photos = [_photo(1), _photo(2), _photo(3)]
@@ -167,19 +145,18 @@ def test_taxon_window__first_open(taxon_window, window_taxon, mock_app):
     old_pixmap = QPixmap(30, 20)
     taxon_window.show_image(old_pixmap, Photo(id=99), 'old caption')
 
-    _open(taxon_window, window_taxon, mock_app, idx=1)
+    preview, original = _open(taxon_window, window_taxon, mock_app, idx=1)
 
     assert taxon_window.image.description is None
     assert taxon_window.displayed_item is None
     assert taxon_window.image._pixmap is not old_pixmap
-    preview_call, original_call = mock_app.threadpool.schedule.call_args_list[-2:]
-    assert preview_call.args[0] is mock_app.img_fetcher.get_cached_qimage
-    assert preview_call.kwargs['photo'] is window_taxon.taxon_photos[1]
-    assert original_call.args[0] is mock_app.img_fetcher.get_qimage
-    assert original_call.kwargs['size'] == 'original'
-    for call in (preview_call, original_call):
-        assert call.kwargs['priority'] == Priority.HIGH
-        assert call.kwargs['group'] == taxon_window.group
+    assert preview.callback is mock_app.img_fetcher.get_cached_qimage
+    assert preview.kwargs['photo'] is window_taxon.taxon_photos[1]
+    assert original.callback is mock_app.img_fetcher.get_qimage
+    assert original.kwargs['size'] == 'original'
+    for task in (preview, original):
+        assert task.priority == Priority.HIGH
+        assert task.group == taxon_window.group
 
 
 # Each case: a sequence of (request, outcome), and the expected size of the displayed image

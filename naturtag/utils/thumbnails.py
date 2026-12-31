@@ -5,6 +5,7 @@ from logging import getLogger
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
+from attr import frozen
 from PIL import Image
 from PIL.ImageOps import exif_transpose, flip
 
@@ -104,6 +105,55 @@ def read_qimage(path: PathOrStr, max_size: Optional[Dimensions] = None) -> 'QIma
     if image.isNull():
         logger.warning(f'Failed to read image {path}: {reader.errorString()}')
     return image
+
+
+def load_local_image(path: Path, max_size: Optional[Dimensions] = None) -> 'QImage':
+    """Decode a local image file for display (thread-safe). RAW files use their embedded preview.
+
+    Args:
+        path: Image file path
+        max_size: Fit the image within these dimensions, without enlarging smaller images
+
+    Raises:
+        Exception: If the image can't be decoded
+    """
+    if is_raw_path(path):
+        return generate_preview(path, max_size)
+    return read_qimage(path, max_size)
+
+
+@frozen
+class FrameKey:
+    """Identifies a decoded fullscreen image: a version of an image file, at a target size in
+    physical pixels
+    """
+
+    path: Path
+    mtime_ns: int
+    file_size: int
+    target_size: Dimensions
+
+
+def load_local_frame(
+    path: Path, target_size: Dimensions, cached: frozenset[FrameKey] = frozenset()
+) -> tuple[FrameKey, Optional['QImage']]:
+    """Get the current version of an image file, and decode it to fit within the target size
+    (thread-safe).
+
+    Args:
+        path: Image file path
+        target_size: Maximum image size, in physical pixels
+        cached: Frames that are already decoded. If the current version is one of these, it's not
+            decoded again.
+
+    Returns:
+        The frame key, and the decoded image (or ``None`` if it's already cached)
+    """
+    stat = path.stat()
+    key = FrameKey(path, stat.st_mtime_ns, stat.st_size, target_size)
+    if key in cached:
+        return key, None
+    return key, load_local_image(path, target_size)
 
 
 def _get_orientated_image(

@@ -4,7 +4,6 @@ from typing import Optional
 from pyinaturalist import Taxon, TaxonCount, TaxonCounts
 from PySide6.QtCore import QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import QTabWidget, QWidget
-from shiboken6 import isValid
 
 from naturtag.constants import MAX_DISPLAY_OBSERVED, Priority
 from naturtag.controllers import (
@@ -82,19 +81,14 @@ class TaxonController(BaseController):
         # Supersede any pending lookups, even if this taxon is already selected. Results are
         # matched by request rather than by ID, since the API may return a different ID (for
         # merged or synonym taxa).
-        request_id = self._taxon_requests.new()
+        on_result = self._taxon_requests.bind(self._apply_taxon)
         if self.selected_taxon and self.selected_taxon.id == taxon_id:
             return
-
-        def on_result(taxon: Taxon):
-            if self._taxon_requests.is_current(request_id):
-                self._apply_taxon(taxon)
 
         # Fetch taxon record
         self.info(f'Loading taxon {taxon_id}')
         client = self.app.client
-        if self.tabs._init_complete:
-            self.app.threadpool.cancel(group='taxonomy')
+        self.app.threadpool.cancel(group='taxonomy')
         self.app.threadpool.schedule(
             lambda: client.taxa(taxon_id, locale=self.app.settings.locale),
             priority=Priority.HIGH,
@@ -139,8 +133,6 @@ class TaxonTabs(QTabWidget):
         self.setMinimumWidth(240)
         self.setMaximumWidth(510)
         self.user_taxa = user_taxa
-        self._init_complete = False
-        self._init_pending: set[str] = set()
 
         self.results = self.add_tab(
             TaxonList(user_taxa),
@@ -184,8 +176,6 @@ class TaxonTabs(QTabWidget):
         app = get_app()
         client = app.client
         display_ids = self.user_taxa.display_ids
-        self._init_complete = False
-        self._init_pending = {'recent', 'observed'}
 
         def get_recent_taxa():
             logger.info(f'Loading {len(display_ids)} user taxa')
@@ -196,25 +186,13 @@ class TaxonTabs(QTabWidget):
         app.threadpool.schedule(
             get_recent_taxa,
             priority=Priority.LOW,
-            group='taxonomy',
             on_result=self.display_recent,
-            on_finished=lambda: self._on_init_task_finished('recent') if isValid(self) else None,
         )
         app.threadpool.schedule(
             self.get_user_observed_taxa,
             priority=Priority.LOW,
-            group='taxonomy',
             on_result=self.display_observed,
-            on_finished=lambda: self._on_init_task_finished('observed') if isValid(self) else None,
         )
-
-    @Slot(str)
-    def _on_init_task_finished(self, task_name: str):
-        """Mark initial user taxa load complete after all startup tasks finish."""
-        if task_name in self._init_pending:
-            self._init_pending.discard(task_name)
-        if not self._init_pending:
-            self._init_complete = True
 
     def get_user_observed_taxa(self) -> TaxonCounts:
         """Get counts of taxa observed by the user, ordered by number of observations descending"""

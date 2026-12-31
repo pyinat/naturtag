@@ -11,21 +11,19 @@ from PySide6.QtGui import QColor, QIcon, QImage, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from naturtag.constants import Priority
+from naturtag.utils.thumbnails import FrameKey, load_local_frame
 from naturtag.widgets.images import (
     FAIcon,
-    FrameKey,
     ImageWindow,
     PixmapLabel,
     SwappableIcon,
     format_int,
     get_cached_pixmap,
-    load_local_frame,
-    load_local_image,
     rounded_pixmap,
     set_pixmap_async,
 )
 from naturtag.widgets.style import fa_pixmap, set_theme
-from test.conftest import SAMPLE_DATA_DIR, _make_rotated_jpeg
+from test.conftest import SAMPLE_DATA_DIR, ScheduledTask, _make_rotated_jpeg, _qimage
 
 
 @pytest.fixture
@@ -195,34 +193,22 @@ def test_pixmap_label__on_click(pixmap_label, qtbot, button, expect_called):
 # --- ImageWindow ---
 
 
-def _qimage(width: int, height: int) -> QImage:
-    image = QImage(width, height, QImage.Format_RGB32)
-    image.fill(0)
-    return image
+def _current_request(mock_app: QApplication) -> ScheduledTask:
+    """Get the most recent foreground image request."""
+    return next(task for task in reversed(mock_app._futures) if task.priority == Priority.HIGH)
 
 
-def _current_request(mock_app) -> tuple:
-    """Get the call and signals for the most recent image request to be displayed (rather than
-    preloaded)
-    """
-    calls = mock_app.threadpool.schedule.call_args_list
-    idx = max(i for i, c in enumerate(calls) if c.kwargs['priority'] == Priority.HIGH)
-    return calls[idx], mock_app._futures[idx]
+def _run_decode(mock_app: QApplication) -> None:
+    """Run the current local image decode and deliver its result."""
+    task = _current_request(mock_app)
+    task.on_result.emit(task.run())
 
 
-def _run_decode(mock_app):
-    """Run the current local image decode, like a worker would, and deliver its result"""
-    call, signals = _current_request(mock_app)
-    kwargs = {k: call.kwargs[k] for k in ('path', 'target_size', 'cached')}
-    signals.on_result.emit(call.args[0](**kwargs))
-
-
-def _complete(window, mock_app, image: QImage, signals=None):
-    """Deliver a decoded image for the current request (or other given request signals)"""
-    call, current = _current_request(mock_app)
-    signals = signals or current
-    path = call.kwargs['path'] if signals is current else Path('other')
-    signals.on_result.emit((FrameKey(path, 0, 0, window.target_size()[0]), image))
+def _complete(window: ImageWindow, mock_app: QApplication, image: QImage) -> None:
+    """Deliver a decoded image for the current request."""
+    task = _current_request(mock_app)
+    key = FrameKey(task.kwargs['path'], 0, 0, window.target_size()[0])
+    task.on_result.emit((key, image))
 
 
 def test_image_window__display_image_fullscreen__exif_orientation(image_window, mock_app, tmp_path):
@@ -261,11 +247,10 @@ def test_image_window__display_image_fullscreen__first_open_shows_placeholder(
     assert image_window.displayed_item is None
     assert image_window.image._pixmap is not old_pixmap
     assert not image_window.image._pixmap.isNull()
-    assert len(mock_app._futures) == 1
-    call = mock_app.threadpool.schedule.call_args
-    assert call.args[0] is load_local_frame
-    assert call.kwargs['priority'] == Priority.HIGH
-    assert call.kwargs['group'] == image_window.group
+    (task,) = mock_app._futures
+    assert task.callback is load_local_frame
+    assert task.priority == Priority.HIGH
+    assert task.group == image_window.group
 
 
 def test_image_window__raw_applies_result_on_completion(image_window, mock_app):
@@ -288,7 +273,7 @@ def test_image_window__decode_failure_shows_error_placeholder(image_window, mock
     if failure == 'null':
         _complete(image_window, mock_app, QImage())
     else:
-        _current_request(mock_app)[1].on_error.emit(OSError('unreadable'))
+        _current_request(mock_app).on_error.emit(OSError('unreadable'))
 
     assert image_window.image._pixmap is not loading_placeholder
     assert not image_window.image._pixmap.isNull()
@@ -305,7 +290,7 @@ def test_image_window__navigation_keeps_previous_until_ready(image_window, mock_
     _complete(image_window, mock_app, _qimage(10, 10))
 
     image_window.select_next_image()
-    _, future_2 = _current_request(mock_app)
+    future_2 = _current_request(mock_app)
     image_window.select_next_image()
     assert image_window.selected_path == path_3
     assert image_window.displayed_item == path_1
@@ -331,7 +316,7 @@ def test_image_window__stale_result_after_close_and_reopen(image_window, mock_ap
     """
     path = Path('1.jpg')
     image_window.display_image_fullscreen(path, [path])
-    _, stale_future = _current_request(mock_app)
+    stale_future = _current_request(mock_app)
 
     image_window.close()
     mock_app.threadpool.cancel.assert_called_with(image_window.group)
@@ -341,6 +326,7 @@ def test_image_window__stale_result_after_close_and_reopen(image_window, mock_ap
     )
 
     assert image_window.displayed_item is None
+    assert not image_window._frames
 
     _complete(image_window, mock_app, _qimage(40, 20))
     assert image_window.image._pixmap.size() == QSize(40, 20)
@@ -372,20 +358,6 @@ def test_image_window__remove_image(image_window, mock_app):
     assert image_window.selected_path == path_3
 
 
-@pytest.mark.parametrize('raw', [False, True])
-def test_load_local_image(raw, tmp_path):
-    if raw:
-        path = SAMPLE_DATA_DIR / 'IMG20210310_120958.ORF'
-    else:
-        path = tmp_path / 'test.png'
-        Image.new('RGB', (30, 20)).save(path)
-
-    image = load_local_image(path)
-
-    assert isinstance(image, QImage)
-    assert not image.isNull()
-
-
 # --- Async image requests ---
 
 
@@ -401,6 +373,19 @@ def test_set_pixmap_async__superseded_request(pixmap_label, mock_app):
     first.on_result.emit(QImage(30, 30, QImage.Format_RGB32))
 
     assert pixmap_label._pixmap.size() == QSize(20, 10)
+
+
+@pytest.mark.real_pixmap
+def test_set_pixmap_async__failed_replacement(
+    pixmap_label: PixmapLabel, sample_pixmap: QPixmap, mock_app: QApplication
+) -> None:
+    """A failed request must not leave the previous selection's image on screen."""
+    pixmap_label.setPixmap(sample_pixmap)
+    signals = set_pixmap_async(pixmap_label, url='https://example.com/new.jpg')
+    assert signals is not None
+    assert pixmap_label.pixmap().isNull()
+    signals.on_error.emit(OSError('offline'))
+    assert pixmap_label.pixmap().isNull()
 
 
 @pytest.mark.real_pixmap
@@ -595,12 +580,10 @@ def _write_image(path: Path, size: tuple[int, int] = (40, 30)) -> Path:
     return path
 
 
-def _run_all_decodes(mock_app, start: int = 0):
-    """Run all scheduled frame decodes from the given index, like workers would"""
-    calls = mock_app.threadpool.schedule.call_args_list
-    for call, signals in list(zip(calls, mock_app._futures, strict=False))[start:]:
-        kwargs = {k: call.kwargs[k] for k in ('path', 'target_size', 'cached')}
-        signals.on_result.emit(call.args[0](**kwargs))
+def _run_all_decodes(mock_app: QApplication) -> None:
+    """Deliver all pending decodes, including preloads."""
+    for task in mock_app._futures.copy():
+        task.on_result.emit(task.run())
 
 
 def test_image_window__preloads_neighbors(image_window, mock_app, tmp_path):
@@ -610,9 +593,9 @@ def test_image_window__preloads_neighbors(image_window, mock_app, tmp_path):
     paths = [_write_image(tmp_path / f'{i}.jpg') for i in range(4)]
     image_window.display_image_fullscreen(paths[0], paths)
 
-    calls = mock_app.threadpool.schedule.call_args_list
-    assert [c.kwargs['path'] for c in calls] == [paths[0], paths[1], paths[3]]
-    assert [c.kwargs['priority'] for c in calls] == [
+    tasks = mock_app._futures
+    assert [task.kwargs['path'] for task in tasks] == [paths[0], paths[1], paths[3]]
+    assert [task.priority for task in tasks] == [
         Priority.HIGH,
         Priority.LOW,
         Priority.LOW,
@@ -620,7 +603,7 @@ def test_image_window__preloads_neighbors(image_window, mock_app, tmp_path):
     _run_all_decodes(mock_app)
     assert len(image_window._frames) == 3
 
-    with patch('naturtag.widgets.images.load_local_image') as mock_load:
+    with patch('naturtag.utils.thumbnails.load_local_image') as mock_load:
         image_window.select_next_image()
         _run_decode(mock_app)
     mock_load.assert_not_called()
@@ -697,4 +680,7 @@ def test_image_window__close_cancels_preloads(image_window, mock_app, tmp_path):
     image_window.close()
 
     mock_app.threadpool.cancel.assert_called_once_with(image_window.group)
-    assert len(image_window._frames) == 0
+    assert not image_window._frames
+    _run_all_decodes(mock_app)
+    assert not image_window._frames
+    assert image_window.displayed_item is None

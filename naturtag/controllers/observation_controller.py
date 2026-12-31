@@ -23,6 +23,17 @@ logger = getLogger(__name__)
 
 
 @define
+class SyncPage:
+    """An API page and the local observation count after saving it."""
+
+    observations: list[Observation]
+    local_count: int
+
+    def __len__(self) -> int:
+        return len(self.observations)
+
+
+@define
 class DbPageResult:
     """Container to pass results from a worker thread to UI thread"""
 
@@ -52,6 +63,7 @@ class ObservationController(BaseController):
 
         # Pagination
         self.page = 1
+        self._displayed_page: int | None = None
         self.total_pages = 0
         self.total_results = 0
         self.loaded_pages = 0
@@ -123,13 +135,9 @@ class ObservationController(BaseController):
     def display_observation_by_id(self, observation_id: int):
         """Display full observation details"""
         # Supersede any pending lookups, even if this observation is already displayed
-        request_id = self._observation_requests.new()
+        on_result = self._observation_requests.bind(self._apply_observation)
         if self.displayed_observation and self.displayed_observation.id == observation_id:
             return
-
-        def on_result(observation: Observation):
-            if self._observation_requests.is_current(request_id):
-                self._apply_observation(observation)
 
         logger.info(f'Loading observation {observation_id}')
         self.app.threadpool.schedule(
@@ -190,6 +198,7 @@ class ObservationController(BaseController):
             self.info('Refresh already in progress')
             return
         self.page = 1
+        self._displayed_page = None
         self.loaded_pages = 0
         self.loaded_obs = 0
         self._invalidate_page_cache()
@@ -218,7 +227,9 @@ class ObservationController(BaseController):
             logger.debug('Thumbnail pre-cache already in progress; skipping')
             return
         self._precache_in_progress = True
-        total = self.total_results or self.app.client.observations.count_db()
+        total = self.total_results or self.app.client.observations.count_db(
+            self.app.settings.username
+        )
         logger.info(f'Starting thumbnail pre-cache for {total} observations')
         self.app.threadpool.schedule_paginator(
             self._precache_thumbnails,
@@ -256,11 +267,11 @@ class ObservationController(BaseController):
     @Slot(list)
     def display_user_observations(self, observations: list[Observation]):
         """Display a page of observations"""
+        self._displayed_page = self.page
         self.user_observations.set_items(observations)
         self.update_pagination_buttons()
         if self.total_results:
             self.user_obs_group_box.set_title(f'My Observations ({self.total_results})')
-        self.info('')
 
     @Slot(object)
     def on_db_page_loaded(self, result: DbPageResult):
@@ -274,20 +285,14 @@ class ObservationController(BaseController):
         self._page_cache.move_to_end(result.page)
         if len(self._page_cache) > PAGE_CACHE_MAX:
             self._page_cache.popitem(last=False)
-        # Use the DB count only if it's higher than previous count; the DB count grows during
-        # download and must not overwrite the API-fetched total.
-        if result.total_results > self.total_results:
-            self.total_results = result.total_results
-        self.total_pages = (
-            math.ceil(self.total_results / DEFAULT_DISPLAY_PAGE_SIZE) if self.total_results else 0
-        )
+        self._update_page_counts(result.total_results)
 
         if result.is_empty:
             self._is_cold_start = True
-            self.user_obs_group_box.set_title('My Observations (loading...)')
+            title = 'My Observations (loading...)' if self._sync_in_progress else 'My Observations'
+            self.user_obs_group_box.set_title(title)
         else:
             self._is_cold_start = False
-            self.loaded_pages = self.total_pages
 
         # The user may have navigated to a different page in the meantime
         if result.page == self.page:
@@ -296,10 +301,11 @@ class ObservationController(BaseController):
             self.update_pagination_buttons()
 
     @Slot(object)
-    def on_sync_page_received(self, observations: list[Observation]):
+    def on_sync_page_received(self, result: SyncPage) -> None:
         """Called each time the background sync saves a page to the DB"""
-        self.loaded_pages += 1
-        logger.debug(f'Sync page {self.loaded_pages} received ({len(observations)} observations)')
+        observations = result.observations
+        logger.debug(f'Sync page received ({len(observations)} observations)')
+        self._update_page_counts(result.local_count)
         if observations:
             max_id = max(obs.id for obs in observations)
             self.app.state.sync_resume_id = max_id
@@ -310,12 +316,23 @@ class ObservationController(BaseController):
         if observations and self.app.settings.precache_thumbnails:
             self._start_precache_thumbnails(observations)
 
-        # On cold start, display page 1 once the first sync page arrives, bypassing any cached
-        # empty page and any DB read that's still in progress.
-        # Delay _update_db_counts() until after sync, since DB count is not yet accurate.
-        if self.loaded_pages == 1 and (self._is_cold_start or self.page not in self._page_cache):
+        # New observations can shift page boundaries. Discard cached and in-flight reads,
+        # but keep a full page on screen until navigation or the end of the sync.
+        if observations:
             self._invalidate_page_cache()
-            self.load_observations_from_db()
+            if (
+                self._displayed_page != self.page
+                or self.user_observations.model().rowCount() < DEFAULT_DISPLAY_PAGE_SIZE
+            ):
+                self.load_observations_from_db()
+
+    def _update_page_counts(self, local_count: int) -> None:
+        """Keep the API total during download and gate navigation on locally available pages."""
+        self.total_results = (
+            max(self.total_results, local_count) if self._sync_in_progress else local_count
+        )
+        self.total_pages = math.ceil(self.total_results / DEFAULT_DISPLAY_PAGE_SIZE)
+        self.loaded_pages = math.ceil(local_count / DEFAULT_DISPLAY_PAGE_SIZE)
 
     @Slot(Exception)
     def on_sync_error_received(self, exc: Exception):
@@ -340,16 +357,16 @@ class ObservationController(BaseController):
         Otherwise, keep the resume ID and checkpoint so the next sync can resume.
         """
         self._sync_in_progress = False
-        self._invalidate_page_cache()
         if not self._sync_succeeded:
+            # A partial sync can change cached pages, but pending reads have no replacement.
+            self._page_cache.clear()
             logger.info('Background observation sync stopped before completion')
             return
 
         logger.info('Background observation sync complete')
+        self._invalidate_page_cache()
         self.app.state.sync_resume_id = None
         self.app.state.set_obs_checkpoint()
-        self._update_db_counts()
-        self.update_pagination_buttons()
         self.load_observations_from_db()
         self.on_sync_finished.emit()
 
@@ -371,33 +388,30 @@ class ObservationController(BaseController):
     # TODO: Handle casual_observations setting?
     def _get_db_page(self, page: int, generation: int) -> DbPageResult:
         """Read a single page of observations from the local DB"""
-        total_results = self.app.client.observations.count_db()
+        username = self.app.settings.username
+        total_results = self.app.client.observations.count_db(username)
         if total_results == 0:
             return DbPageResult(
                 [], total_results=0, is_empty=True, page=page, generation=generation
             )
         obs = self.app.client.observations.search_user_db(
-            username=self.app.settings.username,
+            username=username,
             page=page,
         )
         return DbPageResult(
             obs, total_results=total_results, is_empty=False, page=page, generation=generation
         )
 
-    def _update_db_counts(self):
-        """Update total_results and total_pages from the DB"""
-        self.total_results = self.app.client.observations.count_db()
-        self.total_pages = (
-            math.ceil(self.total_results / DEFAULT_DISPLAY_PAGE_SIZE) if self.total_results else 0
-        )
-
-    def _sync_observations(self) -> Iterator[list[Observation]]:
+    def _sync_observations(self) -> Iterator[SyncPage]:
         """Fetch all new/updated observations from the API, yielding one page at a time"""
-        yield from self.app.client.observations.search_user_paginated(
-            username=self.app.settings.username,
+        username = self.app.settings.username
+        observations = self.app.client.observations
+        for page in observations.search_user_paginated(
+            username=username,
             updated_since=self.app.state.last_obs_check,
             id_above=self.app.state.sync_resume_id,
-        )
+        ):
+            yield SyncPage(page, observations.count_db(username))
 
     def _get_obs_image_urls(self, obs: Observation) -> list[str]:
         """Return all thumbnail URLs to precache for a single observation.

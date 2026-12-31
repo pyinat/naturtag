@@ -1,16 +1,19 @@
+import copy
+from collections import deque
 from functools import partial
 from logging import getLogger
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from attr import frozen
 from pyinaturalist import Observation, Taxon
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QSizePolicy
 
 from naturtag.constants import Priority
 from naturtag.controllers import BaseController, ImageGallery, get_app
-from naturtag.controllers.image_gallery import MetadataState, refresh_metadata
-from naturtag.metadata import tag_images
+from naturtag.controllers.image_gallery import MetadataOperation, MetadataState
+from naturtag.metadata import DerivedMetadata, refresh_metadata_tags, tag_images
 from naturtag.utils import get_ids_from_url
 from naturtag.utils.tasks import RequestTracker
 from naturtag.widgets import (
@@ -22,6 +25,9 @@ from naturtag.widgets import (
     VerticalLayout,
 )
 from naturtag.widgets.images import FAIcon
+
+if TYPE_CHECKING:
+    from naturtag.storage import Settings, iNatDbClient
 
 logger = getLogger(__name__)
 
@@ -86,8 +92,10 @@ class ImageController(BaseController):
 
         # Image gallery
         self.gallery = ImageGallery()
-        self.gallery.connect_pending_signal(self.on_selection_changed)
+        self.on_selection_changed.connect(self.gallery.model.set_pending)
         photo_layout.addWidget(self.gallery)
+        # Keep writes ordered even if an image is removed and added again during a write.
+        self._writes = MetadataWriteQueue(on_result=self.gallery.update_metadata)
 
     def run(self):
         """Run image tagging for selected images and input"""
@@ -116,12 +124,8 @@ class ImageController(BaseController):
 
         for image_path in image_paths:
             if operation := self.gallery.begin_operation(image_path, 'tag'):
-                self.app.threadpool.schedule(
-                    tag_image,
-                    image_path=image_path,
-                    on_result=partial(self.gallery.update_metadata, operation),
-                )
-        self.info(f'{len(image_paths)} images tagged with metadata for {selected_id}')
+                self._writes.add(operation, tag_image, lambda op: {'image_path': op.path})
+        self.info(f'Tagging {len(image_paths)} images with metadata for {selected_id}')
 
     def refresh(self):
         """Refresh metadata for any previously tagged images"""
@@ -135,17 +139,18 @@ class ImageController(BaseController):
 
         self.info(f'Refreshing tags for {len(image_paths)} images')
         for image_path in image_paths:
-            if (metadata := self.gallery.get_metadata(image_path)) is None:
+            if self.gallery.get_metadata(image_path) is None:
                 continue
-            if (operation := self.gallery.begin_operation(image_path, 'refresh')) is None:
-                continue
-            self.app.threadpool.schedule(
-                refresh_metadata,
-                metadata=metadata,
-                client=self.app.client,
-                settings=self.app.settings,
-                on_result=partial(self.gallery.update_metadata, operation),
-            )
+            if operation := self.gallery.begin_operation(image_path, 'refresh'):
+                self._writes.add(operation, refresh_metadata, self._refresh_kwargs)
+
+    def _refresh_kwargs(self, operation: MetadataOperation) -> Optional[dict[str, Any]]:
+        """Get arguments for a refresh when it starts, since a preceding tag may have changed the
+        IDs to refresh while it waited. The refresh is skipped if the image has no metadata.
+        """
+        if (metadata := self.gallery.get_metadata(operation.path)) is None:
+            return None
+        return {'metadata': metadata, 'client': self.app.client, 'settings': self.app.settings}
 
     def clear(self):
         """Clear all images and input"""
@@ -179,13 +184,9 @@ class ImageController(BaseController):
     #   added too much spaghetti
     def select_taxon_by_id(self, taxon_id: int):
         """Load a taxon by ID (pasted or directly entered)"""
-        request_id = self._selection_requests.new()
+        on_result = self._selection_requests.bind(self._apply_taxon)
         if self.selected_taxon_id == taxon_id:
             return
-
-        def on_result(taxon: Taxon):
-            if self._selection_requests.is_current(request_id):
-                self._apply_taxon(taxon)
 
         app = get_app()
         logger.info(f'Loading taxon {taxon_id}')
@@ -197,13 +198,9 @@ class ImageController(BaseController):
 
     def select_observation_by_id(self, observation_id: int):
         """Load an observation by ID (pasted or directly entered)"""
-        request_id = self._selection_requests.new()
+        on_result = self._selection_requests.bind(self._apply_observation)
         if self.selected_observation_id == observation_id:
             return
-
-        def on_result(observation: Observation):
-            if self._selection_requests.is_current(request_id):
-                self._apply_observation(observation)
 
         app = get_app()
         logger.info(f'Loading observation {observation_id}')
@@ -218,7 +215,7 @@ class ImageController(BaseController):
         card.set_items([item])
         card.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         card.setFixedHeight(card.model().card_height)
-        card.setMinimumWidth(380)
+        card.setMinimumWidth(max(380, card.card_width(0)))
         self.data_source_card.addWidget(card)
         return card
 
@@ -275,3 +272,76 @@ class ImageController(BaseController):
         if self.app.settings.sidecar:
             pending.add('sidecar')
         self.on_selection_changed.emit(frozenset(pending))
+
+
+def refresh_metadata(
+    metadata: DerivedMetadata, client: 'iNatDbClient', settings: 'Settings'
+) -> Optional[MetadataState]:
+    """Refresh tags for an image (thread-safe). The displayed metadata isn't modified; a private
+    copy is refreshed and returned.
+    """
+    refreshed = refresh_metadata_tags(copy.deepcopy(metadata), client, settings)
+    return MetadataState.from_metadata(refreshed) if refreshed else None
+
+
+@frozen
+class QueuedWrite:
+    """A metadata write waiting for its turn in a :py:class:`MetadataWriteQueue`"""
+
+    operation: MetadataOperation
+    callback: Callable[..., Optional[MetadataState]]
+    get_kwargs: Callable[[MetadataOperation], Optional[dict[str, Any]]]
+
+
+class MetadataWriteQueue:
+    """Runs metadata writes in a worker thread, in the order they were queued. Writes to a photo
+    and any other files sharing its default XMP sidecar (like a RAW and JPEG pair) run one at a
+    time; writes to unrelated files can run at the same time.
+
+    Args:
+        on_result: Called with each write's operation and its result
+    """
+
+    def __init__(self, on_result: Callable[[MetadataOperation, Optional[MetadataState]], Any]):
+        self.on_result = on_result
+        self._queues: dict[Path, deque[QueuedWrite]] = {}
+
+    def add(
+        self,
+        operation: MetadataOperation,
+        callback: Callable[..., Optional[MetadataState]],
+        get_kwargs: Callable[[MetadataOperation], Optional[dict[str, Any]]],
+    ) -> None:
+        """Queue a metadata write
+
+        Args:
+            operation: Context for the write, from :py:meth:`.ImageGallery.begin_operation`
+            callback: Function that writes metadata and returns the updated state
+            get_kwargs: Called with the operation when the write starts, to get arguments for
+                ``callback``. If it returns ``None``, the write is skipped.
+        """
+        key = operation.path.with_suffix('')
+        queue = self._queues.setdefault(key, deque())
+        queue.append(QueuedWrite(operation, callback, get_kwargs))
+        if len(queue) == 1:
+            self._start(key)
+
+    def _start(self, key: Path) -> None:
+        write = self._queues[key][0]
+        if (kwargs := write.get_kwargs(write.operation)) is None:
+            self._finish(key)
+            return
+        get_app().threadpool.schedule(
+            write.callback,
+            on_result=partial(self.on_result, write.operation),
+            on_finished=partial(self._finish, key),
+            **kwargs,
+        )
+
+    def _finish(self, key: Path) -> None:
+        queue = self._queues[key]
+        queue.popleft()
+        if queue:
+            self._start(key)
+        else:
+            del self._queues[key]
