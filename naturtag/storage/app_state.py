@@ -4,7 +4,7 @@ from importlib.metadata import version as pkg_version
 from itertools import chain
 from logging import getLogger
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 from attr import define, field
 from cattrs.preconf import json
@@ -121,7 +121,6 @@ class AppState:
         """
         self.last_obs_check = self.sync_started_at
         self.sync_started_at = None
-        self.write()
 
     def reset_obs_sync(self):
         """Clear the observation sync checkpoint and resume point, so the next sync downloads all
@@ -130,7 +129,6 @@ class AppState:
         self.last_obs_check = None
         self.sync_resume_id = None
         self.sync_started_at = None
-        self.write()
 
     def update_history(self, taxon_id: int):
         """Update history and frequent with a new or existing taxon ID"""
@@ -170,14 +168,21 @@ class AppState:
         obj.db_path = db_path
         return obj
 
+    def snapshot(self) -> dict[str, Any]:
+        """Get a serializable copy of the current state, which can be written from another thread"""
+        return JsonConverter.unstructure(self)
+
     def write(self):
         """Write app state to SQLite database. Table will be created if it doesn't exist."""
+        self.write_snapshot(self.snapshot())
+
+    def write_snapshot(self, snapshot: dict[str, Any]):
+        """Write a copy of app state from :py:meth:`snapshot`"""
         logger.debug(f'Writing app state to {self.db_path}')
         create_table(DbAppState, self.db_path)
-        state_json = JsonConverter.unstructure(self)
         with _get_session(self.db_path) as session:
             session.execute(delete(DbAppState))
-            session.add(DbAppState(content=state_json))
+            session.add(DbAppState(content=snapshot))  # type: ignore[call-arg]
             session.commit()
 
 

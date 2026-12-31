@@ -13,7 +13,13 @@ from PySide6.QtGui import QCloseEvent, QWindow
 from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QMessageBox, QWidget
 from sqlalchemy.exc import OperationalError
 
-from naturtag.app.app import MainWindow, install_excepthook, main, wait_for_expose
+from naturtag.app.app import (
+    MainWindow,
+    NaturtagApp,
+    install_excepthook,
+    main,
+    wait_for_expose,
+)
 from naturtag.app.controls import UserDirs
 from naturtag.controllers import ImageController, ObservationController
 from naturtag.controllers.observation_controller import PRECACHE_GROUP
@@ -43,8 +49,8 @@ def test_main__self_test(result):
 @patch('naturtag.app.app.wait_for_expose')
 @patch('naturtag.app.app.QSplashScreen')
 @patch('naturtag.app.app.MainWindow')
-def test_main__waits_for_tasks(_window, _splash, _expose, _theme, qapp):
-    """After the window is closed, queued tasks are dropped, and running ones finish before exit"""
+def test_main__shut_down(_window, _splash, _expose, _theme, qapp):
+    """After the window is closed, the app is shut down before exiting"""
     app = MagicMock()
     app.exec.return_value = 0
     with (
@@ -55,11 +61,7 @@ def test_main__waits_for_tasks(_window, _splash, _expose, _theme, qapp):
         main()
 
     assert exc_info.value.code == 0
-    assert app.mock_calls[-3:] == [
-        call.exec(),
-        call.threadpool.cancel(),
-        call.threadpool.wait_for_done(),
-    ]
+    assert app.mock_calls[-2:] == [call.exec(), call.shut_down()]
 
 
 @pytest.fixture
@@ -175,9 +177,10 @@ def test_reset_db(mock_refresh, _mock_question, _mock_dialog, window, mock_app):
     mock_app.threadpool.schedule.assert_called_once()
     mock_app.state.reset_obs_sync.assert_called_once()
     assert mock_app.state.setup_complete is False
+    mock_app.state_saver.save.assert_not_called()
 
     calls: list[tuple[str, bool]] = []
-    mock_app.state.write.side_effect = lambda: calls.append(
+    mock_app.state_saver.save.side_effect = lambda: calls.append(
         ('write', mock_app.state.setup_complete)
     )
     mock_refresh.side_effect = lambda: calls.append(('refresh', mock_app.state.setup_complete))
@@ -235,29 +238,49 @@ def test_reset_db__cancelled(mock_question, window, mock_app):
 
 
 def test_close_event(window, mock_app):
-    """closeEvent saves settings and state, without waiting for running tasks."""
+    """closeEvent saves settings, without waiting for running tasks. App state is saved later, in
+    NaturtagApp.shut_down().
+    """
     with patch.object(Settings, 'write') as mock_write:
         window.closeEvent(None)
 
     mock_write.assert_called_once()
-    mock_app.state.write.assert_called_once()
+    mock_app.state_saver.save.assert_not_called()
     mock_app.threadpool.cancel.assert_called_once()
     mock_app.threadpool.wait_for_done.assert_not_called()
 
 
-def test_close_event__database_locked(window, mock_app, qtbot):
-    """If app state can't be saved, the main window and any other windows are still closed"""
+def test_close_event__other_windows(window, mock_app, qtbot):
+    """Any other open windows are also closed"""
     other_window = QWidget()
     qtbot.addWidget(other_window)
     window.show()
     other_window.show()
-    mock_app.state.write.side_effect = OperationalError(
-        'DELETE FROM app_state', {}, Exception('database is locked')
-    )
 
     assert window.close() is True
-    mock_app.state.write.assert_called_once()
     assert not other_window.isVisible()
+
+
+@pytest.mark.parametrize('locked', [False, True])
+def test_shut_down(mock_app, locked):
+    """Queued tasks are dropped, and app state is saved after running tasks finish. If it
+    can't be saved, the app still exits.
+    """
+    calls = MagicMock()
+    mock_app.threadpool = calls.threadpool
+    mock_app.state = calls.state
+    if locked:
+        calls.state.write.side_effect = OperationalError(
+            'DELETE FROM app_state', {}, Exception('database is locked')
+        )
+
+    NaturtagApp.shut_down(mock_app)
+
+    assert calls.mock_calls == [
+        call.threadpool.cancel(),
+        call.threadpool.wait_for_done(),
+        call.state.write(),
+    ]
 
 
 @pytest.mark.parametrize(

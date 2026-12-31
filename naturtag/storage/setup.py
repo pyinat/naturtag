@@ -53,6 +53,7 @@ def setup(
         # Save this first, so if anything fails after this, setup runs again on the next startup
         app_state.setup_complete = False
         app_state.reset_obs_sync()
+        app_state.write()
         with sqlite3.connect(db_path) as conn:
             conn.execute('DROP TABLE IF EXISTS observation')
             conn.execute('DROP TABLE IF EXISTS observation_fts')

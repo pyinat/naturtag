@@ -34,6 +34,7 @@ from sqlalchemy.exc import OperationalError
 from naturtag.app.controls import Toolbar, UserDirs
 from naturtag.app.self_test import run_self_test
 from naturtag.app.settings_menu import SettingsMenu
+from naturtag.app.state_saver import StateSaver
 from naturtag.app.threadpool import ThreadPool
 from naturtag.constants import (
     APP_DIR,
@@ -91,10 +92,23 @@ class NaturtagApp(QApplication):
         self.client = iNatDbClient(self.settings.db_path)
         self.img_fetcher = ImageFetcher(cache_path=self.settings.image_cache_path)
         self.threadpool = ThreadPool(num_workers=self.settings.num_workers)
+        self.state_saver = StateSaver(self.state, self.threadpool, self.client.db_write_lock)
         self.user_dirs = UserDirs(self.settings)
         # In-memory cache for remote images (in KB)
         QPixmapCache.setCacheLimit(64 * 1024)
         install_excepthook()
+
+    def shut_down(self):
+        """Drop any tasks that were queued while closing, let running tasks (like metadata writes)
+        finish, and then save app state. The window is already closed, so this doesn't block the GUI.
+        """
+        self.threadpool.cancel()
+        self.threadpool.wait_for_done()
+        try:
+            self.state.write()
+        # The database may be locked by another process
+        except OperationalError:
+            logger.warning('Failed to save app state:', exc_info=True)
 
 
 class MainWindow(QMainWindow):
@@ -249,7 +263,8 @@ class MainWindow(QMainWindow):
         one is closed.
 
         If photo metadata is still being written, ask before closing. Tasks that are already running
-        are allowed to finish after the window is closed; see :py:func:`main`.
+        are allowed to finish after the window is closed, and then app state is saved; see
+        :py:meth:`.NaturtagApp.shut_down`.
         """
         if not self._confirm_close():
             if event is not None:
@@ -258,11 +273,6 @@ class MainWindow(QMainWindow):
         self.image_controller.stop_writes()
         self.app.threadpool.cancel()
         self.app.settings.write()
-        try:
-            self.app.state.write()
-        # The database may be locked by a task that's still running
-        except OperationalError:
-            logger.warning('Failed to save app state:', exc_info=True)
         for widget in QApplication.topLevelWidgets():
             if widget is not self and widget.isVisible():
                 widget.close()
@@ -388,7 +398,7 @@ class MainWindow(QMainWindow):
                 dialog.on_result(result)
             if isValid(self):
                 self.app.state.setup_complete = True
-                self.app.state.write()
+                self.app.state_saver.save()
                 self.observation_controller.refresh()
 
         def on_error(exc: Exception):
@@ -551,10 +561,7 @@ def main():
     splash.finish(window)
     window.check_first_run()
     exit_code = app.exec()
-    # Drop any tasks that were queued while closing, and let running tasks (like metadata writes)
-    # finish. The window is already closed, so this doesn't block the GUI.
-    app.threadpool.cancel()
-    app.threadpool.wait_for_done()
+    app.shut_down()
     sys.exit(exit_code)
 
 

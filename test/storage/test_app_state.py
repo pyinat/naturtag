@@ -205,26 +205,37 @@ def test_begin_obs_sync__username(state, previous_user):
 
 def test_set_obs_checkpoint__uses_sync_start_time(state):
     state.sync_started_at = SYNC_START
-    with patch.object(state, 'write') as mock_write:
-        state.set_obs_checkpoint()
+    state.set_obs_checkpoint()
 
     assert state.last_obs_check == SYNC_START
     assert state.sync_started_at is None
-    mock_write.assert_called_once()
 
 
-def test_reset_obs_sync__clears_checkpoint_and_writes(state):
+def test_reset_obs_sync(state):
     state.last_obs_check = datetime.now(timezone.utc)
     state.sync_resume_id = 1234
     state.sync_started_at = SYNC_START
 
-    with patch.object(state, 'write') as mock_write:
-        state.reset_obs_sync()
+    state.reset_obs_sync()
 
     assert state.last_obs_check is None
     assert state.sync_resume_id is None
     assert state.sync_started_at is None
-    mock_write.assert_called_once()
+
+
+def test_write_snapshot(state, db_path):
+    """A snapshot isn't affected by later changes"""
+    state.history = [1, 2]
+    state.observed = {1: 1}
+    snapshot = state.snapshot()
+    state.update_history(3)
+    state.observed[2] = 2
+
+    state.write_snapshot(snapshot)
+
+    loaded = AppState.read(db_path)
+    assert loaded.history == [1, 2]
+    assert loaded.observed == {1: 1}
 
 
 def test_read__db_missing(db_path):

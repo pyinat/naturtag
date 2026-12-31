@@ -334,7 +334,7 @@ class ObservationController(BaseController):
         if observations:
             max_id = max(obs.id for obs in observations)
             self.app.state.sync_resume_id = max_id
-            self.app.state.write()
+            self.app.state_saver.save()
         self.loaded_obs += len(observations)
         self.update_pagination_buttons()
         self.on_sync_progress.emit(min(self.loaded_obs, self.total_results), self.total_results)
@@ -394,6 +394,7 @@ class ObservationController(BaseController):
         self._invalidate_page_cache()
         self.app.state.sync_resume_id = None
         self.app.state.set_obs_checkpoint()
+        self.app.state_saver.save()
         self.load_observations_from_db()
         self.on_sync_finished.emit(True)
         if self._precache_pending:

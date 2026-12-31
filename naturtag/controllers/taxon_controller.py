@@ -241,7 +241,7 @@ class TaxonTabs(QTabWidget):
         """After fetching observation taxon counts for the user, add info cards for them"""
         self.observed.set_items(list(taxon_counts)[:MAX_DISPLAY_OBSERVED])
         self.user_taxa.update_observed(taxon_counts)
-        self.user_taxa.write()
+        get_app().state_saver.save()
 
     @Slot(Taxon)
     def update_history(self, taxon: Taxon):

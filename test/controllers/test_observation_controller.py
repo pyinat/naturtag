@@ -181,7 +181,7 @@ def test_on_sync_page_received__persists_resume_id(controller, mock_app):
     controller.on_sync_page_received(SyncPage(observations, len(observations)))
 
     assert mock_app.state.sync_resume_id == 20
-    mock_app.state.write.assert_called()
+    mock_app.state_saver.save.assert_called()
 
 
 def test_on_sync_page_received__cold_start_trigger(controller, mock_app):
@@ -247,6 +247,7 @@ def test_on_sync_complete(controller, mock_app):
     assert controller._sync_in_progress is False
     assert mock_app.state.sync_resume_id is None
     mock_app.state.set_obs_checkpoint.assert_called_once()
+    mock_app.state_saver.save.assert_called_once()
     assert len(_db_reads(controller, mock_app)) == 1
 
 

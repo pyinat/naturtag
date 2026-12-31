@@ -990,3 +990,13 @@ def test_progress_bar__opacity_effect_only_while_faded(progress_bar, qtbot):
 
     progress_bar.add(1)
     qtbot.waitUntil(lambda: not progress_bar.op_effect.isEnabled(), timeout=2000)
+
+
+def test_schedule__no_progress(thread_pool, qtbot):
+    """Tasks can be left out of the progress bar"""
+    on_finished = MagicMock()
+    thread_pool.schedule(lambda: None, track_progress=False, on_finished=on_finished)
+    assert thread_pool.progress.maximum() == 0
+
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+    assert thread_pool.progress.maximum() == thread_pool.progress.value() == 0

@@ -134,6 +134,7 @@ def test_setup__recover_from_failed_overwrite(db_path):
         state = setup(db_path)
     state.sync_started_at = datetime.now(timezone.utc)
     state.set_obs_checkpoint()
+    state.write()
 
     with (
         patch('naturtag.storage.setup._load_taxon_db', side_effect=OSError('disk full')),

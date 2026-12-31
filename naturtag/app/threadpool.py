@@ -82,6 +82,7 @@ class ThreadPool(QThreadPool):
         group: str | None = None,
         *,
         pool: PoolName = 'main',
+        track_progress: bool = True,
         on_result: Callable | None = None,
         on_error: Callable | None = None,
         on_finished: Callable | None = None,
@@ -96,6 +97,7 @@ class ThreadPool(QThreadPool):
             increment_length: Advance progress by the length of a list result
             group: Optional group name, for cancelling queued tasks with :py:meth:`cancel`
             pool: Thread pool to run on
+            track_progress: Show the task in the progress bar
             on_result: Called with the callback's return value
             on_error: Called with any exception raised by the callback
             on_finished: Called after the task has finished, whether or not it succeeded, including
@@ -109,6 +111,7 @@ class ThreadPool(QThreadPool):
             total_results,
             group,
             pool,
+            track_progress=track_progress,
             on_result=on_result,
             on_error=on_error,
             on_finished=on_finished,

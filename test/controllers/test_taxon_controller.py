@@ -319,14 +319,14 @@ def test_display_recent__ids_not_fetched(
 
 
 def test_display_observed(taxon_tabs, mock_app):
-    """Populates observed tab, calls update_observed and write on AppState."""
+    """Populates observed tab, calls update_observed on AppState, and saves it."""
     tc = TaxonCount(id=10, name='Species A', rank='species', count=5)
 
     taxon_tabs.display_observed([tc])
 
     assert taxon_tabs.observed.model().ids == [10]
     mock_app.state.update_observed.assert_called_once()
-    mock_app.state.write.assert_called_once()
+    mock_app.state_saver.save.assert_called_once()
 
 
 @pytest.mark.parametrize(
