@@ -461,7 +461,7 @@ def test_start_precache_thumbnails__schedules_worker(controller, mock_app):
         controller._precache_urls,
         priority=Priority.LOW,
         group=PRECACHE_GROUP,
-        background=True,
+        pool='background',
         url_lists=url_lists,
     )
     pages = list(controller._precache_urls(url_lists))
@@ -523,10 +523,10 @@ def test_scheduling__precache_in_background_and_sync_in_foreground(controller, m
 
     precache_call, sync_call = mock_app.threadpool.schedule_paginator.call_args_list
     assert precache_call.args[0] == controller._precache_thumbnails
-    assert precache_call.kwargs['background'] is True
+    assert precache_call.kwargs['pool'] == 'background'
     assert precache_call.kwargs['group'] == PRECACHE_GROUP
     assert sync_call.args[0] == controller._sync_observations
-    assert sync_call.kwargs.get('background', False) is False
+    assert 'pool' not in sync_call.kwargs
     assert sync_call.kwargs['yield_between_pages'] is True
     assert sync_call.kwargs['priority'] == Priority.NORMAL
 

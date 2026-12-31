@@ -93,10 +93,11 @@ class ScheduledTask(WorkerSignals):
         self.callback = callback
         self.priority = kwargs.pop('priority', Priority.NORMAL)
         self.group = kwargs.pop('group', None)
+        self.pool = kwargs.pop('pool', 'main')
         for name in ('on_result', 'on_error', 'on_complete', 'on_finished'):
             if (handler := kwargs.pop(name, None)) is not None:
                 getattr(self, name).connect(handler)
-        for option in ('background', 'total_results', 'increment_length', 'yield_between_pages'):
+        for option in ('total_results', 'increment_length', 'yield_between_pages'):
             kwargs.pop(option, None)
         self.kwargs = kwargs
 

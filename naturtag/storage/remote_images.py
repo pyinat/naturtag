@@ -91,6 +91,24 @@ class ImageFetcher:
         image.loadFromData(self.get_image(photo, url, size), format=photo.ext)  # type: ignore
         return image
 
+    def get_local_qimage(
+        self,
+        path: Optional[PathOrStr] = None,
+        photo: Optional[Photo] = None,
+        url: Optional[str] = None,
+        size: Optional[str] = None,
+    ) -> Optional['QImage']:
+        """Get an image without downloading it: either from a local path, or a previously cached
+        remote image (thread-safe). Takes the same arguments as :py:meth:`get_qimage`.
+
+        Returns:
+            The image, or ``None`` if it needs to be downloaded
+        """
+        url = resolve_url(photo, url, size)
+        if path or (url and _cache_key(photo or Photo(url=url), url) in self.image_cache):
+            return self.get_qimage(path, photo, url)
+        return None
+
     def get_cached_qimage(
         self, photo: Photo, sizes: Sequence[str] = ('medium', 'small', 'square')
     ) -> Optional['QImage']:

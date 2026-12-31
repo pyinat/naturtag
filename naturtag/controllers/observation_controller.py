@@ -224,7 +224,7 @@ class ObservationController(BaseController):
             self._precache_urls,
             priority=Priority.LOW,
             group=PRECACHE_GROUP,
-            background=True,
+            pool='background',
             url_lists=url_lists,
         )
 
@@ -246,7 +246,7 @@ class ObservationController(BaseController):
             priority=Priority.LOW,
             total_results=total or None,
             group=PRECACHE_GROUP,
-            background=True,
+            pool='background',
             on_finished=self._on_precache_finished,
         )
 

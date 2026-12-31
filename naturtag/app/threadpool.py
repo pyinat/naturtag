@@ -5,6 +5,7 @@ import warnings
 import weakref
 from functools import partial
 from logging import getLogger
+from time import monotonic
 from typing import Callable, Iterator, Optional
 
 from PySide6.QtCore import (
@@ -22,7 +23,9 @@ from PySide6.QtWidgets import QGraphicsOpacityEffect, QProgressBar
 from shiboken6 import delete as shiboken_delete
 from shiboken6 import isValid
 
-from naturtag.constants import Priority
+from naturtag.constants import PoolName, Priority
+
+NETWORK_THREADS = 4
 
 logger = getLogger(__name__)
 
@@ -32,9 +35,13 @@ class ThreadPool(QThreadPool):
     """Thread pool that enqueues jobs to ber run from separate thread(s), and updates a progress
     bar.
 
-    Interactive jobs run on this pool and are shown in the progress bar. Long-running background
-    jobs (like thumbnail pre-caching) can instead run on :py:attr:`background`, a separate
-    single-threaded pool with low thread priority, which isn't included in progress.
+    Jobs run on one of three pools:
+
+    * ``main``: This pool, used for most jobs
+    * ``network``: For downloading images. These can spend several seconds waiting on a rate limit,
+      so they use separate threads to avoid holding up other jobs.
+    * ``background``: A single thread with low priority, for long-running jobs (like thumbnail
+      pre-caching). These aren't shown in the progress bar.
 
     Result handlers should be passed to :py:meth:`schedule` or :py:meth:`schedule_paginator`, so
     they are connected before the job starts. A fast job may finish before the scheduling method
@@ -51,6 +58,8 @@ class ThreadPool(QThreadPool):
     def __init__(self, num_workers: int = 0, **kwargs):
         super().__init__(**kwargs)
         self.progress = ProgressBar()
+        self.network = QThreadPool()
+        self.network.setMaxThreadCount(NETWORK_THREADS)
         self.background = QThreadPool()
         self.background.setMaxThreadCount(1)
         self.background.setThreadPriority(QThread.LowPriority)
@@ -72,7 +81,7 @@ class ThreadPool(QThreadPool):
         increment_length: bool = False,
         group: str | None = None,
         *,
-        background: bool = False,
+        pool: PoolName = 'main',
         on_result: Callable | None = None,
         on_error: Callable | None = None,
         on_finished: Callable | None = None,
@@ -86,7 +95,7 @@ class ThreadPool(QThreadPool):
             total_results: Number of progress units to reserve for this task
             increment_length: Advance progress by the length of a list result
             group: Optional group name, for cancelling queued tasks with :py:meth:`cancel`
-            background: Run on the background pool, and don't show progress
+            pool: Thread pool to run on
             on_result: Called with the callback's return value
             on_error: Called with any exception raised by the callback
             on_finished: Called after the task has finished, whether or not it succeeded, including
@@ -99,7 +108,7 @@ class ThreadPool(QThreadPool):
             priority,
             total_results,
             group,
-            background,
+            pool,
             on_result=on_result,
             on_error=on_error,
             on_finished=on_finished,
@@ -112,7 +121,7 @@ class ThreadPool(QThreadPool):
         total_results: Optional[int] = None,
         group: str | None = None,
         *,
-        background: bool = False,
+        pool: PoolName = 'main',
         yield_between_pages: bool = False,
         on_result: Callable | None = None,
         on_error: Callable | None = None,
@@ -141,14 +150,14 @@ class ThreadPool(QThreadPool):
             'on_finished': on_finished,
         }
         if yield_between_pages:
-            chain = PageChain(self, callback, kwargs, priority, group, background)
+            chain = PageChain(self, callback, kwargs, priority, group, pool)
             self._live_chains.add(chain)
             chain.start(total_results or 1, **handlers)
             return chain.signals
 
         worker = PaginatedWorker(callback, **kwargs)
         return self._start_worker(
-            worker, priority, total_results, group, background, track_progress=True, **handlers
+            worker, priority, total_results, group, pool, track_progress=True, **handlers
         )
 
     def _start_worker(
@@ -157,15 +166,15 @@ class ThreadPool(QThreadPool):
         priority: Priority,
         total_results: Optional[int],
         group: str | None,
-        background: bool = False,
+        pool: PoolName = 'main',
         track_progress: bool = True,
         **handlers: Callable | None,
     ) -> 'WorkerSignals':
         """Connect handlers, progress, and cleanup to a worker, and then start it"""
         signals = worker.signals
         _connect_handlers(signals, handlers)
-        worker.pool = self.background if background else self
-        if track_progress and not background:
+        worker.pool = self._get_pool(pool)
+        if track_progress and pool != 'background':
             worker.progress = self.reserve_progress(total_results or 1)
             signals.on_progress.connect(worker.progress.advance)
         self._register_worker(worker, group)
@@ -178,6 +187,17 @@ class ThreadPool(QThreadPool):
         worker.pool.start(worker, int(priority))
         worker.start_gate.set()
         return signals
+
+    def _get_pool(self, name: PoolName) -> QThreadPool:
+        if name == 'network':
+            return self.network
+        elif name == 'background':
+            return self.background
+        return self
+
+    @property
+    def _all_pools(self) -> tuple[QThreadPool, ...]:
+        return (self, self.network, self.background)
 
     def reserve_progress(self, amount: int) -> 'ProgressReservation':
         """Reserve progress bar units for a job"""
@@ -255,7 +275,7 @@ class ThreadPool(QThreadPool):
         return True
 
     def cancel(self, group: str | None = None):
-        """Cancel queued and running tasks (in both pools), and adjust the progress bar.
+        """Cancel queued and running tasks (in all pools), and adjust the progress bar.
 
         Queued tasks are removed and released, and their ``on_finished`` handlers are called from
         the event loop. Running tasks are asked to stop, and remain tracked until their final
@@ -268,7 +288,7 @@ class ThreadPool(QThreadPool):
         if group is not None:
             self._cancel_group(group)
             return
-        if (active_threads := self.activeThreadCount() + self.background.activeThreadCount()) > 0:
+        if (active_threads := sum(pool.activeThreadCount() for pool in self._all_pools)) > 0:
             logger.debug(f'Cancelling {active_threads} active threads')
         for chain in list(self._live_chains):
             chain.cancel()
@@ -296,10 +316,22 @@ class ThreadPool(QThreadPool):
         if cancelled:
             logger.debug(f'Cancelled {cancelled}/{len(workers)} queued tasks in group {group!r}')
 
-    def wait_for_done(self, timeout_ms: int) -> bool:
-        """Wait for running tasks in both pools to finish"""
-        interactive_done = self.waitForDone(timeout_ms)
-        return self.background.waitForDone(timeout_ms) and interactive_done
+    def wait_for_done(self, timeout_ms: int | None = None) -> bool:
+        """Wait for queued and running tasks in all pools to finish
+
+        Args:
+            timeout_ms: Maximum total time to wait. If not specified, there is no limit.
+
+        Returns:
+            ``True`` if all tasks finished
+        """
+        if timeout_ms is None:
+            return all(pool.waitForDone() for pool in self._all_pools)
+        deadline = monotonic() + timeout_ms / 1000
+        return all(
+            pool.waitForDone(max(0, round((deadline - monotonic()) * 1000)))
+            for pool in self._all_pools
+        )
 
 
 class ProgressReservation:
@@ -448,13 +480,13 @@ class PageChain:
         kwargs: dict,
         priority: Priority,
         group: str | None,
-        background: bool,
+        pool_name: PoolName,
     ):
         self.pool = pool
         self.signals = WorkerSignals()
         self.priority = priority
         self.group = group
-        self.background = background
+        self.pool_name = pool_name
         # The generator body runs lazily in worker threads, one page at a time
         self._pages: Iterator | None = iter(callback(**kwargs))
         self._step: BaseWorker | None = None
@@ -466,7 +498,7 @@ class PageChain:
 
     def start(self, total_results: int, **handlers: Callable | None):
         _connect_handlers(self.signals, handlers)
-        if not self.background:
+        if self.pool_name != 'background':
             self._progress = self.pool.reserve_progress(total_results)
         self._next()
 
@@ -487,7 +519,7 @@ class PageChain:
             self.priority,
             None,
             self.group,
-            self.background,
+            self.pool_name,
             track_progress=False,
             on_result=self._on_page,
             on_error=self._on_error,

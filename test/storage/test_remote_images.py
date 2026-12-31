@@ -125,3 +125,25 @@ def test_get_cached_qimage__matches_get_image_cache(tmp_path, qapp):
 
     assert image is not None and image.width() == 50
     fetcher.session.get.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    'request_kwargs',
+    [{'url': MEDIUM_URL}, {'photo': Photo(id=10, url=THUMB_URL), 'size': 'medium'}],
+    ids=['url', 'photo'],
+)
+def test_get_local_qimage__cached(tmp_path, qapp, request_kwargs):
+    """Only images that were previously downloaded are returned"""
+    fetcher = _fetcher(tmp_path)
+    fetcher.session.get.return_value.content = _jpeg_bytes((50, 50))
+    assert fetcher.get_local_qimage(**request_kwargs) is None
+    fetcher.session.get.assert_not_called()
+
+    fetcher.get_qimage(**request_kwargs)
+    assert fetcher.get_local_qimage(**request_kwargs).width() == 50
+    fetcher.session.get.assert_called_once()
+
+
+def test_get_local_qimage__path(fetcher, tmp_path, qapp):
+    path = _make_rotated_jpeg(tmp_path / 'image.jpg')
+    assert fetcher.get_local_qimage(path=path).width() == 100

@@ -4,12 +4,13 @@ import sys
 import threading
 import time
 from pathlib import Path
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent, QWindow
 from PySide6.QtWidgets import QLineEdit, QMessageBox, QWidget
+from sqlalchemy.exc import OperationalError
 
 from naturtag.app.app import MainWindow, install_excepthook, main, wait_for_expose
 from naturtag.app.controls import UserDirs
@@ -35,6 +36,29 @@ def test_main__self_test(result):
     ):
         main()
     assert exc_info.value.code == result
+
+
+@patch('naturtag.app.app.set_theme')
+@patch('naturtag.app.app.wait_for_expose')
+@patch('naturtag.app.app.QSplashScreen')
+@patch('naturtag.app.app.MainWindow')
+def test_main__waits_for_tasks(_window, _splash, _expose, _theme, qapp):
+    """After the window is closed, queued tasks are dropped, and running ones finish before exit"""
+    app = MagicMock()
+    app.exec.return_value = 0
+    with (
+        patch('sys.argv', ['naturtag']),
+        patch('naturtag.app.app.NaturtagApp', return_value=app),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        main()
+
+    assert exc_info.value.code == 0
+    assert app.mock_calls[-3:] == [
+        call.exec(),
+        call.threadpool.cancel(),
+        call.threadpool.wait_for_done(),
+    ]
 
 
 @pytest.fixture
@@ -196,12 +220,29 @@ def test_reset_db__cancelled(mock_question, window, mock_app):
 
 
 def test_close_event(window, mock_app):
-    """closeEvent saves settings and state."""
+    """closeEvent saves settings and state, without waiting for running tasks."""
     with patch.object(Settings, 'write') as mock_write:
         window.closeEvent(None)
 
     mock_write.assert_called_once()
     mock_app.state.write.assert_called_once()
+    mock_app.threadpool.cancel.assert_called_once()
+    mock_app.threadpool.wait_for_done.assert_not_called()
+
+
+def test_close_event__database_locked(window, mock_app, qtbot):
+    """If app state can't be saved, the main window and any other windows are still closed"""
+    other_window = QWidget()
+    qtbot.addWidget(other_window)
+    window.show()
+    other_window.show()
+    mock_app.state.write.side_effect = OperationalError(
+        'DELETE FROM app_state', {}, Exception('database is locked')
+    )
+
+    assert window.close() is True
+    mock_app.state.write.assert_called_once()
+    assert not other_window.isVisible()
 
 
 @pytest.mark.parametrize(

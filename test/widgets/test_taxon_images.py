@@ -154,6 +154,7 @@ def test_taxon_window__first_open(taxon_window, window_taxon, mock_app):
     assert preview.kwargs['photo'] is window_taxon.taxon_photos[1]
     assert original.callback is mock_app.img_fetcher.get_qimage
     assert original.kwargs['size'] == 'original'
+    assert (preview.pool, original.pool) == ('main', 'network')
     for task in (preview, original):
         assert task.priority == Priority.HIGH
         assert task.group == taxon_window.group

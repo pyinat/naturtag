@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from shiboken6 import isValid
+from sqlalchemy.exc import OperationalError
 
 from naturtag.app.controls import Toolbar, UserDirs
 from naturtag.app.self_test import run_self_test
@@ -246,8 +247,8 @@ class MainWindow(QMainWindow):
         top-level windows (settings, fullscreen image viewers), so the app can quit after the last
         one is closed.
 
-        If photo metadata is still being written, ask before closing. Writes that are already
-        running are allowed to finish.
+        If photo metadata is still being written, ask before closing. Tasks that are already running
+        are allowed to finish after the window is closed; see :py:func:`main`.
         """
         if not self._confirm_close():
             if event is not None:
@@ -255,9 +256,12 @@ class MainWindow(QMainWindow):
             return
         self.image_controller.stop_writes()
         self.app.threadpool.cancel()
-        self.app.threadpool.wait_for_done(2000)
         self.app.settings.write()
-        self.app.state.write()
+        try:
+            self.app.state.write()
+        # The database may be locked by a task that's still running
+        except OperationalError:
+            logger.warning('Failed to save app state:', exc_info=True)
         for widget in QApplication.topLevelWidgets():
             if widget is not self and widget.isVisible():
                 widget.close()
@@ -536,7 +540,12 @@ def main():
     window.show()
     splash.finish(window)
     window.check_first_run()
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    # Drop any tasks that were queued while closing, and let running tasks (like metadata writes)
+    # finish. The window is already closed, so this doesn't block the GUI.
+    app.threadpool.cancel()
+    app.threadpool.wait_for_done()
+    sys.exit(exit_code)
 
 
 if __name__ == '__main__':

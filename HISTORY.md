@@ -26,6 +26,7 @@
 * Support EXIF rotation
 * Improve GUI responsiveness during searches, syncs, and other operations
 * Improve image loading speed and memory usage
+* Fix image downloads holding up other tasks, and the window freezing when closed during background tasks
 * Show sharper images on high-DPI displays
 * Add more keyboard navigation shortcuts for image gallery and the taxon and observation lists
 
