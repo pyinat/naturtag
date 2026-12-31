@@ -2,11 +2,15 @@
 
 import sqlite3
 import tarfile
+from collections.abc import Iterator
+from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 import requests
+from requests_mock import Mocker
 
 from naturtag.constants import TAXON_DB_URL
 from naturtag.storage.setup import _download_taxon_db, _load_taxon_db, _taxon_table_populated, setup
@@ -59,6 +63,15 @@ def mock_load_taxon_db_deps():
         mock_tarfile_cls.open.return_value.__enter__.return_value = mock_tar
         mock_connect.return_value.__enter__.return_value = mock_conn
         yield {'tar': mock_tar, 'conn': mock_conn}
+
+
+@pytest.fixture
+def packaged_archive(tmp_path) -> Iterator[Path]:
+    """Patch the packaged taxonomy archive path to a location separate from the database dir"""
+    archive = tmp_path / 'assets' / 'taxonomy.tar.gz'
+    archive.parent.mkdir()
+    with patch('naturtag.storage.setup.PACKAGED_TAXON_DB', archive):
+        yield archive
 
 
 def test_setup__creates_tables_on_first_run(mock_setup_deps, db_path):
@@ -161,59 +174,112 @@ def test_taxon_table_populated__missing_table(tmp_path):
         assert _taxon_table_populated(db_path) is False
 
 
-def test_load_taxon_db__download(db_path, mock_load_taxon_db_deps):
-    with (
-        patch('naturtag.storage.setup.PACKAGED_TAXON_DB') as mock_packaged_db,
-        patch('naturtag.storage.setup._download_taxon_db') as mock_download,
-    ):
-        # File is missing before download, present after
-        mock_packaged_db.is_file.side_effect = [False, True]
+def test_load_taxon_db__download(db_path, packaged_archive, mock_load_taxon_db_deps):
+    """If there's no packaged archive, it should be downloaded to the database dir"""
+    with patch('naturtag.storage.setup._download_taxon_db') as mock_download:
         _load_taxon_db(db_path, download=True)
 
-    mock_download.assert_called_once()
+    mock_download.assert_called_once_with(db_path.parent / 'taxonomy.tar.gz')
 
 
-def test_load_taxon_db__no_download(db_path, mock_load_taxon_db_deps):
+def test_load_taxon_db__no_download(db_path, packaged_archive, mock_load_taxon_db_deps):
     with (
-        patch('naturtag.storage.setup.PACKAGED_TAXON_DB') as mock_packaged_db,
         patch('naturtag.storage.setup._download_taxon_db') as mock_download,
+        patch('naturtag.storage.setup.load_table') as mock_load_table,
     ):
-        mock_packaged_db.is_file.return_value = False
         _load_taxon_db(db_path, download=False)
 
     mock_download.assert_not_called()
+    mock_load_table.assert_not_called()
 
 
-def test_load_taxon_db(db_path, mock_load_taxon_db_deps):
+@pytest.mark.parametrize('download', [False, True])
+def test_load_taxon_db__previously_downloaded(
+    db_path, packaged_archive, mock_load_taxon_db_deps, download
+):
+    """A previous download in the database dir should be used without downloading again"""
+    (db_path.parent / 'taxonomy.tar.gz').touch()
     with (
-        patch('naturtag.storage.setup.PACKAGED_TAXON_DB') as mock_packaged_db,
+        patch('naturtag.storage.setup._download_taxon_db') as mock_download,
+        patch('naturtag.storage.setup.load_table') as mock_load_table,
+    ):
+        _load_taxon_db(db_path, download=download)
+
+    mock_download.assert_not_called()
+    assert mock_load_table.call_count == 2
+
+
+def test_load_taxon_db(db_path, packaged_archive, mock_load_taxon_db_deps):
+    packaged_archive.touch()
+    with (
+        patch('naturtag.storage.setup._download_taxon_db') as mock_download,
         patch('naturtag.storage.setup.load_table') as mock_load_table,
         patch('naturtag.storage.setup.vacuum_analyze') as mock_vacuum,
     ):
-        mock_packaged_db.is_file.return_value = True
+        _load_taxon_db(db_path, download=True)
 
-        _load_taxon_db(db_path, download=False)
-
+    mock_download.assert_not_called()
     table_names = [c.kwargs.get('table_name') or c.args[2] for c in mock_load_table.call_args_list]
     assert table_names == ['taxon', 'taxon_fts']
     mock_vacuum.assert_called_once_with(['taxon', 'taxon_fts'], db_path)
 
 
-def test_load_taxon_db__corrupt_tar(db_path, mock_load_taxon_db_deps, tmp_path):
-    """A corrupt tar file is deleted so the next run with download=True can refetch it."""
-    corrupt_tar = tmp_path / 'taxonomy.tar.gz'
+@pytest.mark.parametrize('is_packaged', [True, False])
+def test_load_taxon_db__corrupt_tar(
+    db_path, packaged_archive, mock_load_taxon_db_deps, is_packaged
+):
+    """A corrupt downloaded archive is deleted so the next run with download=True can refetch it.
+    A corrupt packaged archive is left in place.
+    """
+    corrupt_tar = packaged_archive if is_packaged else db_path.parent / 'taxonomy.tar.gz'
     corrupt_tar.touch()
 
-    with (
-        patch('naturtag.storage.setup.PACKAGED_TAXON_DB', corrupt_tar),
-        patch('naturtag.storage.setup.TarFile') as mock_tarfile_cls,
-    ):
+    with patch('naturtag.storage.setup.TarFile') as mock_tarfile_cls:
         mock_tarfile_cls.open.return_value.__enter__.side_effect = tarfile.TarError('bad file')
 
         with pytest.raises(tarfile.TarError):
             _load_taxon_db(db_path, download=False)
 
-    assert not corrupt_tar.exists()
+    assert corrupt_tar.exists() is is_packaged
+
+
+@pytest.mark.parametrize(
+    'cache, download, expected_requests',
+    [('valid', False, 0), ('valid', True, 0), ('missing', True, 1), ('corrupt', True, 1)],
+)
+def test_setup__recover_corrupt_package(
+    db_path: Path,
+    packaged_archive: Path,
+    requests_mock: Mocker,
+    cache: str,
+    download: bool,
+    expected_requests: int,
+) -> None:
+    packaged_archive.write_bytes(b'corrupt package')
+    cached = db_path.parent / packaged_archive.name
+    data = BytesIO()
+    with tarfile.open(fileobj=data, mode='w:gz') as tar:
+        for name, content in (
+            ('taxon.csv', b'id,name\n42,Corvus\n'),
+            ('taxon_fts.csv', b'taxon_id,name\n42,Corvus\n'),
+        ):
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            tar.addfile(member, BytesIO(content))
+    if cache == 'valid':
+        cached.write_bytes(data.getvalue())
+    elif cache == 'corrupt':
+        cached.write_bytes(b'corrupt cache')
+    requests_mock.get(TAXON_DB_URL, content=data.getvalue())
+
+    setup(db_path, download=download)
+
+    assert requests_mock.call_count == expected_requests
+    assert packaged_archive.read_bytes() == b'corrupt package'
+    assert cached.read_bytes() == data.getvalue()
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute('SELECT name FROM taxon WHERE id=42').fetchone() == ('Corvus',)
+        assert conn.execute('SELECT name FROM taxon_fts').fetchone() == ('Corvus',)
 
 
 def test_download_taxon_db(tmp_path, requests_mock):
@@ -221,8 +287,7 @@ def test_download_taxon_db(tmp_path, requests_mock):
     content = b'x' * (1024 * 1024)
     requests_mock.get(TAXON_DB_URL, content=content)
 
-    with patch('naturtag.storage.setup.PACKAGED_TAXON_DB', dest):
-        _download_taxon_db()
+    _download_taxon_db(dest)
 
     assert dest.stat().st_size == len(content)
 
@@ -232,11 +297,10 @@ def test_download_taxon_db__error(tmp_path):
     mock_response.raise_for_status.side_effect = requests.HTTPError('404 Not Found')
 
     with (
-        patch('naturtag.storage.setup.PACKAGED_TAXON_DB', tmp_path / 'taxonomy.tar.gz'),
         patch('naturtag.storage.setup.requests.get') as mock_get,
         patch('builtins.open', create=True),
     ):
         mock_get.return_value.__enter__.return_value = mock_response
 
         with pytest.raises(requests.HTTPError):
-            _download_taxon_db()
+            _download_taxon_db(tmp_path / 'taxonomy.tar.gz')

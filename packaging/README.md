@@ -20,10 +20,10 @@ Artifacts:
   * [pyinaturalist_convert.fts](https://pyinaturalist-convert.readthedocs.io/en/stable/modules/fts.html)
 * Run `export_taxa.sh` to export:
   * Subset (English language, common species only): commit to `assets/data/taxonomy.tar.gz`
-  * Full db: upload to `taxonomy-full.tar.gz` to GitHub Releases
+  * Full db: upload `taxonomy_full.tar.gz` to GitHub Releases
 
 ## Release
 * Create and push new git tag. This will trigger jobs to build packages and create a new GitHub release.
 * Most release assets will be built by the CI job, except for the following, which must be uploaded manually:
-  * Full taxonomy db (`taxonomy-full.tar.gz`)
+  * Full taxonomy db (`taxonomy_full.tar.gz`)
 * Publish the GitHub release (by default, it will be created in draft mode)

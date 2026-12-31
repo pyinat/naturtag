@@ -1,8 +1,9 @@
-import glob
 import shutil
-import sys
+import tomllib
+from importlib.util import find_spec
 from pathlib import Path
 
+from packaging.version import Version
 from PyInstaller.compat import is_darwin, is_linux, is_win
 from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 
@@ -13,53 +14,51 @@ ICONS_DIR = ASSETS_DIR / 'icons'
 ASSETS_DATA_DIR = ASSETS_DIR / 'data'
 PACKAGE_DIR = PROJECT_DIR / 'naturtag'
 
-# Detect the active Python environment's site-packages for pyexiv2 binaries
-VENV_DIR = Path(sys.prefix)
+with open(PROJECT_DIR / 'pyproject.toml', 'rb') as f:
+    APP_VERSION = tomllib.load(f)['project']['version']
 
-LIB_DIR_WIN = VENV_DIR / 'Lib' / 'site-packages' / 'pyexiv2' / 'lib'
-LIB_DIR_NIX = VENV_DIR / 'lib' / f'python{sys.version_info.major}.{sys.version_info.minor}' / 'site-packages' / 'pyexiv2' / 'lib'
-
-# Directory for rawpy bundled libraries (sibling to rawpy package)
-RAWPY_LIBS_DIR_WIN = VENV_DIR / 'Lib' / 'site-packages' / 'rawpy.libs'
-RAWPY_LIBS_DIR_NIX = VENV_DIR / 'lib' / f'python{sys.version_info.major}.{sys.version_info.minor}' / 'site-packages' / 'rawpy.libs'
+# Locate pyexiv2 binaries from the installed package, wherever the active environment keeps it
+PYEXIV2_LIB_DIR = Path(find_spec('pyexiv2').origin).parent / 'lib'
 
 
-def collect_rawpy_libs(lib_dir: Path, file_extension: str) -> list:
-    """Collect rawpy bundled libraries using glob patterns
+def get_win_version_info(version: str, exe_name: str):
+    """Build a Windows version resource, shown in the executable's file properties"""
+    from PyInstaller.utils.win32.versioninfo import (
+        FixedFileInfo,
+        StringFileInfo,
+        StringStruct,
+        StringTable,
+        VarFileInfo,
+        VarStruct,
+        VSVersionInfo,
+    )
 
-    PyInstaller doesn't expand shell wildcards in binary specs, so we need to
-    use glob.glob to find matching files and return them as individual entries.
-
-    Note: Versioned libraries use patterns like 'libraw_r*.so.*' to match
-    files with version suffixes (e.g., libraw_r.so.24.0.0)
-    """
-    if not lib_dir.exists():
-        return []
-
-    # Collect libraries matching the required patterns
-    # Use .* pattern to match version suffixes like .24.0.0
-    patterns = [
-        f'libraw_r*.{file_extension}.*',  # Main LibRaw library
-        f'liblcms2*.{file_extension}.*',  # Color management
-        f'libjpeg*.{file_extension}.*',  # JPEG support
-        f'libjasper*.{file_extension}.*',  # JPEG-2000 support
-        f'libgomp*.{file_extension}.*',  # GCC OpenMP runtime
-    ]
-
-    collected = []
-    for pattern in patterns:
-        matched_files = glob.glob(str(lib_dir / pattern))
-        for matched_file in matched_files:
-            collected.append((matched_file, 'rawpy.libs'))
-
-    if not collected:
-        print(f'WARNING: No rawpy libraries found in {lib_dir}')
-        print('RAW image support will not work in packaged executable')
-
-    return collected
+    # Windows requires a numeric 4-part version; pre-release/dev suffixes are dropped
+    version_tuple = (Version(version).release + (0, 0, 0, 0))[:4]
+    return VSVersionInfo(
+        ffi=FixedFileInfo(filevers=version_tuple, prodvers=version_tuple),
+        kids=[
+            StringFileInfo(
+                [
+                    StringTable(
+                        '040904B0',
+                        [
+                            StringStruct('CompanyName', 'pyinat'),
+                            StringStruct('FileDescription', 'Naturtag'),
+                            StringStruct('FileVersion', version),
+                            StringStruct('InternalName', exe_name),
+                            StringStruct('OriginalFilename', f'{exe_name}.exe'),
+                            StringStruct('ProductName', 'Naturtag'),
+                            StringStruct('ProductVersion', version),
+                        ],
+                    )
+                ]
+            ),
+            VarFileInfo([VarStruct('Translation', [1033, 1200])]),
+        ],
+    )
 
 
-binaries = []
 datas = [
     (str(ICONS_DIR / '*.ico'), 'assets/icons'),
     (str(ICONS_DIR / '*.png'), 'assets/icons'),
@@ -68,36 +67,55 @@ datas = [
     (str(ASSETS_DATA_DIR / '*.tar.gz'), 'assets/data'),
 ]
 
-# Define platform-specific dependencies
+# Define platform-specific dependencies.
+# Note: rawpy's bundled libraries (LibRaw, lcms2, etc.) don't need to be listed here; PyInstaller
+# finds and collects them via binary dependency analysis of rawpy's extension module.
 if is_win:
     binaries = [
-        (str(LIB_DIR_WIN / 'exiv2.dll'), 'pyexiv2/lib'),
-        (str(LIB_DIR_WIN / 'exiv2api.pyd'), 'pyexiv2/lib'),
+        (str(PYEXIV2_LIB_DIR / 'exiv2.dll'), 'pyexiv2/lib'),
+        (str(PYEXIV2_LIB_DIR / 'exiv2api.pyd'), 'pyexiv2/lib'),
     ]
-    # Bundle rawpy's bundled LibRaw libraries
-    binaries += collect_rawpy_libs(RAWPY_LIBS_DIR_WIN, 'dll')
 elif is_darwin:
     binaries = [
-        (str(LIB_DIR_NIX / 'libexiv2.dylib'), 'pyexiv2/lib'),
-        (str(LIB_DIR_NIX / 'exiv2api.so'), 'pyexiv2/lib'),
+        (str(PYEXIV2_LIB_DIR / 'libexiv2.dylib'), 'pyexiv2/lib'),
+        (str(PYEXIV2_LIB_DIR / 'exiv2api.so'), 'pyexiv2/lib'),
     ]
-    # Bundle rawpy's bundled LibRaw libraries
-    binaries += collect_rawpy_libs(RAWPY_LIBS_DIR_NIX, 'dylib')
 elif is_linux:
     # pyexiv2/lib/__init__.py loads libexiv2.so by path (via ctypes.CDLL), then imports
     # exiv2api.so which has a dynamic dependency on libexiv2.so.28 (its SONAME). Both
     # names must exist in the same directory so the dynamic linker resolves the SONAME.
-    _libexiv2_soname = LIB_DIR_NIX / 'libexiv2.so.28'
-    shutil.copy2(str(LIB_DIR_NIX / 'libexiv2.so'), str(_libexiv2_soname))
+    # The SONAME copy is made in the build dir, to avoid modifying the installed package.
+    _workpath = Path(workpath)
+    _workpath.mkdir(parents=True, exist_ok=True)
+    _libexiv2_soname = _workpath / 'libexiv2.so.28'
+    shutil.copy2(PYEXIV2_LIB_DIR / 'libexiv2.so', _libexiv2_soname)
     binaries = [
-        (str(LIB_DIR_NIX / 'libexiv2.so'), 'pyexiv2/lib'),
+        (str(PYEXIV2_LIB_DIR / 'libexiv2.so'), 'pyexiv2/lib'),
         (str(_libexiv2_soname), 'pyexiv2/lib'),
-        (str(LIB_DIR_NIX / 'exiv2api.so'), 'pyexiv2/lib'),
+        (str(PYEXIV2_LIB_DIR / 'exiv2api.so'), 'pyexiv2/lib'),
     ]
-    # Bundle rawpy's bundled LibRaw libraries
-    binaries += collect_rawpy_libs(RAWPY_LIBS_DIR_NIX, 'so')
 else:
     raise NotImplementedError
+
+# Dev/build-time packages that are only imported lazily or optionally by runtime code (e.g., pandas
+# by pyinaturalist_convert's conversion functions; IPython by rich; babel by naturtag.utils.i18n to
+# generate locales.json; psutil by numpy.testing). Excluded so they aren't bundled when present in
+# the build environment.
+# Also excludes unused Qt modules that qtpy (used by qtawesome) imports optionally.
+EXCLUDES = [
+    'babel',
+    'IPython',
+    'pandas',
+    'psutil',
+    'pyarrow',
+    'PySide6.QtDataVisualization',
+    'PySide6.QtOpenGL',
+    'PySide6.QtOpenGLWidgets',
+]
+
+# Imports that PyInstaller can't detect: pyinaturalist_convert's alembic env.py is collected as a data
+# file (loaded by alembic at runtime), so its imports aren't analyzed
+HIDDEN_IMPORTS = ['logging.config']
 
 # Ensure package metadata is available for importlib.metadata
 datas += copy_metadata('naturtag')
@@ -109,11 +127,12 @@ a = Analysis(
     pathex=[str(PROJECT_DIR)],
     binaries=binaries,
     datas=datas,
-    hiddenimports=[],
-    hookspath=[],
+    hiddenimports=HIDDEN_IMPORTS,
+    # Local hook overrides; see packaging/hooks/ for details
+    hookspath=[str(PROJECT_DIR / 'packaging' / 'hooks')],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=EXCLUDES,
     noarchive=False,
 )
 
@@ -134,13 +153,14 @@ def make_exe(name: str, console: bool) -> EXE:
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
-        upx=True,
+        upx=False,
         console=console,
         disable_windowed_traceback=False,
         argv_emulation=False,
         target_arch=None,
         codesign_identity=None,
         entitlements_file=None,
+        version=get_win_version_info(APP_VERSION, name) if is_win else None,
     )
 
 
@@ -156,7 +176,7 @@ coll = COLLECT(
     a.datas,
     name=PROJECT_NAME,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
 )
 app = BUNDLE(
@@ -164,4 +184,6 @@ app = BUNDLE(
     name=f'{PROJECT_NAME}.app',
     icon=str(ICONS_DIR / 'logo.icns'),
     bundle_identifier='org.pyinat.naturtag',
+    # CFBundleShortVersionString must be numeric (e.g. '0.10.0', not '0.10.0.dev1')
+    version=Version(APP_VERSION).base_version,
 )

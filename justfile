@@ -73,10 +73,11 @@ clean:
 export-taxa:
     ./packaging/export_taxa.sh
 
-# Build pyinstaller package and bundle taxonomy data
+# Build pyinstaller package and portable tar.gz archive (ad-hoc signed on macOS)
 build-pyinstaller:
-    uv run pyinstaller -y packaging/naturtag.spec
-    ./packaging/bundle_taxonomy.sh
+    uv run --no-dev pyinstaller -y packaging/naturtag.spec
+    {{ if os() == "macos" { "./packaging/sign_macos.sh" } else { "" } }}
+    ./packaging/archive_pyinstaller.sh
 
 # Build all Linux packages
 build-linux-pkgs:
@@ -94,4 +95,4 @@ build-dmg:
 
 # Get current application version
 version:
-    @uv run python packaging/get_version.py
+    @uv version --short

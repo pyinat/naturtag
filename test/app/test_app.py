@@ -19,6 +19,17 @@ def test_main__version(capsys):
     assert 'naturtag v' in capsys.readouterr().out
 
 
+@pytest.mark.parametrize('result', [0, 1])
+def test_main__self_test(result):
+    with (
+        patch('sys.argv', ['naturtag', '--self-test']),
+        patch('naturtag.app.app.run_self_test', return_value=result),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        main()
+    assert exc_info.value.code == result
+
+
 @pytest.fixture
 def window(qtbot, mock_app):
     win = MainWindow(mock_app)
