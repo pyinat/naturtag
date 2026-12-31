@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import pytest
+import shiboken6
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent, QWindow
 from PySide6.QtWidgets import QLineEdit, QMessageBox, QWidget
@@ -564,3 +565,35 @@ def test_open_about__parent(window):
         window.open_about()
     mock_exec.assert_called_once()
     assert window.findChildren(QMessageBox, options=Qt.FindDirectChildrenOnly)
+
+
+@pytest.mark.parametrize(
+    'signal, value, expected_text',
+    [
+        ('on_result', ('2.0.0', 'https://example.org/release'), 'https://example.org/release'),
+        ('on_result', None, "You're running the latest version (v1.0.0)"),
+        ('on_error', OSError('offline'), 'Could not check for updates'),
+    ],
+    ids=['update-available', 'up-to-date', 'error'],
+)
+def test_check_for_updates(window, mock_app, signal, value, expected_text):
+    """The update dialog shows the result of the update check once it finishes"""
+    mock_app.state.version = '1.0.0'
+    window.check_for_updates()
+    dialog = window.findChildren(QMessageBox, options=Qt.FindDirectChildrenOnly)[-1]
+    assert dialog.text() == 'Checking for updates...'
+    assert dialog.standardButtons() == QMessageBox.Cancel
+
+    getattr(mock_app._futures[-1], signal).emit(value)
+
+    assert expected_text in dialog.text()
+    assert dialog.standardButtons() == QMessageBox.Ok
+
+
+def test_check_for_updates__dialog_closed(window, mock_app):
+    """A result that arrives after the dialog is deleted is ignored"""
+    window.check_for_updates()
+    dialog = window.findChildren(QMessageBox, options=Qt.FindDirectChildrenOnly)[-1]
+    shiboken6.delete(dialog)
+
+    mock_app._futures[-1].on_result.emit(None)

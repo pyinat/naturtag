@@ -4,8 +4,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
+from pyinaturalist import Taxon
 
 from naturtag.cli import (
+    TaxonParam,
     main,
     print_all_metadata,
     search_taxa_by_name,
@@ -280,3 +282,24 @@ def test_search_taxa_by_name__multiple_results(mock_autocomplete, choice, expect
     mock_autocomplete.return_value = {'results': SAMPLE_TAXON_RESULTS}
     with patch('naturtag.cli.click.prompt', return_value=choice):
         assert search_taxa_by_name('foo') == expected_id
+
+
+def test_taxon_param__shell_complete():
+    """Autocomplete results are grouped by taxon ID, with all matching names shown as help text"""
+    results = [
+        Taxon(id=1, name='Danaus plexippus'),
+        Taxon(id=1, name='Monarch'),
+        Taxon(id=2, name='Danaus gilippus'),
+    ]
+
+    with (
+        patch('naturtag.cli.Settings.read'),
+        patch('naturtag.cli.TaxonAutocompleter') as mock_autocompleter,
+    ):
+        mock_autocompleter.return_value.search.return_value = results
+        items = TaxonParam().shell_complete(MagicMock(), MagicMock(), 'danaus')
+
+    assert [(item.value, item.help) for item in items] == [
+        (1, 'Danaus plexippus | Monarch'),
+        (2, 'Danaus gilippus'),
+    ]
