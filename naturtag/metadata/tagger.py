@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Iterable, Optional, Protocol
 
+from attr import define, field
 from pyinaturalist import Observation
 
 from naturtag.constants import PathOrStr
@@ -78,6 +79,21 @@ class SourceLookup:
         return result
 
 
+@define
+class PairResult:
+    """Result of tagging or refreshing an :py:class:`.ImagePair`"""
+
+    companion: Optional[DerivedMetadata] = None  #: Set if the companion image was written
+    raw: Optional[DerivedMetadata] = None  #: Set if the paired RAW file was written
+    #: Files that couldn't be read or written, with an error message for each
+    failures: dict[Path, str] = field(factory=dict)
+
+    @property
+    def written(self) -> list[DerivedMetadata]:
+        """Metadata for each file that was written"""
+        return [m for m in (self.companion, self.raw) if m is not None]
+
+
 def tag_images(
     image_paths: Iterable[PathOrStr],
     observation_id: Optional[int] = None,
@@ -87,7 +103,7 @@ def tag_images(
     client: Optional[ObservationSource] = None,
     settings: Optional[Settings] = None,
     *,
-    failed_paths: Optional[list[Path]] = None,
+    failures: Optional[dict[Path, str]] = None,
 ) -> list[DerivedMetadata]:
     """
     Get taxonomy tags from an iNaturalist observation or taxon, and write them to local image
@@ -112,7 +128,8 @@ def tag_images(
         recursive: Recursively search subdirectories for valid image files
         include_sidecars: Allow loading a sidecar file without an associated image
         settings: Settings for metadata types to generate
-        failed_paths: Optional list to populate with any paths that failed to write
+        failures: Optional dict to populate with any files that couldn't be read or written, with
+            an error message for each
 
     Returns:
         Updated image metadata for each image
@@ -126,7 +143,7 @@ def tag_images(
             include_sidecars,
             client,
             settings,
-            failed_paths=failed_paths,
+            failures=failures,
         )
     )
 
@@ -140,7 +157,7 @@ def _tag_images_iter(
     client: Optional[ObservationSource] = None,
     settings: Optional[Settings] = None,
     *,
-    failed_paths: Optional[list[Path]] = None,
+    failures: Optional[dict[Path, str]] = None,
 ) -> Iterator[DerivedMetadata]:
     """Same as :py:func:`tag_images`, but returns an iterator"""
     settings = settings or Settings.read()
@@ -163,37 +180,24 @@ def _tag_images_iter(
     )
 
     for pair in get_image_pairs(paths):
-        yield from _tag_pair(pair, observation, settings, failed_paths)
+        result = _tag_pair(pair, observation, settings)
+        if failures is not None:
+            failures.update(result.failures)
+        yield from result.written
 
 
-def _tag_pair(
-    pair: ImagePair,
-    observation: Observation,
-    settings: Settings,
-    failed_paths: Optional[list[Path]],
-) -> Iterator[DerivedMetadata]:
-    """Tag a companion image and its optional paired RAW file, tracking any failed paths.
-    Each file is read and written independently, so a failure on one doesn't prevent tagging the
-    other.
+def _tag_pair(pair: ImagePair, observation: Observation, settings: Settings) -> PairResult:
+    """Tag a companion image and its optional paired RAW file. Each file is read and written
+    independently, so a failure on one doesn't prevent tagging the other.
     """
-    companion_meta = _read_metadata(pair.image_path)
-    raw_meta = _read_metadata(pair.raw_path) if pair.raw_path else None
+    failures: dict[Path, str] = {}
+    companion_meta = _read_metadata(pair.image_path, failures)
+    raw_meta = _read_metadata(pair.raw_path, failures) if pair.raw_path else None
     # Update existing metadata in place, so any stale DwC tags from previous tagging are removed
     for meta in (companion_meta, raw_meta):
         if meta is not None:
             _apply_observation(meta, observation, settings)
-
-    companion_ok, raw_ok = _write_pair(companion_meta, raw_meta, settings)
-    for path, meta, ok in (
-        (pair.image_path, companion_meta, companion_ok),
-        (pair.raw_path, raw_meta, raw_ok),
-    ):
-        if path is None:
-            continue
-        if ok and meta is not None:
-            yield meta
-        elif failed_paths is not None:
-            failed_paths.append(path)
+    return _write_pair(companion_meta, raw_meta, settings, failures)
 
 
 def refresh_tags(
@@ -201,6 +205,8 @@ def refresh_tags(
     recursive: bool = False,
     client: Optional[iNatDbClient] = None,
     settings: Optional[Settings] = None,
+    *,
+    failures: Optional[dict[Path, str]] = None,
 ) -> list[DerivedMetadata]:
     """Refresh metadata for previously tagged images with latest observation and/or taxon data.
 
@@ -214,11 +220,14 @@ def refresh_tags(
         image_paths: Paths to images to tag
         recursive: Recursively search subdirectories for valid image files
         settings: Settings for metadata types to generate
+        failures: Optional dict to populate with any files that couldn't be read or written, with
+            an error message for each. Images that are skipped (with no IDs to refresh from, or
+            no records found for their IDs) aren't included.
 
     Returns:
         Updated metadata for each image that was successfully refreshed
     """
-    return [i for i in _refresh_tags_iter(image_paths, recursive, client, settings) if i]
+    return list(_refresh_tags_iter(image_paths, recursive, client, settings, failures=failures))
 
 
 def _refresh_tags_iter(
@@ -226,7 +235,9 @@ def _refresh_tags_iter(
     recursive: bool = False,
     client: Optional[iNatDbClient] = None,
     settings: Optional[Settings] = None,
-) -> Iterator[DerivedMetadata | None]:
+    *,
+    failures: Optional[dict[Path, str]] = None,
+) -> Iterator[DerivedMetadata]:
     """Same as :py:func:`refresh_tags`, but returns an iterator"""
     settings = settings or Settings.read()
     client = client or iNatDbClient(settings.db_path)
@@ -234,12 +245,10 @@ def _refresh_tags_iter(
         image_paths, recursive, create_sidecars=settings.sidecar, include_raw=True
     )
     for pair in get_image_pairs(paths):
-        companion_result, raw_result = _refresh_pair(
-            _read_metadata(pair.image_path), client, settings, raw_path=pair.raw_path
-        )
-        yield companion_result
-        if raw_result is not None:
-            yield raw_result
+        result = _refresh_pair(pair, client, settings)
+        if failures is not None:
+            failures.update(result.failures)
+        yield from result.written
 
 
 def refresh_metadata_tags(
@@ -248,6 +257,7 @@ def refresh_metadata_tags(
     settings: Settings,
     *,
     raw_path: Optional[Path] = None,
+    failures: Optional[dict[Path, str]] = None,
 ) -> Optional[DerivedMetadata]:
     """Refresh existing metadata for a single image, and its paired RAW file, if any.
 
@@ -257,44 +267,46 @@ def refresh_metadata_tags(
     Args:
         metadata: Previously loaded metadata for the companion (displayed) image path
         raw_path: A RAW file sharing a basename with ``metadata``'s image, to refresh alongside it
+        failures: Optional dict to populate with either file, if it couldn't be read or written,
+            with an error message
 
     Returns:
         Updated metadata for the companion image if existing IDs were found and its write
         succeeded, otherwise ``None``
     """
-    companion_result, _ = _refresh_pair(metadata, client, settings, raw_path=raw_path)
-    return companion_result
+    pair = ImagePair(metadata.image_path, raw_path)
+    result = _refresh_pair(pair, client, settings, metadata=metadata)
+    if failures is not None:
+        failures.update(result.failures)
+    return result.companion
 
 
 def _refresh_pair(
-    metadata: Optional[DerivedMetadata],
+    pair: ImagePair,
     client: ObservationSource,
     settings: Settings,
-    *,
-    raw_path: Optional[Path] = None,
-) -> tuple[Optional[DerivedMetadata], Optional[DerivedMetadata]]:
+    metadata: Optional[DerivedMetadata] = None,
+) -> PairResult:
     """Refresh a companion image's metadata and its paired RAW file's, if any.
 
     Each file is refreshed from its own existing IDs, or from its partner's if it has none. Each
     file is also read and written independently, so a failure on one doesn't prevent refreshing
-    the other.
+    the other. A file is skipped if there are no IDs to refresh it from, or no records are found
+    for its IDs; skipped files aren't failures.
 
     Args:
-        metadata: Previously loaded metadata for the companion image, or ``None`` if it couldn't
-            be read
-        raw_path: A RAW file sharing a basename with the companion, to refresh alongside it
-
-    Returns:
-        ``(companion_result, raw_result)``. Each is ``None`` if no IDs were found for that file,
-        no records could be looked up for them, or its write failed; ``raw_result`` is ``None``
-        whenever there's no paired RAW file.
+        metadata: Previously loaded metadata for the companion image. If not given, it's read from
+            ``pair.image_path``.
     """
-    raw_meta = _read_metadata(raw_path) if raw_path else None
+    failures: dict[Path, str] = {}
+    if metadata is None:
+        metadata = _read_metadata(pair.image_path, failures)
+    raw_meta = _read_metadata(pair.raw_path, failures) if pair.raw_path else None
     companion_ids = _get_ids(metadata)
     raw_ids = _get_ids(raw_meta)
     if companion_ids is None and raw_ids is None:
-        logger.debug(f'No IDs found in {metadata.image_path if metadata else raw_path}')
-        return None, None
+        logger.debug(f'No IDs found in {pair.image_path}')
+        return PairResult(failures=failures)
 
     # Fetch once per distinct set of IDs, so a pair with matching IDs only needs one lookup
     observations: dict[LookupKey, Optional[Observation]] = {}
@@ -317,8 +329,7 @@ def _refresh_pair(
 
     companion_meta = _refresh_one(metadata, companion_ids or raw_ids)
     raw_meta = _refresh_one(raw_meta, raw_ids or companion_ids)
-    companion_ok, raw_ok = _write_pair(companion_meta, raw_meta, settings)
-    return (companion_meta if companion_ok else None), (raw_meta if raw_ok else None)
+    return _write_pair(companion_meta, raw_meta, settings, failures)
 
 
 def _get_ids(metadata: Optional[DerivedMetadata]) -> Optional[LookupKey]:
@@ -343,31 +354,33 @@ def _write_pair(
     companion_meta: Optional[DerivedMetadata],
     raw_meta: Optional[DerivedMetadata],
     settings: Settings,
-) -> tuple[bool, bool]:
+    failures: dict[Path, str],
+) -> PairResult:
     """Write metadata to a companion image and its optional paired RAW file. Both writes are
-    attempted, even if the other fails. A ``None`` value for either is skipped and counted as a
-    failure.
+    attempted, even if the other fails. A ``None`` value for either is skipped.
 
-    A RAW file sharing a basename with its companion shares one physical sidecar file. When XMP
-    writes are enabled, the RAW file is that shared sidecar's owner and writes it as part of its
-    normal write; if the RAW's write fails, the sidecar is recovered from the companion's
-    already-merged metadata, since both were merged from the same source data. Otherwise, the
-    RAW's write doesn't include XMP tags, so the companion writes the sidecar as usual.
+    A RAW file and its companion share one sidecar file, unless either one already has its own
+    ``{basename}.{ext}.xmp`` sidecar. When XMP writes are enabled, the RAW file is that shared
+    sidecar's owner and writes it as part of its normal write; if the RAW's write fails, the
+    sidecar is recovered from the companion's already-merged metadata, since both were merged from
+    the same source data. Otherwise, the RAW's write doesn't include XMP tags, so the companion
+    writes the sidecar as usual.
 
-    Returns:
-        ``(companion_ok, raw_ok)``. ``raw_ok`` is always ``False`` when there is no RAW file.
+    Args:
+        failures: Failures found so far for this pair (for example, while reading). Any write
+            failures are added to it, and it's included in the result.
     """
     raw_owns_sidecar = bool(
         companion_meta is not None
         and raw_meta is not None
         and settings.sidecar
         and settings.xmp
-        and _is_same_sidecar(companion_meta, raw_meta)
+        and companion_meta.sidecar_path == raw_meta.sidecar_path
     )
     companion_ok = companion_meta is not None and _write_one(
-        companion_meta, settings, settings.sidecar and not raw_owns_sidecar
+        companion_meta, settings, settings.sidecar and not raw_owns_sidecar, failures
     )
-    raw_ok = raw_meta is not None and _write_one(raw_meta, settings, settings.sidecar)
+    raw_ok = raw_meta is not None and _write_one(raw_meta, settings, settings.sidecar, failures)
 
     if raw_owns_sidecar and not raw_ok:
         # RAW owned the shared sidecar and failed before writing it; recover it from the
@@ -379,50 +392,35 @@ def _write_pair(
             )
         except RuntimeError, OSError:
             logger.exception(f'Also failed sidecar fallback for {companion_meta.image_path}')
-    return companion_ok, raw_ok
+    return PairResult(
+        companion=companion_meta if companion_ok else None,
+        raw=raw_meta if raw_ok else None,
+        failures=failures,
+    )
 
 
-def _is_same_sidecar(companion_meta: DerivedMetadata, raw_meta: DerivedMetadata) -> bool:
-    """Determine if a companion image and its paired RAW file share one physical sidecar file.
-    Pairs are matched by basename case-insensitively, so their sidecar paths may differ only in
-    case, which is the same file on a case-insensitive filesystem.
-    """
-    companion_sidecar, raw_sidecar = companion_meta.sidecar_path, raw_meta.sidecar_path
-    if companion_sidecar == raw_sidecar:
-        return True
-    if str(companion_sidecar).casefold() != str(raw_sidecar).casefold():
-        return False
-    return _is_case_insensitive_fs(companion_meta.image_path)
-
-
-def _is_case_insensitive_fs(path: Path) -> bool:
-    """Determine if the filesystem containing an existing file ignores case in file names"""
-    variant = path.with_name(path.name.swapcase())
-    if variant == path:
-        return False
-    try:
-        return variant.samefile(path)
-    except OSError:
-        return False
-
-
-def _read_metadata(path: Path) -> Optional[DerivedMetadata]:
-    """Read existing metadata for a single file.
+def _read_metadata(path: Path, failures: dict[Path, str]) -> Optional[DerivedMetadata]:
+    """Read existing metadata for a single file. If it can't be read, its error is added to
+    ``failures``.
 
     Returns:
         Metadata for the file, or ``None`` if it couldn't be read
     """
     try:
         return DerivedMetadata(path)
-    except RuntimeError, OSError:
+    except (RuntimeError, OSError) as e:
         # RuntimeError: exiv2 read failure (corrupted metadata)
         # OSError: file I/O failure (permissions, missing file)
         logger.exception(f'Failed to read metadata from {path}')
+        failures[path] = str(e) or type(e).__name__
         return None
 
 
-def _write_one(metadata: DerivedMetadata, settings: Settings, write_sidecar: bool) -> bool:
-    """Write metadata to a single file.
+def _write_one(
+    metadata: DerivedMetadata, settings: Settings, write_sidecar: bool, failures: dict[Path, str]
+) -> bool:
+    """Write metadata to a single file. If it can't be written, its error is added to
+    ``failures``.
 
     Returns:
         True if the write succeeded.
@@ -435,10 +433,11 @@ def _write_one(metadata: DerivedMetadata, settings: Settings, write_sidecar: boo
             write_sidecar=write_sidecar,
         )
         return True
-    except RuntimeError, OSError:
+    except (RuntimeError, OSError) as e:
         # RuntimeError: exiv2 write failure (locked/corrupted file)
         # OSError: sidecar-stub file I/O failure (permissions, disk full)
         logger.exception(f'Failed to write {metadata.image_path}')
+        failures[metadata.image_path] = str(e) or type(e).__name__
         return False
 
 

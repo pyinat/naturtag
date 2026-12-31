@@ -170,13 +170,13 @@ def tag(
     # Run first-time setup if necessary
     setup()
 
-    failed_paths: list[Path] = []
+    failures: dict[Path, str] = {}
     result_iter = _tag_images_iter(
         image_paths,
         observation_id=observation,
         taxon_id=taxon,
         include_sidecars=True,
-        failed_paths=failed_paths,
+        failures=failures,
     )
     if image_paths:
         metadata_objs = list(
@@ -188,7 +188,7 @@ def tag(
             )
         )
         if not metadata_objs:
-            _report_and_exit_on_tag_failures(ctx, failed_paths)
+            _report_failures_and_exit(ctx, failures, 'tag')
             click.secho('No search results found', fg='red')
             return
         click.echo(f'{len(metadata_objs)} images tagged')
@@ -202,13 +202,14 @@ def tag(
     if not image_paths or ctx.meta['verbose'] or flickr:
         print_metadata(list(metadata_objs)[0].keyword_meta, flickr)
 
-    _report_and_exit_on_tag_failures(ctx, failed_paths)
+    _report_failures_and_exit(ctx, failures, 'tag')
 
 
 @main.command()
+@click.pass_context
 @click.option('-r', '--recursive', is_flag=True, help='Recursively search subdirectories')
 @click.argument('image_paths', nargs=-1)
-def refresh(recursive, image_paths):
+def refresh(ctx, recursive, image_paths):
     """Refresh metadata for previously tagged images.
 
     Use this command for images that have been previously tagged images with at least a taxon or
@@ -228,15 +229,18 @@ def refresh(recursive, image_paths):
     # Run first-time setup if necessary
     setup()
 
-    result_iter = _refresh_tags_iter(image_paths, recursive=recursive)
-    metadata_objs = track(
-        result_iter,
-        description='Refreshing tags...',
-        total=len(image_paths),
-        show_speed=False,
+    failures: dict[Path, str] = {}
+    result_iter = _refresh_tags_iter(image_paths, recursive=recursive, failures=failures)
+    metadata_objs = list(
+        track(
+            result_iter,
+            description='Refreshing tags...',
+            total=len(image_paths),
+            show_speed=False,
+        )
     )
-    metadata_objs = list(filter(None, metadata_objs))
     click.echo(f'{len(metadata_objs)} Images refreshed')
+    _report_failures_and_exit(ctx, failures, 'refresh')
 
 
 @main.group(name='setup')
@@ -432,12 +436,16 @@ def _install_bash_completion():
     print(f'source {completion_dir}/*.bash\n')
 
 
-def _report_and_exit_on_tag_failures(ctx, failed_paths: list[Path]):
-    """Print a summary of any paths that failed to tag"""
-    if not failed_paths:
+def _report_failures_and_exit(ctx: click.Context, failures: dict[Path, str], action: str):
+    """If any files couldn't be read or written, list them with their errors and exit with an
+    error code
+
+    Args:
+        action: The operation that failed, for the message (``'tag'`` or ``'refresh'``)
+    """
+    if not failures:
         return
-    click.secho(
-        f'Failed to tag {len(failed_paths)} image(s): ' + ', '.join(str(p) for p in failed_paths),
-        fg='red',
-    )
+    click.secho(f'Failed to {action} {len(failures)} image(s):', fg='red')
+    for path, error in failures.items():
+        click.secho(f'  {path}: {error}', fg='red')
     ctx.exit(1)

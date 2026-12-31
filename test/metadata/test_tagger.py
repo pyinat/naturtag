@@ -399,12 +399,14 @@ def test_refresh_tags(image_path, settings):
 
 
 def test_refresh_tags__untagged(tmp_path, settings):
-    """Images without any observation or taxon IDs are skipped"""
+    """Images without any observation or taxon IDs are skipped, and not counted as failures"""
     raw_path = tmp_path / DEMO_RAW.name
     shutil.copy(DEMO_RAW, raw_path)
     client = _client(OBSERVATION)
+    failures: dict[Path, str] = {}
 
-    assert refresh_tags([raw_path], client=client, settings=settings) == []
+    assert refresh_tags([raw_path], client=client, settings=settings, failures=failures) == []
+    assert failures == {}
     client.from_id.assert_not_called()
     assert not raw_path.with_suffix('.xmp').exists()
 
@@ -492,26 +494,32 @@ def test_tag_images__raw_and_jpg_pair_retag_removes_stale_dwc(tmp_path, settings
 
 
 def test_refresh_metadata_tags__pair_not_found(tmp_path, mock_client, settings):
-    """If no records are found for a pair's IDs, neither file is written"""
+    """If no records are found for a pair's IDs, neither file is written, and neither is counted
+    as a failure
+    """
     jpg, raw, _ = _tag_raw_jpg_pair(tmp_path, mock_client, settings)
     sidecar = tmp_path / 'photo1.xmp'
     before = {p: p.read_bytes() for p in (jpg, raw, sidecar)}
     mock_client.from_id.return_value = None
+    failures: dict[Path, str] = {}
 
-    result = refresh_metadata_tags(DerivedMetadata(jpg), mock_client, settings, raw_path=raw)
+    result = refresh_metadata_tags(
+        DerivedMetadata(jpg), mock_client, settings, raw_path=raw, failures=failures
+    )
 
     assert result is None
+    assert failures == {}
     mock_client.from_id.assert_called_with(OBSERVATION.id, SPECIES.id)
     assert {p: p.read_bytes() for p in before} == before
 
 
-@pytest.mark.parametrize('pass_failed_paths', [False, True], ids=['no_out_param', 'with_out_param'])
+@pytest.mark.parametrize('pass_failures', [False, True], ids=['no_out_param', 'with_out_param'])
 def test_tag_images__one_path_failure_does_not_drop_other_results(
-    tmp_path, mock_client, settings, pass_failed_paths
+    tmp_path, mock_client, settings, pass_failures
 ):
     """A write failure on one path (e.g. a locked/corrupted file) doesn't discard results already
-    produced for other paths in the same batch. When the optional failed_paths out-param is
-    provided, it also collects the failed path."""
+    produced for other paths in the same batch. When the optional failures out-param is
+    provided, it also collects the failed path and its error."""
     jpg = tmp_path / 'a.jpg'
     jpg.write_bytes(DEMO_IMAGE.read_bytes())
     other = tmp_path / 'b.jpg'
@@ -524,27 +532,24 @@ def test_tag_images__one_path_failure_does_not_drop_other_results(
             raise RuntimeError('simulated corrupt file')
         return original_write(self, *args, **kwargs)
 
-    failed_paths = [] if pass_failed_paths else None
+    failures: Optional[dict[Path, str]] = {} if pass_failures else None
     with patch.object(DerivedMetadata, 'write', flaky_write):
         results = tag_images(
             [jpg, other],
             taxon_id=SPECIES.id,
             client=mock_client,
             settings=settings,
-            failed_paths=failed_paths,
+            failures=failures,
         )
 
     assert {m.image_path for m in results} == {other}
-    if pass_failed_paths:
-        assert failed_paths == [jpg]
+    if pass_failures:
+        assert failures == {jpg: 'simulated corrupt file'}
 
 
-def test_tag_images__raw_write_failure_excludes_raw_from_results_and_failed_paths(
-    tmp_path, mock_client, settings
-):
+def test_tag_images__raw_write_failure_excludes_raw_from_results(tmp_path, mock_client, settings):
     """A write failure on the paired RAW file doesn't discard the companion's already-successful
-    tag result, but the RAW file itself isn't reported as tagged and is recorded in
-    failed_paths."""
+    tag result, but the RAW file itself isn't reported as tagged and is recorded in failures."""
     jpg = tmp_path / 'photo1.jpg'
     jpg.write_bytes(DEMO_IMAGE.read_bytes())
     raw = tmp_path / 'photo1.ORF'
@@ -557,18 +562,18 @@ def test_tag_images__raw_write_failure_excludes_raw_from_results_and_failed_path
             raise RuntimeError('simulated corrupt RAW file')
         return original_write(self, *args, **kwargs)
 
-    failed_paths: list[Path] = []
+    failures: dict[Path, str] = {}
     with patch.object(DerivedMetadata, 'write', flaky_write):
         results = tag_images(
             [jpg, raw],
             taxon_id=SPECIES.id,
             client=mock_client,
             settings=settings,
-            failed_paths=failed_paths,
+            failures=failures,
         )
 
     assert {m.image_path for m in results} == {jpg}
-    assert failed_paths == [raw]
+    assert failures == {raw: 'simulated corrupt RAW file'}
 
 
 def test_tag_images__corrupt_shared_sidecar_reports_raw_failure(tmp_path, mock_client, settings):
@@ -576,7 +581,7 @@ def test_tag_images__corrupt_shared_sidecar_reports_raw_failure(tmp_path, mock_c
     reported as failed instead of tagged, while the companion's embedded write still succeeds."""
     (tmp_path / 'photo1.xmp').write_text('not valid XMP')
 
-    failed_paths: list[Path] = []
+    failures: dict[Path, str] = {}
     jpg = tmp_path / 'photo1.jpg'
     jpg.write_bytes(DEMO_IMAGE.read_bytes())
     raw = tmp_path / 'photo1.ORF'
@@ -586,11 +591,12 @@ def test_tag_images__corrupt_shared_sidecar_reports_raw_failure(tmp_path, mock_c
         taxon_id=SPECIES.id,
         client=mock_client,
         settings=settings,
-        failed_paths=failed_paths,
+        failures=failures,
     )
 
     assert {m.image_path for m in results} == {jpg}
-    assert failed_paths == [raw]
+    assert list(failures) == [raw]
+    assert failures[raw]  # exiv2's error message
 
 
 def test_tag_images__raw_and_jpg_pair_sidecar_only_writes_shared_sidecar(tmp_path, mock_client):
@@ -630,35 +636,6 @@ def test_tag_images__jpg_embedded_only_xmp_not_copied_to_shared_sidecar(
 
     jpg_meta = DerivedMetadata(jpg)
     assert jpg_meta.xmp.get('Xmp.dc.identifier') == 'pre-existing embedded tag'
-
-
-@pytest.mark.parametrize('case_insensitive_fs', [True, False])
-def test_tag_images__pair_with_mixed_case_basenames(
-    tmp_path, mock_client, settings, case_insensitive_fs
-):
-    """A pair whose basenames differ only in case shares one sidecar on a case-insensitive
-    filesystem, so jpg-embedded-only XMP must not reach the RAW's sidecar. On a case-sensitive
-    filesystem, each file gets its own sidecar.
-    """
-    jpg = tmp_path / 'IMG_0001.JPG'
-    jpg.write_bytes(DEMO_IMAGE.read_bytes())
-    raw = tmp_path / 'img_0001.ORF'
-    raw.write_bytes((SAMPLE_DATA_DIR / 'raw_without_sidecar.ORF').read_bytes())
-
-    pre_existing = DerivedMetadata(jpg)
-    pre_existing.update({'Xmp.dc.identifier': 'pre-existing embedded tag'})
-    pre_existing.write(write_exif=False, write_iptc=False, write_xmp=True, write_sidecar=False)
-
-    with patch(
-        'naturtag.metadata.tagger._is_case_insensitive_fs', return_value=case_insensitive_fs
-    ):
-        tag_images([jpg, raw], taxon_id=SPECIES.id, client=mock_client, settings=settings)
-
-    raw_sidecar_meta = DerivedMetadata(tmp_path / 'img_0001.xmp')
-    assert 'Xmp.dc.identifier' not in raw_sidecar_meta.xmp
-    assert DerivedMetadata(raw).taxon_id == SPECIES.id
-    # The companion only writes its own sidecar when it isn't shared with the RAW file
-    assert (tmp_path / 'IMG_0001.xmp').is_file() is not case_insensitive_fs
 
 
 def test_refresh_tags__no_raw_path_refreshes_only_companion(tmp_path, mock_client, settings):
@@ -816,22 +793,22 @@ def test_tag_images__pair_failure_does_not_block_other_file(
     tmp_path, mock_client, settings, failing_file, failing_method
 ):
     """When one file in a RAW+JPG pair can't be read or written, the other file is still tagged
-    (including the shared sidecar), and only the failed file is reported in failed_paths."""
+    (including the shared sidecar), and only the failed file is reported in failures."""
     jpg, raw = _copy_raw_jpg_pair(tmp_path)
     bad, good = (jpg, raw) if failing_file == 'jpg' else (raw, jpg)
 
-    failed_paths: list[Path] = []
+    failures: dict[Path, str] = {}
     with _fail_on(failing_method, bad):
         results = tag_images(
             [jpg, raw],
             taxon_id=SPECIES.id,
             client=mock_client,
             settings=settings,
-            failed_paths=failed_paths,
+            failures=failures,
         )
 
     assert [m.image_path for m in results] == [good]
-    assert failed_paths == [bad]
+    assert failures == {bad: 'simulated corrupt file'}
     assert DerivedMetadata(tmp_path / 'photo1.xmp').taxon_id == SPECIES.id
 
 
@@ -882,14 +859,18 @@ def test_refresh_tags_iter__pair_failure_does_not_block_other_file(
     tmp_path, mock_client, settings, failing_file, failing_method
 ):
     """When one file in a RAW+JPG pair can't be read or written, the other file is still
-    refreshed."""
+    refreshed, and only the failed file is reported in failures."""
     jpg, raw, _ = _tag_raw_jpg_pair(tmp_path, mock_client, settings)
     bad, good = (jpg, raw) if failing_file == 'jpg' else (raw, jpg)
 
+    failures: dict[Path, str] = {}
     with _fail_on(failing_method, bad):
-        results = list(_refresh_tags_iter([jpg, raw], client=mock_client, settings=settings))
+        results = list(
+            _refresh_tags_iter([jpg, raw], client=mock_client, settings=settings, failures=failures)
+        )
 
-    assert [m.image_path for m in results if m] == [good]
+    assert [m.image_path for m in results] == [good]
+    assert failures == {bad: 'simulated corrupt file'}
 
 
 def test_refresh_tags__raw_read_failure_still_refreshes_companion(tmp_path, mock_client, settings):

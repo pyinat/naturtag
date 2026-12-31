@@ -6,7 +6,7 @@ from functools import partial
 from logging import getLogger
 from pathlib import Path
 from time import monotonic
-from typing import Any, Callable, Iterable, Literal, Optional
+from typing import Any, Callable, Iterable, Literal, Mapping, Optional
 
 from attr import define, field, frozen
 from PySide6.QtCore import (
@@ -14,7 +14,6 @@ from PySide6.QtCore import (
     QModelIndex,
     QObject,
     QPersistentModelIndex,
-    QPoint,
     QRect,
     QRectF,
     QSize,
@@ -60,7 +59,13 @@ from naturtag.constants import (
 )
 from naturtag.controllers import BaseController
 from naturtag.metadata import DerivedMetadata
-from naturtag.utils import ImagePair, generate_thumbnail, get_image_pairs, get_valid_image_paths
+from naturtag.utils import (
+    ImagePair,
+    generate_thumbnail,
+    get_image_pairs,
+    get_valid_image_paths,
+    is_raw_path,
+)
 from naturtag.utils.tasks import RequestTracker, task_group
 from naturtag.utils.thumbnails import read_stable
 from naturtag.widgets import ImageWindow, VerticalLayout
@@ -86,8 +91,13 @@ METADATA_ICONS = {
     'tags': 'fa6s.tags',
     'sidecar': 'mdi.xml',
 }
-RAW_PAIR_ICON = 'mdi6.raw'  #: Shown after the metadata icons; enabled if paired with a RAW file
+RAW_ICON = 'mdi6.raw'  #: Shown after the metadata icons; enabled if the row includes a RAW file
 PENDING_TOOLTIP = 'Pending tags: click Run (Ctrl+R) to apply'
+#: How to retry each kind of write, for a write error's tooltip
+RETRY_HINTS = {
+    'tag': 'Click Run (Ctrl+R) to retry',
+    'refresh': 'Click Refresh tags (Ctrl+Shift+R) to retry',
+}
 PULSE_DURATION_MS = 1000
 
 # Custom item data roles
@@ -98,6 +108,7 @@ ErrorRole = Qt.UserRole + 4  #: Error message, if the image couldn't be loaded
 PendingRole = Qt.UserRole + 5  #: Pending metadata types not yet written to this image
 PulseRole = Qt.UserRole + 6  #: Progress (0-1) of the 'updated' highlight, if active
 RawPathRole = Qt.UserRole + 7  #: Path of a paired RAW file sharing the image's basename, if any
+WriteErrorRole = Qt.UserRole + 8  #: Error message, if the last metadata write had any failures
 
 # Thumbnail card layout
 CELL_MARGIN = 6
@@ -184,6 +195,12 @@ class MetadataOperation:
     revision: int
 
 
+def _write_error_message(failures: Mapping[Path, str], kind: OperationKind) -> str:
+    """Describe the files a metadata write couldn't write, and how to retry"""
+    lines = [f"Couldn't write {path.name}: {error}" for path, error in failures.items()]
+    return '\n'.join([*lines, RETRY_HINTS[kind]])
+
+
 @define(eq=False)
 class GalleryItem:
     """State for a single gallery row. A RAW+JPG/PNG pair is shown as one row for the JPG/PNG
@@ -196,6 +213,8 @@ class GalleryItem:
     thumbnail: Optional[QPixmap] = None
     state: Optional[MetadataState] = None
     error: Optional[str] = None
+    #: Error message, if any files couldn't be written by the last tag or refresh
+    write_error: Optional[str] = None
     loaded: bool = False
     #: Number of the latest operation scheduled for this row
     operation: int = 0
@@ -267,7 +286,10 @@ class ImageGalleryModel(QAbstractListModel):
     def rowCount(self, parent: QModelIndex | QPersistentModelIndex = ROOT_INDEX) -> int:
         return 0 if parent.isValid() else len(self._items)
 
-    def data(self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.DisplayRole) -> Any:
+    # One branch per role, so the complexity check doesn't reflect how hard this is to follow
+    def data(  # noqa: C901
+        self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.DisplayRole
+    ) -> Any:
         if not index.isValid() or not 0 <= index.row() < len(self._items):
             return None
         item = self._items[index.row()]
@@ -284,6 +306,8 @@ class ImageGalleryModel(QAbstractListModel):
             return item.raw_path
         elif role == ErrorRole:
             return item.error
+        elif role == WriteErrorRole:
+            return item.write_error
         elif role == PendingRole:
             return self._pending_keys(item)
         elif role == PulseRole:
@@ -359,6 +383,8 @@ class ImageGalleryModel(QAbstractListModel):
 
     def _attach_raw(self, item: GalleryItem, raw_path: Optional[Path]):
         item.raw_path = raw_path
+        # The RAW file hasn't been tagged yet, so show the row as pending again
+        item.tagged_revision = -1
         self._reindex()
         self._emit_changed(self._rows_by_path[item.path])
 
@@ -421,25 +447,39 @@ class ImageGalleryModel(QAbstractListModel):
         self._emit_changed(row)
         return True
 
-    def update_metadata(self, operation: MetadataOperation, state: Optional[MetadataState]) -> bool:
+    def update_metadata(
+        self,
+        operation: MetadataOperation,
+        state: Optional[MetadataState],
+        failures: Optional[Mapping[Path, str]] = None,
+    ) -> bool:
         """Apply the result of a metadata write, if it's for a current row and newer than the
-        displayed metadata. A successful tag operation for the current selection also clears the
-        row's pending indicators.
+        displayed metadata. Any files that couldn't be written are shown as an error on the row,
+        until a later write succeeds. A tag operation for the current selection that wrote every
+        file also clears the row's pending indicators, so a partly failed pair can be retried.
+
+        Args:
+            operation: The write's operation, from :py:meth:`begin_operation`
+            state: Updated metadata for the row's image, if it was written
+            failures: Files that couldn't be read or written, with an error message for each
 
         Returns:
             ``True`` if the result was applied
         """
-        if state is None or (row := self._operation_row(operation)) is None:
+        if (state is None and not failures) or (row := self._operation_row(operation)) is None:
             return False
         item = self._items[row]
         if operation.number <= item.metadata_operation:
             return False
 
-        item.state = state
-        item.metadata_operation = operation.number
-        if operation.kind == 'tag' and operation.revision == self._revision:
-            item.tagged_revision = operation.revision
-        self._start_pulse(item)
+        item.write_error = _write_error_message(failures, operation.kind) if failures else None
+        if state is not None:
+            item.state = state
+            item.metadata_operation = operation.number
+        if not failures:
+            if operation.kind == 'tag' and operation.revision == self._revision:
+                item.tagged_revision = operation.revision
+            self._start_pulse(item)
         self._emit_changed(row)
         return True
 
@@ -512,6 +552,7 @@ class ThumbnailDelegate(QStyledItemDelegate):
         return QRect(cell.left() + CELL_MARGIN, cell.top() + CELL_MARGIN, *self.thumbnail_size)
 
     def pending_icon_rect(self, cell: QRect) -> QRect:
+        """The pending icon, or a write error icon in its place"""
         thumb = self.thumbnail_rect(cell)
         return QRect(thumb.right() - 40, thumb.bottom() - 40, 40, 40)
 
@@ -521,20 +562,20 @@ class ThumbnailDelegate(QStyledItemDelegate):
 
     def icons_rect(self, cell: QRect) -> QRect:
         thumb = self.thumbnail_rect(cell)
-        n_icons = len(METADATA_ICONS) + 1  # Plus RAW pair icon
+        n_icons = len(METADATA_ICONS) + 1  # Plus RAW icon
         width = n_icons * META_ICON_SIZE + (n_icons - 1) * META_ICON_SPACING + 2 * META_ICON_PADDING
         height = META_ICON_SIZE + 2
         return QRect(thumb.left() + 3, thumb.bottom() - height - 2, width, height)
 
-    def pair_icon_rect(self, cell: QRect) -> QRect:
-        """The RAW pair icon, after the metadata icons"""
+    def meta_icon_rect(self, cell: QRect, position: int) -> QRect:
+        """The icon at a position (from the left) within the metadata icons"""
         icons = self.icons_rect(cell)
-        x = (
-            icons.left()
-            + META_ICON_PADDING
-            + len(METADATA_ICONS) * (META_ICON_SIZE + META_ICON_SPACING)
-        )
+        x = icons.left() + META_ICON_PADDING + position * (META_ICON_SIZE + META_ICON_SPACING)
         return QRect(x, icons.top() + 1, META_ICON_SIZE, META_ICON_SIZE)
+
+    def raw_icon_rect(self, cell: QRect) -> QRect:
+        """The RAW icon, after the metadata icons"""
+        return self.meta_icon_rect(cell, len(METADATA_ICONS))
 
     def label_rect(self, cell: QRect) -> QRect:
         thumb = self.thumbnail_rect(cell)
@@ -573,24 +614,27 @@ class ThumbnailDelegate(QStyledItemDelegate):
         fill_rounded(painter, QRectF(icons_rect), DARK_SHADE_COLOR, 4)
         flags = index.data(FlagsRole) or frozenset()
         pending = index.data(PendingRole) or frozenset()
-        x = icons_rect.left() + META_ICON_PADDING
-        for key, icon_name in METADATA_ICONS.items():
+        for position, (key, icon_name) in enumerate(METADATA_ICONS.items()):
             if key in pending:
                 pixmap = fa_pixmap(icon_name, META_ICON_SIZE, dpr=dpr)
             else:
                 mode = QIcon.Mode.Normal if key in flags else QIcon.Mode.Disabled
                 pixmap = fa_pixmap(icon_name, META_ICON_SIZE, secondary=True, mode=mode, dpr=dpr)
-            painter.drawPixmap(QPoint(x, icons_rect.top() + 1), pixmap)
-            x += META_ICON_SIZE + META_ICON_SPACING
-        mode = QIcon.Mode.Normal if index.data(RawPathRole) else QIcon.Mode.Disabled
-        pixmap = fa_pixmap(RAW_PAIR_ICON, META_ICON_SIZE, secondary=True, mode=mode, dpr=dpr)
-        painter.drawPixmap(self.pair_icon_rect(cell).topLeft(), pixmap)
+            painter.drawPixmap(self.meta_icon_rect(cell, position).topLeft(), pixmap)
+        mode = QIcon.Mode.Normal if self._raw_description(index) else QIcon.Mode.Disabled
+        pixmap = fa_pixmap(RAW_ICON, META_ICON_SIZE, secondary=True, mode=mode, dpr=dpr)
+        painter.drawPixmap(self.raw_icon_rect(cell).topLeft(), pixmap)
 
-        # Pending and error icons
-        if pending:
+        # Pending (or write error) and load error icons
+        write_error = index.data(WriteErrorRole)
+        if write_error or pending:
             rect = self.pending_icon_rect(cell)
             fill_rounded(painter, QRectF(rect), DARK_SHADE_COLOR, 4)
-            painter.drawPixmap(rect.topLeft(), fa_pixmap('fa6s.floppy-disk', 40, dpr=dpr))
+            if write_error:
+                pixmap = fa_pixmap('fa6s.triangle-exclamation', 40, color=RED, dpr=dpr)
+            else:
+                pixmap = fa_pixmap('fa6s.floppy-disk', 40, dpr=dpr)
+            painter.drawPixmap(rect.topLeft(), pixmap)
         if error:
             rect = self.error_icon_rect(cell)
             painter.drawPixmap(
@@ -620,19 +664,34 @@ class ThumbnailDelegate(QStyledItemDelegate):
         )
         painter.restore()
 
+    @staticmethod
+    def _raw_description(index: QModelIndex | QPersistentModelIndex) -> Optional[str]:
+        """Describe the RAW file in a row, for the RAW icon's tooltip, or ``None`` if it has none"""
+        if raw_path := index.data(RawPathRole):
+            return f'Paired with {raw_path.name}'
+        elif is_raw_path(index.data(PathRole)):
+            return 'RAW image'
+        return None
+
     def helpEvent(self, event: QHelpEvent, view: QAbstractItemView, option, index) -> bool:
-        """Show tooltips for the pending and error icons; otherwise, show the metadata summary"""
+        """Show tooltips for the pending, write error, load error, and RAW icons; otherwise, show
+        the metadata summary
+        """
         if event.type() != QHelpEvent.Type.ToolTip or not index.isValid():
             return super().helpEvent(event, view, option, index)
         cell = option.rect
         if (error := index.data(ErrorRole)) and self.error_icon_rect(cell).contains(event.pos()):
             text = f'Error loading image: {error}'
-        elif index.data(PendingRole) and self.pending_icon_rect(cell).contains(event.pos()):
-            text = PENDING_TOOLTIP
-        elif (raw_path := index.data(RawPathRole)) and self.pair_icon_rect(cell).contains(
+        elif (write_error := index.data(WriteErrorRole)) and self.pending_icon_rect(cell).contains(
             event.pos()
         ):
-            text = f'Paired with {raw_path.name}'
+            text = write_error
+        elif index.data(PendingRole) and self.pending_icon_rect(cell).contains(event.pos()):
+            text = PENDING_TOOLTIP
+        elif self.raw_icon_rect(cell).contains(event.pos()) and (
+            raw_description := self._raw_description(index)
+        ):
+            text = raw_description
         else:
             text = index.data(Qt.ToolTipRole)
         if text:
@@ -926,8 +985,14 @@ class ImageGallery(BaseController):
         """Get context for a new metadata write, to pass to :py:meth:`update_metadata`"""
         return self.model.begin_operation(path, kind)
 
-    def update_metadata(self, operation: MetadataOperation, state: Optional[MetadataState]):
-        self.model.update_metadata(operation, state)
+    def update_metadata(
+        self,
+        operation: MetadataOperation,
+        state: Optional[MetadataState],
+        failures: Optional[Mapping[Path, str]] = None,
+    ):
+        """Apply the result of a metadata write; see :py:meth:`ImageGalleryModel.update_metadata`"""
+        self.model.update_metadata(operation, state, failures)
 
     def clear(self):
         """Clear all images from the viewer"""
@@ -966,10 +1031,13 @@ class ImageGallery(BaseController):
         new_images = [path for path in images if not self.model.contains(path)]
         if not new_images:
             return
-        pairs = get_image_pairs(sorted(set(new_images) | set(self.model.unpaired_paths)))
-        operations = self.model.add_pairs(pairs)
+        # Only consider loaded images that share a basename with a new image, so adding unrelated
+        # images doesn't pair up images that were already loaded
+        new_basenames = {path.with_suffix('') for path in new_images}
+        partners = [p for p in self.model.unpaired_paths if p.with_suffix('') in new_basenames]
+        operations = self.model.add_pairs(get_image_pairs(sorted({*new_images, *partners})))
 
-        logger.info(f'Loading {len(new_images)} ({len(images) - len(new_images)} already loaded)')
+        logger.info(f'Loading {len(operations)} ({len(images) - len(new_images)} already loaded)')
         # A large folder queues many loads, so let other work run ahead of them
         for path, operation in operations.items():
             self.app.threadpool.schedule(

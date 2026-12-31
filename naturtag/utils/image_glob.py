@@ -35,7 +35,7 @@ class ImagePair:
         return [p for p in (self.image_path, self.raw_path) if p is not None]
 
 
-def get_image_pairs(paths: Iterable[Path]) -> list['ImagePair']:
+def get_image_pairs(paths: Iterable[Path]) -> list[ImagePair]:
     """Convert a flat list of image paths into logical :class:`ImagePair` units.
 
     Paths sharing a basename that form an unambiguous RAW+JPG/PNG pair are grouped into a single
@@ -182,7 +182,8 @@ def is_raw_path(path: Path) -> bool:
 
 
 def find_raw_pairs(paths: Iterable[Path]) -> dict[Path, Path]:
-    """Find RAW+JPG/PNG pairs sharing a directory and basename (stem, case-insensitive).
+    """Find RAW+JPG/PNG pairs sharing a directory and basename (stem). Basenames must match
+    exactly, including case, so both files of a pair always have the same default sidecar path.
 
     A stem-group is only paired when it contains exactly one RAW file and exactly one
     jpg/jpeg/png; any other combination (2 raw + 1 jpg, 1 raw + 2 jpg, raw + gif, etc.) is left
@@ -192,9 +193,9 @@ def find_raw_pairs(paths: Iterable[Path]) -> dict[Path, Path]:
         ``{companion_path: raw_path}``, one entry per confirmed pair, where ``companion_path`` is
         the jpg/png file.
     """
-    groups: dict[tuple[Path, str], list[Path]] = defaultdict(list)
+    groups: dict[Path, list[Path]] = defaultdict(list)
     for path in paths:
-        groups[(path.parent, path.stem.lower())].append(path)
+        groups[path.with_suffix('')].append(path)
 
     pairs = {}
     for group in groups.values():

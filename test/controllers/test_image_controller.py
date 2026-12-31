@@ -9,8 +9,8 @@ from pyinaturalist import Observation
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
-from naturtag.controllers.image_controller import ImageController, refresh_metadata
-from naturtag.controllers.image_gallery import MetadataState, PendingRole
+from naturtag.controllers.image_controller import ImageController, WriteResult, refresh_metadata
+from naturtag.controllers.image_gallery import MetadataState, PendingRole, WriteErrorRole
 from naturtag.metadata import DerivedMetadata
 from naturtag.widgets import ObservationList, TaxonList
 from test.conftest import SAMPLE_DATA_DIR, _make_obs, _make_taxon
@@ -100,7 +100,7 @@ def test_run__schedules_tagging(controller, mock_app, image_path, taxon_id, obs_
     task.on_result.emit(result)
 
     assert mock_tag.call_args.args[:3] == ([image_path], obs_id, taxon_id)
-    assert controller.gallery.get_metadata(image_path) is result.metadata
+    assert controller.gallery.get_metadata(image_path) is result.state.metadata
 
 
 def test_overlapping_runs_write_in_order(
@@ -216,7 +216,7 @@ def test_refresh_waits_for_tag(
     (tag,) = mock_app._futures
     tagged = _state('Tagged')
     if success:
-        tag.on_result.emit(tagged)
+        tag.on_result.emit(WriteResult(tagged))
     else:
         tag.on_error.emit(OSError('write failed'))
     tag.on_finished.emit()
@@ -449,7 +449,7 @@ def test_tag_result__removed_image(controller, mock_app, image_path):
         controller.run()
     controller.gallery.remove_image(image_path)
 
-    mock_app._futures[-1].on_result.emit(_state('Tagged'))
+    mock_app._futures[-1].on_result.emit(WriteResult(_state('Tagged')))
 
     assert controller.gallery.paths == []
 
@@ -481,7 +481,7 @@ def test_refresh__updates_gallery(controller, mock_app, image_path):
     assert task.callback is refresh_metadata
     assert task.kwargs['metadata'] is loaded
     refreshed = _state('Refreshed')
-    task.on_result.emit(refreshed)
+    task.on_result.emit(WriteResult(refreshed))
     assert controller.gallery.get_metadata(image_path) is refreshed.metadata
 
 
@@ -645,16 +645,16 @@ def test_run__raw_pair(controller: ImageController, mock_app: QApplication, raw_
 
 
 def test_run__raw_pair_failure(controller: ImageController, mock_app: QApplication, raw_pair):
-    """If one file in a pair fails to write, a message is shown, and the other is still updated"""
+    """If one file in a pair fails to write, the other is still updated, and the row shows the
+    error and stays pending so it can be retried
+    """
     jpg, raw = raw_pair
     _add_image(controller, mock_app, raw)
     _add_image(controller, mock_app, jpg)
     controller.select_taxon(_make_taxon())
-    on_message = MagicMock()
-    controller.on_message.connect(on_message)
 
-    def tag_images(paths, *args, failed_paths, **kwargs):
-        failed_paths.append(raw)
+    def tag_images(paths, *args, failures, **kwargs):
+        failures[raw] = 'Permission denied'
         return [MagicMock(image_path=jpg)]
 
     with (
@@ -664,8 +664,55 @@ def test_run__raw_pair_failure(controller: ImageController, mock_app: QApplicati
         controller.run()
         _run_tasks(mock_app)
 
-    on_message.assert_any_call('Failed to tag: pair.ORF')
+    index = controller.gallery.model.index(0)
     assert controller.gallery.model.item(jpg).state.summary == 'Tagged'
+    assert "Couldn't write pair.ORF: Permission denied" in index.data(WriteErrorRole)
+    assert index.data(PendingRole)
+
+
+@pytest.mark.parametrize(
+    'n_failed, expected_names',
+    [
+        (0, None),
+        (2, 'f0.jpg, f1.jpg'),
+        (5, 'f0.jpg, f1.jpg, f2.jpg, and 2 more'),
+    ],
+    ids=['no_failures', 'some_failures', 'many_failures'],
+)
+def test_write_failures__one_summary_per_batch(
+    controller: ImageController, mock_app: QApplication, tmp_path: Path, n_failed, expected_names
+):
+    """After all queued writes finish, one message lists the files that couldn't be written"""
+    images = [tmp_path / f'f{i}.jpg' for i in range(5)]
+    for path in images:
+        path.write_bytes(b'\xff\xd8\xff\xe0')
+        _add_image(controller, mock_app, path)
+    failed = set(images[:n_failed])
+    controller.select_taxon(_make_taxon())
+    on_message = MagicMock()
+    controller.on_message.connect(on_message)
+
+    def tag_images(paths, *args, failures, **kwargs):
+        if paths[0] in failed:
+            failures[paths[0]] = 'Permission denied'
+            return []
+        return [MagicMock(image_path=paths[0])]
+
+    with (
+        patch('naturtag.controllers.image_controller.tag_images', side_effect=tag_images),
+        patch.object(MetadataState, 'from_metadata', return_value=_state('Tagged')),
+    ):
+        controller.run()
+        on_message.reset_mock()
+        _run_tasks(mock_app)
+
+    if expected_names:
+        on_message.assert_called_once_with(
+            f"Couldn't write {n_failed} file(s): {expected_names}. "
+            'Hover over the warning icons for details.'
+        )
+    else:
+        on_message.assert_not_called()
 
 
 def test_refresh__raw_pair(controller: ImageController, mock_app: QApplication, raw_pair):

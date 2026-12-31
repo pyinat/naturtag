@@ -25,6 +25,7 @@ from naturtag.controllers.image_gallery import (
     PendingRole,
     PulseRole,
     RawPathRole,
+    WriteErrorRole,
     load_thumbnail_meta,
 )
 from naturtag.utils import ImagePair
@@ -808,6 +809,36 @@ def test_raw_pair__sorted(gallery, mock_app, tmp_path):
     assert gallery.paths == [tmp_path / 'a.jpg', tmp_path / 'b.jpg', tmp_path / 'c.ORF']
 
 
+def test_raw_pair__not_paired_by_unrelated_image(gallery, mock_app, tmp_path, image_files):
+    """Loaded images that weren't paired stay unpaired when an image with another basename is
+    loaded
+    """
+    jpg, png, raw = (tmp_path / name for name in ['a.jpg', 'a.png', 'a.ORF'])
+    for path in (jpg, png, raw):
+        path.write_bytes(b'\xff\xd8\xff\xe0')
+    _load_all(gallery, mock_app, [jpg, png, raw])  # Ambiguous, so none are paired
+    gallery.remove_image(png)
+
+    _load_all(gallery, mock_app, [image_files[0]])
+
+    assert set(gallery.paths) == {jpg, raw, image_files[0]}
+    assert gallery.get_raw_path(jpg) is None
+
+
+def test_raw_pair__attached_raw_is_pending(gallery, mock_app, raw_pair):
+    """Pairing a RAW file with an image that was already tagged shows the row as pending again"""
+    jpg, raw = raw_pair
+    _load_all(gallery, mock_app, [jpg])
+    gallery.model.set_pending(frozenset({'taxon'}))
+    gallery.update_metadata(_begin(gallery, jpg), _state(summary='Tagged'))
+    assert _pending(gallery, jpg) == frozenset()
+
+    _load_all(gallery, mock_app, [raw])
+
+    assert gallery.get_raw_path(jpg) == raw
+    assert _pending(gallery, jpg) == {'taxon'}
+
+
 def test_model__add_pairs_replaces_standalone_raw(raw_pair, image_files):
     model = ImageGalleryModel()
     jpg, raw = raw_pair
@@ -834,18 +865,90 @@ def test_context_menu__remove_tooltip(gallery, paired):
     assert action.statusTip() == expected
 
 
-def test_raw_pair__tooltip(qtbot, gallery, mock_app, raw_pair, image_files):
-    jpg, raw = raw_pair
-    _load_all(gallery, mock_app, [jpg, raw, image_files[0]])
-    delegate = gallery.view.delegate
-    paired, unpaired = _index(gallery, jpg), _index(gallery, image_files[0])
-    paired_rect = gallery.view.visualRect(paired)
-    unpaired_rect = gallery.view.visualRect(unpaired)
+@pytest.mark.parametrize(
+    'name, expected',
+    [
+        ('pair.jpg', 'Paired with pair.ORF'),
+        ('single.ORF', 'RAW image'),
+        ('photo1.jpg', 'summary'),
+    ],
+    ids=['paired', 'standalone_raw', 'not_raw'],
+)
+def test_raw_icon__tooltip(
+    qtbot, gallery, mock_app, tmp_path, raw_pair, image_files, name, expected
+):
+    """The RAW icon describes a row's paired or standalone RAW file; other rows show the metadata
+    summary instead
+    """
+    standalone_raw = tmp_path / 'single.ORF'
+    standalone_raw.write_bytes(b'raw')
+    _load_all(gallery, mock_app, [*raw_pair, standalone_raw, image_files[0]])
+    index = _index(gallery, tmp_path / name)
+    icon_pos = gallery.view.delegate.raw_icon_rect(gallery.view.visualRect(index)).center()
 
     assert not gallery.view.grab().isNull()
-    assert _tooltip(gallery, paired, delegate.pair_icon_rect(paired_rect).center()) == (
-        'Paired with pair.ORF'
+    assert _tooltip(gallery, index, icon_pos) == expected
+
+
+# --- Write errors ---
+
+
+@pytest.mark.parametrize(
+    'kind, retry_hint',
+    [
+        ('tag', 'Click Run (Ctrl+R) to retry'),
+        ('refresh', 'Click Refresh tags (Ctrl+Shift+R) to retry'),
+    ],
+)
+def test_write_error__shown_until_next_success(gallery, mock_app, raw_pair, kind, retry_hint):
+    """A write that couldn't write every file shows an error on the row, keeps the row pending,
+    and doesn't show the 'updated' highlight. A later write with no failures clears the error.
+    """
+    jpg, raw = raw_pair
+    _load_all(gallery, mock_app, [jpg, raw])
+    gallery.model.set_pending(frozenset({'taxon'}))
+    partial_state = _state(summary='Partly written')
+
+    gallery.update_metadata(_begin(gallery, jpg, kind), partial_state, {raw: 'Permission denied'})
+
+    index = _index(gallery, jpg)
+    assert index.data(WriteErrorRole) == (
+        f"Couldn't write pair.ORF: Permission denied\n{retry_hint}"
     )
-    assert _tooltip(gallery, unpaired, delegate.pair_icon_rect(unpaired_rect).center()) == (
-        'summary'
+    assert gallery.get_metadata(jpg) is partial_state.metadata
+    assert _pending(gallery, jpg) == {'taxon'}
+    assert index.data(PulseRole) is None
+
+    gallery.update_metadata(_begin(gallery, jpg), _state(summary='Tagged'))
+
+    assert index.data(WriteErrorRole) is None
+    assert _pending(gallery, jpg) == frozenset()
+
+
+def test_write_error__image_not_written(gallery, mock_app, image_files):
+    """If a row's own image couldn't be written, the error is shown and its metadata is kept"""
+    path = image_files[0]
+    _load_all(gallery, mock_app, [path])
+    loaded = gallery.get_metadata(path)
+
+    gallery.update_metadata(_begin(gallery, path), None, {path: 'Permission denied'})
+
+    assert gallery.get_metadata(path) is loaded
+    assert (
+        _index(gallery, path)
+        .data(WriteErrorRole)
+        .startswith("Couldn't write photo1.jpg: Permission denied")
     )
+
+
+def test_write_error__tooltip(qtbot, gallery, mock_app, image_files):
+    """The write error icon replaces the pending icon, and its tooltip shows the error"""
+    path = image_files[0]
+    _load_all(gallery, mock_app, [path])
+    gallery.model.set_pending(frozenset({'taxon'}))
+    gallery.update_metadata(_begin(gallery, path), None, {path: 'Permission denied'})
+    index = _index(gallery, path)
+    icon_pos = gallery.view.delegate.pending_icon_rect(gallery.view.visualRect(index)).center()
+
+    assert not gallery.view.grab().isNull()
+    assert _tooltip(gallery, index, icon_pos) == index.data(WriteErrorRole)

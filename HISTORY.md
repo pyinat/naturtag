@@ -17,6 +17,7 @@
 * Fix saving Recent and Favorite directories and preserving unsaved settings changes
 * Fix taxon search filters and improve error messages for failed taxon and observation lookups
 * Fix freezes and other issues when closing the application
+* Show which images couldn't be tagged or refreshed, and why
 
 **Observations & database**
 * Fix missing observations after changing usernames and missed updates during sync

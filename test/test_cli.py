@@ -111,7 +111,7 @@ def test_tag__with_id_or_url(
         observation_id=expected_observation_id,
         taxon_id=expected_taxon_id,
         include_sidecars=True,
-        failed_paths=[],
+        failures={},
     )
     mock_setup.assert_called_once()
 
@@ -145,7 +145,7 @@ def test_tag__multiple_images(mock_setup, mock_tag_images, runner):
 )
 @patch('naturtag.cli._tag_images_iter')
 @patch('naturtag.cli.setup')
-def test_tag__failed_paths_reported_and_exits_nonzero(
+def test_tag__failures_reported_and_exits_nonzero(
     mock_setup, mock_tag_images, runner, tagged_results, expected_output
 ):
     """A failed path is always reported and exits non-zero, whether or not other images in the
@@ -153,9 +153,9 @@ def test_tag__failed_paths_reported_and_exits_nonzero(
     the usual 'no results' message."""
 
     def fake_tag_images_iter(
-        paths, observation_id=None, taxon_id=None, include_sidecars=True, failed_paths=None
+        paths, observation_id=None, taxon_id=None, include_sidecars=True, failures=None
     ):
-        failed_paths.append(Path('bad.jpg'))
+        failures[Path('bad.jpg')] = 'simulated error'
         return iter(tagged_results)
 
     mock_tag_images.side_effect = fake_tag_images_iter
@@ -164,8 +164,8 @@ def test_tag__failed_paths_reported_and_exits_nonzero(
     )
 
     assert result.exit_code == 1
-    assert 'Failed to tag' in result.output
-    assert 'bad.jpg' in result.output
+    assert 'Failed to tag 1 image(s)' in result.output
+    assert 'bad.jpg: simulated error' in result.output
     assert 'No search results found' not in result.output
     if expected_output:
         assert expected_output in result.output
@@ -221,7 +221,7 @@ def test_tag__taxon_name_with_match(mock_search, mock_setup, mock_tag_images, ru
         observation_id=None,
         taxon_id=12345,
         include_sidecars=True,
-        failed_paths=[],
+        failures={},
     )
 
 
@@ -243,7 +243,9 @@ def test_refresh(mock_setup, mock_refresh_tags, runner, flags, images, expected_
     result = runner.invoke(main, ['refresh', *flags, *images], catch_exceptions=False)
     assert result.exit_code == 0
     assert f'{len(images)} Images refreshed' in result.output
-    mock_refresh_tags.assert_called_once_with(tuple(images), recursive=expected_recursive)
+    mock_refresh_tags.assert_called_once_with(
+        tuple(images), recursive=expected_recursive, failures={}
+    )
 
 
 @patch('naturtag.cli._refresh_tags_iter')
@@ -255,6 +257,26 @@ def test_refresh__counts_both_files_in_a_pair(mock_setup, mock_refresh_tags, run
     result = runner.invoke(main, ['refresh', 'photo1.jpg', 'photo1.CR2'], catch_exceptions=False)
     assert result.exit_code == 0
     assert '2 Images refreshed' in result.output
+
+
+@patch('naturtag.cli._refresh_tags_iter')
+@patch('naturtag.cli.setup')
+def test_refresh__failures_reported_and_exits_nonzero(mock_setup, mock_refresh_tags, runner):
+    """Files that couldn't be refreshed are listed with their errors, and the command exits
+    non-zero
+    """
+
+    def fake_refresh_tags_iter(paths, recursive=False, failures=None):
+        failures[Path('bad.jpg')] = 'simulated error'
+        return iter([MagicMock()])
+
+    mock_refresh_tags.side_effect = fake_refresh_tags_iter
+    result = runner.invoke(main, ['refresh', 'good.jpg', 'bad.jpg'], catch_exceptions=False)
+
+    assert result.exit_code == 1
+    assert '1 Images refreshed' in result.output
+    assert 'Failed to refresh 1 image(s)' in result.output
+    assert 'bad.jpg: simulated error' in result.output
 
 
 # -- setup db command --
