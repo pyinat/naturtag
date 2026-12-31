@@ -4,16 +4,17 @@ import sys
 import threading
 import time
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QWindow
+from PySide6.QtGui import QCloseEvent, QWindow
 from PySide6.QtWidgets import QLineEdit, QMessageBox, QWidget
 
 from naturtag.app.app import MainWindow, install_excepthook, main, wait_for_expose
 from naturtag.app.controls import UserDirs
-from naturtag.controllers import ObservationController
+from naturtag.controllers import ImageController, ObservationController
+from naturtag.controllers.observation_controller import PRECACHE_GROUP
 from naturtag.storage import Settings
 
 
@@ -137,23 +138,43 @@ def test_check_first_run__shows_dialog(window, mock_app):
 @patch('naturtag.app.app.QMessageBox.question', return_value=QMessageBox.Yes)
 @patch.object(ObservationController, 'refresh')
 def test_reset_db(mock_refresh, _mock_question, _mock_dialog, window, mock_app):
-    """Confirming schedules setup() and calls observation_controller.refresh() on success."""
+    """Confirming stops thumbnail pre-caching and schedules setup(). On success, the live app
+    state's sync checkpoint is cleared before observations are refreshed.
+    """
+    window.observation_controller._sync_in_progress = False
+    mock_app.threadpool.schedule.reset_mock()
+    mock_app.threadpool.cancel.reset_mock()
+    window.reset_db()
+
+    mock_app.threadpool.cancel.assert_called_once_with(PRECACHE_GROUP)
+    mock_app.threadpool.schedule.assert_called_once()
+
+    calls: list[str] = []
+    mock_app.state.reset_obs_sync.side_effect = lambda: calls.append('reset_obs_sync')
+    mock_refresh.side_effect = lambda: calls.append('refresh')
+    mock_app._futures[-1].on_result.emit(None)
+    assert calls == ['reset_obs_sync', 'refresh']
+
+
+@patch('naturtag.app.app.QMessageBox.question', return_value=QMessageBox.Yes)
+def test_reset_db__sync_in_progress(mock_question, window, mock_app):
+    """Reset isn't allowed while an observation sync is still writing to the database"""
+    window.observation_controller._sync_in_progress = True
     mock_app.threadpool.schedule.reset_mock()
     window.reset_db()
 
-    mock_app.threadpool.schedule.assert_called_once()
-
-    # Emitting on_result should trigger observation_controller.refresh()
-    mock_app._futures[-1].on_result.emit(None)
-    mock_refresh.assert_called_once()
+    mock_question.assert_not_called()
+    mock_app.threadpool.schedule.assert_not_called()
 
 
 @patch('naturtag.app.app.QMessageBox.question', return_value=QMessageBox.No)
-def test_reset_db__cancelled(_mock_question, window, mock_app):
+def test_reset_db__cancelled(mock_question, window, mock_app):
     """Declining the confirmation dialog does not schedule any work."""
+    window.observation_controller._sync_in_progress = False
     mock_app.threadpool.schedule.reset_mock()
     window.reset_db()
 
+    mock_question.assert_called_once()
     mock_app.threadpool.schedule.assert_not_called()
 
 
@@ -164,6 +185,47 @@ def test_close_event(window, mock_app):
 
     mock_write.assert_called_once()
     mock_app.state.write.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    'pending, response, should_close',
+    [(0, None, True), (3, QMessageBox.Yes, True), (3, QMessageBox.No, False)],
+    ids=['no_pending_writes', 'confirmed', 'declined'],
+)
+def test_close_event__pending_writes(window, mock_app, pending, response, should_close):
+    """With pending metadata writes, closing asks for confirmation first"""
+    event = QCloseEvent()
+    with (
+        patch.object(
+            ImageController, 'pending_writes', new_callable=PropertyMock, return_value=pending
+        ),
+        patch.object(ImageController, 'stop_writes') as mock_stop,
+        patch('naturtag.app.app.QMessageBox.question', return_value=response) as mock_question,
+        patch.object(Settings, 'write'),
+    ):
+        window.closeEvent(event)
+
+    assert mock_question.called == bool(pending)
+    assert event.isAccepted() == should_close
+    assert mock_stop.called == should_close
+    assert mock_app.threadpool.cancel.called == should_close
+
+
+def test_exit_button__checks_pending_writes(window, qtbot):
+    """The Exit action closes the window (instead of quitting directly), so pending writes are
+    checked
+    """
+    window.show()
+    with (
+        patch.object(ImageController, 'pending_writes', new_callable=PropertyMock, return_value=1),
+        patch(
+            'naturtag.app.app.QMessageBox.question', return_value=QMessageBox.No
+        ) as mock_question,
+    ):
+        window.toolbar.exit_button.trigger()
+
+    mock_question.assert_called_once()
+    assert window.isVisible()
 
 
 def test_post_init__installs_excepthook(mock_app):

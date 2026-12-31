@@ -86,8 +86,10 @@ def get_images_from_dir(
         Paths of supported image files in the directory
     """
     filetypes = ALL_IMAGE_FILETYPES if include_raw else IMAGE_FILETYPES
-    patterns = [f'**/{ext}' for ext in filetypes] if recursive else filetypes
-    paths = [p for pattern in patterns for p in path.glob(pattern, case_sensitive=False)]
+    suffixes = {ext.removeprefix('*') for ext in filetypes}
+    # Walk the directory once, rather than once per file type
+    candidates = path.rglob('*') if recursive else path.glob('*')
+    paths = [p for p in candidates if p.suffix.lower() in suffixes]
     logger.debug(f'{len(paths)} images found in directory: {path}')
     return paths
 

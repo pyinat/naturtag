@@ -291,6 +291,33 @@ def test_display_recent(taxon_tabs, mock_app):
     assert taxon_tabs.frequent.model().ids == [20]
 
 
+@pytest.mark.parametrize(
+    'viewed_id, top_history, top_frequent, expected_recent, expected_frequent',
+    [
+        (30, [10, 30], [30, 10], [10, 30], [30, 10]),
+        (None, [10, 99], [99, 10], [10], [10]),
+    ],
+    ids=['viewed_while_loading', 'missing_from_results'],
+)
+def test_display_recent__ids_not_fetched(
+    taxon_tabs, mock_app, viewed_id, top_history, top_frequent, expected_recent, expected_frequent
+):
+    """A taxon viewed while user taxa were loading stays in Recent and Frequent, and IDs without a
+    taxon record are skipped
+    """
+    if viewed_id:
+        mock_app.state.frequent_idx.return_value = 0
+        taxon_tabs.update_history(_make_taxon(id=viewed_id))
+    mock_app.state.top_history = top_history
+    mock_app.state.top_frequent = top_frequent
+    mock_app.state.view_count.return_value = 1
+
+    taxon_tabs.display_recent([_make_taxon(id=10)])
+
+    assert taxon_tabs.recent.model().ids == expected_recent
+    assert taxon_tabs.frequent.model().ids == expected_frequent
+
+
 def test_display_observed(taxon_tabs, mock_app):
     """Populates observed tab, calls update_observed and write on AppState."""
     tc = TaxonCount(id=10, name='Species A', rank='species', count=5)

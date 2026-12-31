@@ -162,6 +162,18 @@ def test_set_obs_checkpoint__sets_utc_time_and_writes(state):
     mock_write.assert_called_once()
 
 
+def test_reset_obs_sync__clears_checkpoint_and_writes(state):
+    state.last_obs_check = datetime.now(timezone.utc)
+    state.sync_resume_id = 1234
+
+    with patch.object(state, 'write') as mock_write:
+        state.reset_obs_sync()
+
+    assert state.last_obs_check is None
+    assert state.sync_resume_id is None
+    mock_write.assert_called_once()
+
+
 def test_read__db_missing(db_path):
     missing_db = db_path.parent / 'nonexistent.db'
     loaded = AppState.read(missing_db)

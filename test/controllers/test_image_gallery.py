@@ -11,6 +11,7 @@ from PySide6.QtGui import QHelpEvent, QImage
 from PySide6.QtWidgets import QApplication
 from pytestqt.qtbot import QtBot
 
+from naturtag.constants import Priority
 from naturtag.controllers.image_gallery import (
     PENDING_TOOLTIP,
     PULSE_DURATION_MS,
@@ -71,11 +72,25 @@ def _thumbnail() -> QImage:
     return image
 
 
-def _load(gallery, mock_app, paths: list[Path]) -> list:
-    """Load images, and return the signals for each scheduled load"""
+def _scan(gallery, mock_app, paths: list[Path]):
+    """Request images to load, and return the signals for the scan that finds them"""
     mock_app._futures.clear()
     gallery.load_images(paths)
+    (scan,) = mock_app._futures
+    mock_app._futures.clear()
+    return scan
+
+
+def _finish_scan(mock_app, scan) -> list:
+    """Finish scanning for images, and return the signals for each scheduled load"""
+    mock_app._futures.clear()
+    scan.on_result.emit(scan.run())
     return list(mock_app._futures)
+
+
+def _load(gallery, mock_app, paths: list[Path]) -> list:
+    """Load images, and return the signals for each scheduled load"""
+    return _finish_scan(mock_app, _scan(gallery, mock_app, paths))
 
 
 def _finish_load(signals, state=None, image=None, error=None):
@@ -113,10 +128,44 @@ def test_load_images(gallery, mock_app, image_files):
 
     assert gallery.paths == image_files
     assert len(futures) == 3
+    assert all(task.priority == Priority.LOW for task in futures)
     on_rows_inserted.assert_called_once()
     on_load_images.assert_called_once_with(image_files)
     assert not gallery.view.help.isVisible()
     assert gallery.is_loading
+
+
+def test_load_images__scans_in_worker(gallery, mock_app, tmp_path, image_files):
+    """Folders are scanned (including subfolders) in a high-priority task, and images are only
+    added when it finishes
+    """
+    nested = tmp_path / 'nested'
+    nested.mkdir()
+    raw = nested / 'photo4.ORF'
+    raw.write_bytes(b'')
+    (tmp_path / 'notes.txt').write_text('')
+
+    scan = _scan(gallery, mock_app, [tmp_path])
+    assert scan.priority == Priority.HIGH
+    assert gallery.paths == []
+
+    _finish_scan(mock_app, scan)
+    assert gallery.paths == [raw, *image_files]
+
+
+def test_load_images__clear_during_scan(gallery, mock_app, image_files):
+    """A scan that finishes after the gallery is cleared doesn't add its images, but later scans
+    (and consecutive ones) do
+    """
+    stale = _scan(gallery, mock_app, image_files[:1])
+    gallery.clear()
+    first = _scan(gallery, mock_app, image_files[1:2])
+    second = _scan(gallery, mock_app, image_files[2:])
+
+    assert _finish_scan(mock_app, stale) == []
+    _finish_scan(mock_app, second)
+    _finish_scan(mock_app, first)
+    assert gallery.paths == [image_files[2], image_files[1]]
 
 
 def test_load_images__deduplicates(gallery, mock_app, image_files):

@@ -21,6 +21,8 @@ from naturtag.widgets.style import fa_icon
 
 logger = getLogger(__name__)
 
+PRECACHE_GROUP = 'precache'  #: Thread pool group for thumbnail pre-caching
+
 
 @define
 class SyncPage:
@@ -172,9 +174,10 @@ class ObservationController(BaseController):
         self._sync_in_progress = True
         self._sync_succeeded = False
         logger.info('Starting background observation sync')
+        # Only one page is queued at a time, so this doesn't hold up other work
         self.app.threadpool.schedule_paginator(
             self._sync_observations,
-            priority=Priority.LOW,
+            priority=Priority.NORMAL,
             total_results=self.total_results or None,
             yield_between_pages=True,
             on_result=self.on_sync_page_received,
@@ -182,6 +185,11 @@ class ObservationController(BaseController):
             on_complete=self.on_sync_complete_success,
             on_error=self.on_sync_error_received,
         )
+
+    @property
+    def sync_in_progress(self) -> bool:
+        """Whether a background observation sync is running"""
+        return self._sync_in_progress
 
     def next_page(self):
         if self.page < min(self.total_pages, self.loaded_pages):
@@ -214,6 +222,7 @@ class ObservationController(BaseController):
         self.app.threadpool.schedule_paginator(
             self._precache_urls,
             priority=Priority.LOW,
+            group=PRECACHE_GROUP,
             background=True,
             url_lists=url_lists,
         )
@@ -235,9 +244,16 @@ class ObservationController(BaseController):
             self._precache_thumbnails,
             priority=Priority.LOW,
             total_results=total or None,
+            group=PRECACHE_GROUP,
             background=True,
             on_finished=self._on_precache_finished,
         )
+
+    def cancel_precache(self):
+        """Stop thumbnail pre-caching. Queued pages are dropped, and running ones stop after the
+        current observation.
+        """
+        self.app.threadpool.cancel(PRECACHE_GROUP)
 
     def start_precache_when_ready(self):
         """Start thumbnail pre-caching, or defer until sync completes if one is in progress."""

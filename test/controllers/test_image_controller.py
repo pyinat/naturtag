@@ -39,6 +39,9 @@ def _add_image(controller, mock_app, path: Path, loaded: bool = True):
     """Add an image to the gallery, and optionally finish loading it"""
     mock_app._futures.clear()
     controller.gallery.load_images([path])
+    (scan,) = mock_app._futures
+    mock_app._futures.clear()
+    scan.on_result.emit(scan.run())
     (signals,) = mock_app._futures
     if loaded:
         signals.on_result.emit((QImage(10, 10, QImage.Format_RGB32), _state('Loaded'), None))
@@ -142,6 +145,60 @@ def test_writes_only_queue_for_shared_files(
     assert [job.kwargs['image_path'] for job in mock_app._futures] == [jpg, other]
     mock_app._futures[0].on_finished.emit()
     assert mock_app._futures[-1].kwargs['image_path'] == raw
+
+
+def _run_tasks(mock_app: QApplication) -> int:
+    """Run all scheduled tasks in order, including any started when an earlier one finishes"""
+    count = 0
+    while mock_app._futures:
+        task = mock_app._futures.pop(0)
+        task.on_result.emit(task.run())
+        task.on_finished.emit()
+        count += 1
+    return count
+
+
+def test_source_looked_up_once_per_batch(
+    controller: ImageController, mock_app: QApplication, tmp_path: Path
+) -> None:
+    """Images tagged or refreshed in one batch share a single observation/taxon lookup"""
+    taxon = _make_taxon(id=101)
+    mock_app.client.from_id.return_value = Observation(taxon=taxon)
+    for name in ('a.jpg', 'b.jpg'):
+        path = tmp_path / name
+        Image.new('RGB', (64, 64)).save(path)
+        _add_image(controller, mock_app, path)
+    controller.select_taxon(taxon)
+
+    controller.run()
+    assert _run_tasks(mock_app) == 2
+    mock_app.client.from_id.assert_called_once_with(None, taxon.id)
+    assert all(m.taxon_id == taxon.id for m in map(DerivedMetadata, tmp_path.glob('*.jpg')))
+
+    mock_app.client.from_id.reset_mock()
+    controller.refresh()
+    assert _run_tasks(mock_app) == 2
+    mock_app.client.from_id.assert_called_once_with(None, taxon.id)
+
+
+def test_stop_writes(controller: ImageController, mock_app: QApplication, image_path: Path) -> None:
+    """After writes are stopped, a finishing write doesn't start the next one, and no new writes
+    are queued
+    """
+    _add_image(controller, mock_app, image_path)
+    controller.select_taxon(_make_taxon())
+    controller.run()
+    controller.run()
+    assert controller.pending_writes == 2
+
+    controller.stop_writes()
+    assert controller.pending_writes == 1
+    controller.run()
+    (task,) = mock_app._futures
+    task.on_finished.emit()
+
+    assert len(mock_app._futures) == 1
+    assert controller.pending_writes == 0
 
 
 @pytest.mark.parametrize('success', [True, False])

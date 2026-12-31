@@ -6,9 +6,11 @@ import traceback
 import webbrowser
 from datetime import datetime
 from logging import getLogger
+from typing import Optional
 
 from PySide6.QtCore import QEvent, QEventLoop, QObject, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
+    QCloseEvent,
     QDesktopServices,
     QIcon,
     QKeySequence,
@@ -203,7 +205,8 @@ class MainWindow(QMainWindow):
         self.toolbar.reset_db_button.triggered.connect(self.reset_db)
         self.toolbar.open_app_dir_button.triggered.connect(self.open_app_dir)
         self.toolbar.settings_button.triggered.connect(self.show_settings)
-        self.toolbar.exit_button.triggered.connect(QApplication.instance().quit)
+        # Close the window instead of quitting directly, so closeEvent() can check for pending writes
+        self.toolbar.exit_button.triggered.connect(self.close)
         self.toolbar.docs_button.triggered.connect(self.open_docs)
         self.toolbar.about_button.triggered.connect(self.open_about)
         self.toolbar.check_updates_button.triggered.connect(self.check_for_updates)
@@ -238,11 +241,19 @@ class MainWindow(QMainWindow):
         dialog = WelcomeDialog(self, self.app, self.observation_controller)
         dialog.exec()
 
-    def closeEvent(self, _):
+    def closeEvent(self, event: Optional[QCloseEvent]):
         """Stop background workers and save settings before closing the app. Also close any other
         top-level windows (settings, fullscreen image viewers), so the app can quit after the last
         one is closed.
+
+        If photo metadata is still being written, ask before closing. Writes that are already
+        running are allowed to finish.
         """
+        if not self._confirm_close():
+            if event is not None:
+                event.ignore()
+            return
+        self.image_controller.stop_writes()
         self.app.threadpool.cancel()
         self.app.threadpool.wait_for_done(2000)
         self.app.settings.write()
@@ -250,6 +261,17 @@ class MainWindow(QMainWindow):
         for widget in QApplication.topLevelWidgets():
             if widget is not self and widget.isVisible():
                 widget.close()
+
+    def _confirm_close(self) -> bool:
+        """If there are pending metadata writes, ask whether to quit anyway"""
+        if not (pending := self.image_controller.pending_writes):
+            return True
+        response = QMessageBox.question(
+            self,
+            'Quit?',
+            f'Metadata is still being written to photos ({pending} writes pending). Quit anyway?',
+        )
+        return response == QMessageBox.Yes
 
     def info(self, message: str, timeout: int = 3000):
         """Show a message both in the status bar and in the logs"""
@@ -332,7 +354,12 @@ class MainWindow(QMainWindow):
         set_theme(dark_mode=self.app.settings.dark_mode)
 
     def reset_db(self):
-        """Reset the database"""
+        """Reset the database. This isn't allowed during an observation sync, which is still
+        writing to the database. Thumbnail pre-caching, which reads from it, is stopped.
+        """
+        if self.observation_controller.sync_in_progress:
+            self.info('Observation sync in progress; reset the database after it finishes')
+            return
         response = QMessageBox.question(
             self,
             'Reset database?',
@@ -341,6 +368,7 @@ class MainWindow(QMainWindow):
         if response != QMessageBox.Yes:
             return
 
+        self.observation_controller.cancel_precache()
         dialog = ResetDbDialog(self)
         dialog.show()
 
@@ -348,6 +376,9 @@ class MainWindow(QMainWindow):
             if isValid(dialog):
                 dialog.on_result(result)
             if isValid(self):
+                # setup() saves its own copy of the app state, but the GUI keeps using (and
+                # saving) the live one, so the sync checkpoint must be cleared there too
+                self.app.state.reset_obs_sync()
                 self.observation_controller.refresh()
 
         def on_error(exc: Exception):

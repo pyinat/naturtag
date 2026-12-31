@@ -26,13 +26,18 @@ _STEP_SYNCING = 'syncing'
 
 
 class ResetDbDialog(QDialog):
-    """Progress dialog shown while the database is being reset."""
+    """Progress dialog shown while the database is being reset. It's modal, so nothing else that
+    uses the database can be started in the meantime, and it can't be closed until the reset has
+    finished.
+    """
 
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle('Reset database')
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
         self.setMinimumWidth(300)
+        self.setModal(True)
+        self.finished_reset = False
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
@@ -52,13 +57,20 @@ class ResetDbDialog(QDialog):
         layout.addWidget(self.button_box)
 
     def on_result(self, _):
-        self.status_label.setText('Database reset complete.')
-        self.progress_bar.setVisible(False)
-        self.button_box.setVisible(True)
+        self._show_status('Database reset complete.')
 
     def on_error(self, exc: Exception):
         logger.warning('Database reset failed:', exc_info=exc)
-        self.status_label.setText(f'Database reset failed: {exc}')
+        self._show_status(f'Database reset failed: {exc}')
+
+    def reject(self):
+        """Ignore Escape and the window close button until the reset has finished"""
+        if self.finished_reset:
+            super().reject()
+
+    def _show_status(self, message: str):
+        self.finished_reset = True
+        self.status_label.setText(message)
         self.progress_bar.setVisible(False)
         self.button_box.setVisible(True)
 

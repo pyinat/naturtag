@@ -102,6 +102,14 @@ class AppState:
         self.last_obs_check = datetime.now(timezone.utc).replace(microsecond=0)
         self.write()
 
+    def reset_obs_sync(self):
+        """Clear the observation sync checkpoint and resume point, so the next sync downloads all
+        observations again (for example, after the database is reset)
+        """
+        self.last_obs_check = None
+        self.sync_resume_id = None
+        self.write()
+
     def update_history(self, taxon_id: int):
         """Update history and frequent with a new or existing taxon ID"""
         self.history.append(taxon_id)

@@ -98,6 +98,21 @@ def test_reset_dialog__on_result(reset_dialog):
     assert 'complete' in reset_dialog.status_label.text().lower()
 
 
+@pytest.mark.parametrize('finish', [None, 'on_result', 'on_error'])
+def test_reset_dialog__reject(reset_dialog, finish):
+    """The dialog is modal, and can't be closed with Escape until the reset has finished"""
+    reset_dialog.show()
+    if finish == 'on_result':
+        reset_dialog.on_result(None)
+    elif finish == 'on_error':
+        reset_dialog.on_error(Exception('disk full'))
+
+    reset_dialog.reject()
+
+    assert reset_dialog.isModal()
+    assert reset_dialog.isVisible() == (finish is None)
+
+
 def test_reset_dialog__on_error(reset_dialog):
     """on_error hides the spinner, shows OK, and includes the error message."""
     reset_dialog.on_error(Exception('disk full'))

@@ -50,11 +50,18 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import isValid
 
-from naturtag.constants import IMAGE_FILETYPES, RAW_FILETYPES, SIZE_DEFAULT, Dimensions, PathOrStr
+from naturtag.constants import (
+    IMAGE_FILETYPES,
+    RAW_FILETYPES,
+    SIZE_DEFAULT,
+    Dimensions,
+    PathOrStr,
+    Priority,
+)
 from naturtag.controllers import BaseController
 from naturtag.metadata import DerivedMetadata
 from naturtag.utils import generate_thumbnail, get_valid_image_paths
-from naturtag.utils.tasks import task_group
+from naturtag.utils.tasks import RequestTracker, task_group
 from naturtag.widgets import ImageWindow, VerticalLayout
 from naturtag.widgets.images import fill_rounded, rounded_pixmap
 from naturtag.widgets.item_views import ROOT_INDEX
@@ -124,6 +131,17 @@ class MetadataState:
             flags=frozenset(k for k, v in available.items() if v),
             summary=metadata.summary,
         )
+
+
+def resolve_image_paths(paths: list[PathOrStr]) -> list[Path]:
+    """Find supported image files in the given files, folders (including subfolders), and URIs
+    (thread-safe)
+
+    Returns:
+        Sorted image file paths
+    """
+    images = get_valid_image_paths(paths, recursive=True, include_raw=True)
+    return sorted(p for p in images if p.is_file())
 
 
 def load_thumbnail_meta(
@@ -781,6 +799,9 @@ class ImageGallery(BaseController):
         root = VerticalLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
 
+        # Scans that finish after the gallery is cleared are ignored
+        self._clear_requests = RequestTracker(self)
+
         self.model = ImageGalleryModel()
         self.view = ImageGalleryView(self.model)
         self.view.on_select.connect(self.select_image)
@@ -818,6 +839,7 @@ class ImageGallery(BaseController):
     def clear(self):
         """Clear all images from the viewer"""
         self.app.threadpool.cancel(self.group)
+        self._clear_requests.new()
         self.model.clear()
 
     def load_file_dialog(self, start_dir: Optional[PathOrStr] = None):
@@ -831,17 +853,31 @@ class ImageGallery(BaseController):
         self.load_images(image_paths)
 
     def load_images(self, image_paths: Iterable[PathOrStr]):
-        """Load multiple images, and ignore any duplicates"""
-        images = get_valid_image_paths(image_paths, recursive=True, include_raw=True)
-        operations = self.model.add_paths(sorted(p for p in images if p.is_file()))
+        """Load multiple images, and ignore any duplicates. Folders are scanned in a worker thread,
+        since a large folder can take a while.
+        """
+        self.app.threadpool.schedule(
+            resolve_image_paths,
+            paths=list(image_paths),
+            priority=Priority.HIGH,
+            group=self.group,
+            # Use the current request, rather than a new one, so consecutive scans all load
+            on_result=self._clear_requests.bind(self._add_images, self._clear_requests.latest),
+        )
+
+    def _add_images(self, images: list[Path]):
+        """Add images to the gallery, and start loading their thumbnails and metadata"""
+        operations = self.model.add_paths(images)
         if not operations:
             return
 
         logger.info(f'Loading {len(operations)} ({len(images) - len(operations)} already loaded)')
+        # A large folder queues many loads, so let other work run ahead of them
         for path, operation in operations.items():
             self.app.threadpool.schedule(
                 load_thumbnail_meta,
                 path=path,
+                priority=Priority.LOW,
                 group=self.group,
                 on_result=partial(self._on_image_loaded, operation),
                 on_error=partial(self._on_image_load_error, operation),

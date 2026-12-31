@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Optional, Sequence
 
 from pyinaturalist import ClientSession, Photo
 from pyinaturalist.converters import format_file_size
+from pyrate_limiter import MemoryListBucket
 from requests_cache import SQLiteDict
 
 from naturtag.constants import IMAGE_CACHE, PathOrStr
@@ -14,14 +15,26 @@ if TYPE_CHECKING:
 
 logger = getLogger(__name__)
 
+# Rate limits for background precaching, separate from (and in addition to) on-demand image requests
+PRECACHE_PER_SECOND = 1
+PRECACHE_PER_MINUTE = 60
+
 
 class ImageFetcher:
     """Fetches and caches remote images (mainly taxon and observation thumbnails)"""
 
     def __init__(self, cache_path: Path = IMAGE_CACHE):
         self.session = ClientSession(per_second=5, per_minute=400)
+        # Background precaching uses its own in-memory rate limit, so it doesn't delay images
+        # requested for display
+        self.precache_session = ClientSession(
+            per_second=PRECACHE_PER_SECOND,
+            per_minute=PRECACHE_PER_MINUTE,
+            bucket_class=MemoryListBucket,
+        )
         # Use manual image cache instead of HTTP cache
         self.session.settings.disabled = True
+        self.precache_session.settings.disabled = True
         self.image_cache = SQLiteDict(cache_path, 'images', serializer=None)
 
     def get_image(
@@ -31,15 +44,7 @@ class ImageFetcher:
         url = resolve_url(photo, url, size)
         if not url:
             raise ValueError('No URL or photo object specified')
-        image_hash = _cache_key(photo, url)
-        try:
-            return self.image_cache[image_hash]
-        except KeyError:
-            pass
-
-        data = self.session.get(url).content
-        self.image_cache[image_hash] = data
-        return data
+        return self._download(photo, url, self.session)
 
     def precache_image(self, urls: list[str]):
         """Fetch and cache images at the given URLs, suppressing any errors.
@@ -49,9 +54,21 @@ class ImageFetcher:
         """
         for url in urls:
             try:
-                self.get_image(Photo(url=url), url=url)
+                self._download(Photo(url=url), url, self.precache_session)
             except Exception:
                 logger.warning(f'Failed to cache image: {url}')
+
+    def _download(self, photo: Photo, url: str, session: ClientSession) -> bytes:
+        """Get an image from the cache, or download and cache it with the given session"""
+        image_hash = _cache_key(photo, url)
+        try:
+            return self.image_cache[image_hash]
+        except KeyError:
+            pass
+
+        data = session.get(url).content
+        self.image_cache[image_hash] = data
+        return data
 
     def get_qimage(
         self,

@@ -5,6 +5,7 @@ import pytest
 
 from naturtag.constants import APP_LOGO, ASSETS_DIR, ICONS_DIR, RAW_FILETYPES
 from naturtag.utils.image_glob import (
+    get_images_from_dir,
     get_valid_image_paths,
     is_image_path,
     is_raw_path,
@@ -53,6 +54,28 @@ def test_uri_to_path__windows(input, expected):
 
 def test_get_valid_image_paths__dir():
     assert len(get_valid_image_paths([ICONS_DIR])) == 6
+
+
+@pytest.mark.parametrize(
+    'recursive, include_raw, expected',
+    [
+        (False, False, {'a.jpg', 'B.PNG'}),
+        (False, True, {'a.jpg', 'B.PNG', 'c.Orf'}),
+        (True, False, {'a.jpg', 'B.PNG', 'sub/d.JPEG'}),
+        (True, True, {'a.jpg', 'B.PNG', 'c.Orf', 'sub/d.JPEG', 'sub/e.cr2'}),
+    ],
+)
+def test_get_images_from_dir(tmp_path, recursive, include_raw, expected):
+    """Supported file types are matched case-insensitively, optionally including subfolders and
+    RAW files
+    """
+    (tmp_path / 'sub').mkdir()
+    for name in ('a.jpg', 'B.PNG', 'c.Orf', 'notes.txt', 'a.xmp', 'sub/d.JPEG', 'sub/e.cr2'):
+        (tmp_path / name).touch()
+
+    paths = get_images_from_dir(tmp_path, recursive=recursive, include_raw=include_raw)
+    assert {p.relative_to(tmp_path).as_posix() for p in paths} == expected
+    assert len(paths) == len(expected)
 
 
 def test_get_valid_image_paths__glob():

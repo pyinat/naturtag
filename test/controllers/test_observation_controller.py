@@ -7,6 +7,7 @@ from pyinaturalist import Photo
 
 from naturtag.constants import Priority
 from naturtag.controllers.observation_controller import (
+    PRECACHE_GROUP,
     DbPageResult,
     ObservationController,
     SyncPage,
@@ -450,11 +451,17 @@ def test_start_precache_thumbnails__schedules_worker(controller, mock_app):
     mock_app.threadpool.schedule_paginator.assert_called_once_with(
         controller._precache_urls,
         priority=Priority.LOW,
+        group=PRECACHE_GROUP,
         background=True,
         url_lists=url_lists,
     )
     pages = list(controller._precache_urls(url_lists))
     assert pages == url_lists
+
+
+def test_cancel_precache(controller, mock_app):
+    controller.cancel_precache()
+    mock_app.threadpool.cancel.assert_called_once_with(PRECACHE_GROUP)
 
 
 def test_start_precache_thumbnails__skips_when_no_urls(controller, mock_app):
@@ -508,9 +515,11 @@ def test_scheduling__precache_in_background_and_sync_in_foreground(controller, m
     precache_call, sync_call = mock_app.threadpool.schedule_paginator.call_args_list
     assert precache_call.args[0] == controller._precache_thumbnails
     assert precache_call.kwargs['background'] is True
+    assert precache_call.kwargs['group'] == PRECACHE_GROUP
     assert sync_call.args[0] == controller._sync_observations
     assert sync_call.kwargs.get('background', False) is False
     assert sync_call.kwargs['yield_between_pages'] is True
+    assert sync_call.kwargs['priority'] == Priority.NORMAL
 
 
 def test_start_precache_when_ready__no_sync(controller, mock_app):

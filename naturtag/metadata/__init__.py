@@ -7,6 +7,8 @@ from naturtag.metadata.gps import *
 from naturtag.metadata.keywords import KeywordMetadata
 from naturtag.metadata.derived import DerivedMetadata
 from naturtag.metadata.tagger import (
+    ObservationSource,
+    SourceLookup,
     observation_to_metadata,
     refresh_metadata_tags,
     refresh_tags,

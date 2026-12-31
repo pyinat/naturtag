@@ -1,5 +1,7 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from pyinaturalist import Observation, Taxon
@@ -11,7 +13,12 @@ from naturtag.metadata.derived import (
     _get_taxon_hierarchical_keywords,
     _get_taxonomy_keywords,
 )
-from naturtag.metadata.tagger import observation_to_metadata, tag_images
+from naturtag.metadata.tagger import (
+    SourceLookup,
+    observation_to_metadata,
+    refresh_metadata_tags,
+    tag_images,
+)
 
 KINGDOM = Taxon(id=1, name='Animalia', rank='kingdom', preferred_common_name='Animals')
 FAMILY = Taxon(id=3, name='Rhagionidae', rank='family', preferred_common_name='Snipe Flies')
@@ -179,3 +186,61 @@ def test_tag_images__returns_list():
 
     assert isinstance(result, list)
     assert result == [sentinel]
+
+
+def test_source_lookup__concurrent_calls_share_one_lookup():
+    """Threads that look up the same IDs at the same time wait for one lookup and share its result"""
+    calls: list[tuple] = []
+    started, release = threading.Event(), threading.Event()
+
+    def from_id(observation_id, taxon_id):
+        calls.append((observation_id, taxon_id))
+        started.set()
+        release.wait(timeout=5)
+        return Observation(id=observation_id)
+
+    lookup = SourceLookup(MagicMock(from_id=from_id))
+    with ThreadPoolExecutor(4) as executor:
+        futures = [executor.submit(lookup.from_id, 1, None) for _ in range(4)]
+        assert started.wait(timeout=2)
+        release.set()
+        results = [future.result(timeout=5) for future in futures]
+
+    assert calls == [(1, None)]
+    assert all(result is results[0] for result in results)
+
+
+def test_source_lookup__separate_keys():
+    client = MagicMock()
+    client.from_id.side_effect = lambda observation_id, taxon_id: (observation_id, taxon_id)
+    lookup = SourceLookup(client)
+
+    assert lookup.from_id(1, None) == (1, None)
+    assert lookup.from_id(None, 2) == (None, 2)
+    assert lookup.from_id(1, None) == (1, None)
+    assert client.from_id.call_count == 2
+
+
+def test_source_lookup__cached_error():
+    """A failed lookup is raised once, and later lookups for the same IDs fail without retrying"""
+    client = MagicMock()
+    client.from_id.side_effect = OSError('connection failed')
+    lookup = SourceLookup(client)
+
+    with pytest.raises(OSError):
+        lookup.from_id(1, None)
+    with pytest.raises(LookupError) as exc_info:
+        lookup.from_id(1, None)
+
+    assert isinstance(exc_info.value.__cause__, OSError)
+    client.from_id.assert_called_once()
+
+
+def test_refresh_metadata_tags__not_found():
+    """If the image's observation or taxon isn't found, nothing is written"""
+    metadata = MagicMock(has_observation=True, observation_id=1, taxon_id=None)
+    client = MagicMock()
+    client.from_id.return_value = None
+
+    assert refresh_metadata_tags(metadata, client, settings=MagicMock()) is None
+    metadata.write.assert_not_called()

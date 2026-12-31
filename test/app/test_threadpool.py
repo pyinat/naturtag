@@ -619,6 +619,61 @@ def test_worker_lifetime__cancelled(thread_pool, qtbot, group, background):
     assert thread_pool._group_workers == {}
 
 
+@pytest.mark.parametrize('method', ['schedule', 'schedule_paginator'])
+@pytest.mark.parametrize('background', [False, True], ids=['interactive', 'background'])
+@pytest.mark.parametrize('group', ['cancel_me', None], ids=['group', 'global'])
+def test_cancel__queued_job_finishes_later(thread_pool, qtbot, method, background, group):
+    """A job cancelled before it starts emits on_finished exactly once, from the event loop
+    instead of from inside cancel(), and doesn't emit any results
+    """
+    gate = _block_pool(thread_pool, background=background)
+    recorder = _Recorder()
+    callback = _make_paginator([[1]]) if method == 'schedule_paginator' else lambda: 1
+    getattr(thread_pool, method)(
+        callback,
+        group='cancel_me',
+        background=background,
+        **recorder.handlers('on_result', 'on_error', 'on_finished'),
+    )
+
+    thread_pool.cancel(group=group)
+    assert recorder.names == []
+
+    qtbot.waitUntil(lambda: 'on_finished' in recorder.names, timeout=3000)
+    gate.set()
+    assert thread_pool.wait_for_done(3000)
+    qtbot.wait(20)
+    assert recorder.names == ['on_finished']
+
+
+def test_cancel__group_stops_running_paginator(thread_pool, qtbot):
+    """Cancelling a group stops a running paginated job in that group between pages"""
+    pages_started: list[int] = []
+    in_first_page, release_first_page = threading.Event(), threading.Event()
+
+    def pages():
+        for i in range(5):
+            pages_started.append(i)
+            if i == 0:
+                in_first_page.set()
+                release_first_page.wait(timeout=5)
+            yield [i]
+
+    on_complete, on_finished = MagicMock(), MagicMock()
+    thread_pool.schedule_paginator(
+        pages, group='g', on_complete=on_complete, on_finished=on_finished
+    )
+    assert in_first_page.wait(timeout=2)
+
+    thread_pool.cancel(group='g')
+    release_first_page.set()
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+
+    assert pages_started == [0]
+    on_complete.assert_not_called()
+    on_finished.assert_called_once()
+
+
 def test_worker_lifetime__running_job_kept_until_complete(thread_pool, qtbot):
     """A running job survives global cancellation until its final signal is delivered"""
     thread_pool.setMaxThreadCount(1)

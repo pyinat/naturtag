@@ -1,7 +1,7 @@
 """Tests for naturtag/storage/remote_images.py"""
 
 from io import BytesIO
-from unittest.mock import create_autospec, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
 from PIL import Image
@@ -13,39 +13,65 @@ from test.conftest import _make_rotated_jpeg
 THUMB_URL = 'https://static.inaturalist.org/photos/10/square.jpg'
 
 
+MEDIUM_URL = 'https://static.inaturalist.org/photos/10/medium.jpg'
+
+
+def _fetcher(tmp_path) -> ImageFetcher:
+    """Make a fetcher with a separate mock for each session"""
+    with patch('naturtag.storage.remote_images.ClientSession', side_effect=lambda **_: MagicMock()):
+        return ImageFetcher(cache_path=tmp_path / 'images.db')
+
+
 @pytest.fixture
 def fetcher(tmp_path) -> ImageFetcher:
-    with patch('naturtag.storage.remote_images.ClientSession'):
-        f = ImageFetcher(cache_path=tmp_path / 'images.db')
+    f = _fetcher(tmp_path)
     f.get_image = create_autospec(f.get_image)  # type: ignore[method-assign]
     return f
 
 
-def test_precache_image(fetcher):
-    """precache_image calls get_image once per URL."""
-    url1 = THUMB_URL
-    url2 = 'https://static.inaturalist.org/photos/10/medium.jpg'
-    fetcher.precache_image([url1, url2])
+def test_precache_image(tmp_path):
+    """precache_image downloads and caches each URL with the precache session, and skips URLs
+    that are already cached
+    """
+    fetcher = _fetcher(tmp_path)
+    fetcher.precache_session.get.return_value.content = b'data'
+    fetcher.precache_image([THUMB_URL, MEDIUM_URL])
+    fetcher.precache_image([THUMB_URL])
 
-    assert fetcher.get_image.call_count == 2
+    assert fetcher.precache_session.get.call_count == 2
+    fetcher.session.get.assert_not_called()
+    assert fetcher.get_image(Photo(url=MEDIUM_URL)) == b'data'
 
 
-def test_precache_image__empty(fetcher):
+def test_precache_image__empty(tmp_path):
     """precache_image does nothing for an empty URL list."""
+    fetcher = _fetcher(tmp_path)
     fetcher.precache_image([])
 
-    fetcher.get_image.assert_not_called()
+    fetcher.precache_session.get.assert_not_called()
 
 
-def test_precache_image__suppresses_errors(fetcher):
+def test_precache_image__suppresses_errors(tmp_path):
     """precache_image suppresses exceptions and continues processing remaining URLs."""
-    url1 = THUMB_URL
-    url2 = 'https://static.inaturalist.org/photos/10/medium.jpg'
-    fetcher.get_image.side_effect = [Exception('Network error'), b'data']
+    fetcher = _fetcher(tmp_path)
+    fetcher.precache_session.get.side_effect = [
+        OSError('Network error'),
+        MagicMock(content=b'data'),
+    ]
 
-    fetcher.precache_image([url1, url2])
+    fetcher.precache_image([THUMB_URL, MEDIUM_URL])
 
-    assert fetcher.get_image.call_count == 2
+    assert fetcher.precache_session.get.call_count == 2
+    assert fetcher.get_image(Photo(url=MEDIUM_URL)) == b'data'
+
+
+def test_get_image__uses_display_session(tmp_path):
+    """Images requested for display don't wait on the precache rate limit"""
+    fetcher = _fetcher(tmp_path)
+    fetcher.session.get.return_value.content = b'data'
+
+    assert fetcher.get_image(Photo(url=THUMB_URL)) == b'data'
+    fetcher.precache_session.get.assert_not_called()
 
 
 def test_get_qimage__local_path__exif_orientation(fetcher, tmp_path, qapp):
@@ -90,8 +116,7 @@ def test_get_cached_qimage(fetcher, qapp, cached, expected_width):
 
 def test_get_cached_qimage__matches_get_image_cache(tmp_path, qapp):
     """An image downloaded by get_image is found by get_cached_qimage"""
-    with patch('naturtag.storage.remote_images.ClientSession'):
-        fetcher = ImageFetcher(cache_path=tmp_path / 'images.db')
+    fetcher = _fetcher(tmp_path)
     fetcher.session.get.return_value.content = _jpeg_bytes((50, 50))
     photo = Photo(id=10, url=THUMB_URL)
 
