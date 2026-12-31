@@ -4,11 +4,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pyinaturalist import TaxonCount
-from PySide6.QtCore import QSize, QThread
+from PySide6.QtCore import QSize, Qt, QThread
 from PySide6.QtGui import QImage, QResizeEvent
 
+from naturtag.constants import SELECTABLE_ICONIC_TAXA
 from naturtag.controllers.taxon_controller import TaxonController, TaxonTabs
-from naturtag.controllers.taxon_search import IconicTaxonButton, _search_taxa
+from naturtag.controllers.taxon_search import IconicTaxonButton, IconicTaxonFilters, _search_taxa
 from test.conftest import _make_taxon
 
 
@@ -185,6 +186,50 @@ def test_iconic_taxon_button__icon_or_fallback_text(qtbot, outcome, expect_icon)
     assert (not button.icon().isNull()) is expect_icon
     assert button.text() == ('' if expect_icon else 'Aves')
     assert button.toolTip() == 'Aves'
+
+
+@pytest.fixture
+def iconic_filters(qtbot):
+    filters = IconicTaxonFilters()
+    qtbot.addWidget(filters)
+    return filters
+
+
+def _click_filter(qtbot, filters: IconicTaxonFilters, taxon_id: int, ctrl: bool = False):
+    modifiers = Qt.ControlModifier if ctrl else Qt.NoModifier
+    with patch(
+        'naturtag.controllers.taxon_search.QApplication.keyboardModifiers', return_value=modifiers
+    ):
+        qtbot.mouseClick(filters.button_group.button(taxon_id), Qt.LeftButton)
+
+
+def test_iconic_taxon_filters__click_selects_one(qtbot, iconic_filters):
+    """A plain click selects only that filter, and displays its taxon"""
+    first_id, second_id = list(SELECTABLE_ICONIC_TAXA)[:2]
+    on_select = MagicMock()
+    iconic_filters.on_select.connect(on_select)
+
+    _click_filter(qtbot, iconic_filters, first_id)
+    _click_filter(qtbot, iconic_filters, second_id)
+
+    assert iconic_filters.selected_iconic_taxa == [second_id]
+    assert [c.args[0] for c in on_select.call_args_list] == [first_id, second_id]
+
+
+def test_iconic_taxon_filters__ctrl_click_selects_multiple(qtbot, iconic_filters):
+    first_id, second_id, third_id = list(SELECTABLE_ICONIC_TAXA)[:3]
+    on_select = MagicMock()
+    iconic_filters.on_select.connect(on_select)
+
+    _click_filter(qtbot, iconic_filters, first_id)
+    _click_filter(qtbot, iconic_filters, second_id, ctrl=True)
+    _click_filter(qtbot, iconic_filters, third_id, ctrl=True)
+
+    assert iconic_filters.selected_iconic_taxa == [first_id, second_id, third_id]
+    on_select.assert_called_once_with(first_id)
+
+    iconic_filters.reset()
+    assert iconic_filters.selected_iconic_taxa == []
 
 
 def test_set_search_results(controller):

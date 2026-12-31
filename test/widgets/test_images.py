@@ -7,7 +7,8 @@ import shiboken6
 from PIL import Image
 from pyinaturalist import Photo
 from PySide6.QtCore import QSize, Qt, QThread
-from PySide6.QtGui import QIcon, QImage, QPixmap
+from PySide6.QtGui import QColor, QIcon, QImage, QPalette, QPixmap
+from PySide6.QtWidgets import QApplication
 
 from naturtag.widgets.images import (
     FAIcon,
@@ -484,6 +485,36 @@ def test_fa_icon__set_enabled__skips_unchanged(qtbot, mock_app):
         icon.set_enabled(False)
         icon.set_enabled(False)
         mock_set_pixmap.assert_called_once()
+
+
+@pytest.fixture
+def restore_palette(qapp):
+    palette = QPalette(qapp.palette())
+    yield
+    qapp.setPalette(palette)
+
+
+def _opaque_colors(pixmap: QPixmap) -> set[str]:
+    image = pixmap.toImage()
+    return {
+        image.pixelColor(x, y).name()
+        for x in range(image.width())
+        for y in range(image.height())
+        if image.pixelColor(x, y).alpha() == 255
+    }
+
+
+def test_fa_icon__palette_change(qtbot, mock_app, restore_palette):
+    """An icon that uses palette colors is rendered again when the palette changes"""
+    icon = FAIcon('fa5s.square', size=16)
+    qtbot.addWidget(icon)
+    palette = QPalette(QApplication.instance().palette())
+    palette.setColor(QPalette.Highlight, QColor('#123456'))
+
+    QApplication.instance().setPalette(palette)
+    QApplication.processEvents()  # Palette change events are posted
+
+    assert _opaque_colors(icon.pixmap()) == {'#123456'}
 
 
 # --- In-memory pixmap cache ---

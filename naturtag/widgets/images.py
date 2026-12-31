@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional, TypeAlias, Union
 
 from pyinaturalist import Photo
-from PySide6.QtCore import QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -197,9 +197,15 @@ class FAIcon(QLabel):
         mode = QIcon.Mode.Normal if enabled else QIcon.Mode.Disabled
         self._update_pixmap(self._primary, mode)
 
-    def _update_pixmap(self, primary: bool, mode: QIcon.Mode):
+    def changeEvent(self, event: QEvent):
+        """Render the icon again if its palette colors have changed"""
+        super().changeEvent(event)
+        if event.type() in (QEvent.PaletteChange, QEvent.ApplicationPaletteChange):
+            self._update_pixmap(self._primary, self._mode or QIcon.Mode.Normal, force=True)
+
+    def _update_pixmap(self, primary: bool, mode: QIcon.Mode, force: bool = False):
         """Show the icon in either its own color or the primary color, if it has changed"""
-        if (primary, mode) == (self._primary, self._mode):
+        if not force and (primary, mode) == (self._primary, self._mode):
             return
         self._primary = primary
         self._mode = mode

@@ -6,7 +6,14 @@ from typing import TYPE_CHECKING, Optional
 from pyinaturalist import IconPhoto, Taxon
 from PySide6.QtCore import QSize, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QIcon, QImage, QPixmap
-from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QComboBox,
+    QLabel,
+    QPushButton,
+    QWidget,
+)
 from shiboken6 import isValid
 
 from naturtag.constants import COMMON_RANKS, RANKS, SELECTABLE_ICONIC_TAXA
@@ -176,31 +183,34 @@ class IconicTaxonFilters(QWidget):
         super().__init__()
         self.button_layout = GridLayout(self, n_columns=6)
         self.setFocusPolicy(Qt.StrongFocus)
+        # Non-exclusive, since multiple filters can be selected with Ctrl-click
+        self.button_group = QButtonGroup(self)
+        self.button_group.setExclusive(False)
+        self.button_group.idClicked.connect(self.on_click)
 
         for id, name in SELECTABLE_ICONIC_TAXA.items():
             button = IconicTaxonButton(id, name)
-            button.clicked.connect(self.on_click)
+            self.button_group.addButton(button, id)
             self.button_layout.addWidget(button)
 
     @property
     def selected_iconic_taxa(self) -> list[int]:
-        return [t.taxon_id for t in self.button_layout.widgets if t.isChecked()]
+        return [self.button_group.id(b) for b in self.button_group.buttons() if b.isChecked()]
 
-    def reset(self, except_id: Optional[str] = None):
+    def reset(self, except_id: Optional[int] = None):
         """Reset all buttons, or all except one"""
-        for button in self.button_layout.widgets:
-            if button.taxon_id != except_id:
+        for button in self.button_group.buttons():
+            if self.button_group.id(button) != except_id:
                 button.setChecked(False)
 
-    @Slot()
-    def on_click(self):
+    @Slot(int)
+    def on_click(self, taxon_id: int):
         """Ctrl-click to select multiple buttons. Otherwise, when pressing a button, uncheck all
         other buttons and display the corresponding taxon.
         """
         if QApplication.keyboardModifiers() != Qt.ControlModifier:
-            button_taxon_id = self.sender().taxon_id
-            self.reset(except_id=button_taxon_id)
-            self.on_select.emit(button_taxon_id)
+            self.reset(except_id=taxon_id)
+            self.on_select.emit(taxon_id)
 
 
 class IconicTaxonButton(QPushButton):

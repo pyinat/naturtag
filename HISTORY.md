@@ -27,6 +27,7 @@
 * Show sharper images and icons on high-DPI displays
 * Improve speed and memory usage of the image gallery and the taxon and observation lists, especially with large numbers of images: thumbnails appear as they load, and scrolling, clearing, and tagging no longer freeze the UI
 * Add keyboard navigation to the image gallery and the taxon and observation lists (arrow keys, Enter to open, Delete to remove an image)
+* Fix icons and toggle switches keeping their previous colors after switching between light and dark mode
 
 ## 0.9.2 (Unreleased)
 
