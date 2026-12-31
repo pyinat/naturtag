@@ -138,7 +138,9 @@ def test_writes_only_queue_for_shared_files(
 ) -> None:
     """An unrelated file can proceed while a RAW and JPEG sharing an XMP file take turns."""
     jpg, raw, other = (tmp_path / name for name in ('a.jpg', 'a.orf', 'b.jpg'))
-    controller.gallery.model.add_paths([jpg, raw, other])
+    model = controller.gallery.model
+    for operation in model.add_paths([jpg, raw, other]).values():
+        model.apply_load(operation, None, _state(), None)
     controller.select_taxon(_make_taxon())
     controller.run()
 
@@ -455,15 +457,17 @@ def test_tag_result__removed_image(controller, mock_app, image_path):
 # --- Refresh ---
 
 
-def test_refresh__still_loading(controller, mock_app, image_path):
-    """Refresh waits until images have finished loading"""
+@pytest.mark.parametrize('method', ['run', 'refresh'])
+def test_still_loading(controller, mock_app, image_path, method):
+    """Tags aren't written until images have finished loading"""
     _add_image(controller, mock_app, image_path, loaded=False)
     on_message = MagicMock()
     controller.on_message.connect(on_message)
 
-    controller.refresh()
+    controller.selected_taxon_id = 42
+    getattr(controller, method)()
 
-    on_message.assert_any_call('Images are still loading; refresh again after they finish')
+    on_message.assert_any_call(f'Images are still loading; {method} again after they finish')
     mock_app.threadpool.schedule.assert_not_called()
 
 

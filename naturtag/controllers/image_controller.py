@@ -114,6 +114,10 @@ class ImageController(BaseController):
         if not (obs_id or taxon_id):
             self.info('Select either an observation or an organism to tag images with')
             return
+        # Images are rewritten in place, so tagging one while it's loading could break its thumbnail
+        if self.gallery.is_loading:
+            self.info('Images are still loading; run again after they finish')
+            return
 
         selected_id = f'Observation ID: {obs_id}' if obs_id else f'Taxon ID: {taxon_id}'
         logger.info(f'Tagging {len(image_paths)} images with metadata for {selected_id}')

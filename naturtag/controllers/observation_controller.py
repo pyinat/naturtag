@@ -173,6 +173,7 @@ class ObservationController(BaseController):
         """Kick off a background worker to fetch all new/updated observations from the API"""
         self._sync_in_progress = True
         self._sync_succeeded = False
+        self.app.state.begin_obs_sync()
         logger.info('Starting background observation sync')
         # Only one page is queued at a time, so this doesn't hold up other work
         self.app.threadpool.schedule_paginator(

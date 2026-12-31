@@ -1,14 +1,18 @@
 """Tests for naturtag/storage/client.py"""
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import MagicMock
 
 import pytest
-from pyinaturalist import Observation, Photo, User
+from pyinaturalist import Observation, Photo, Taxon, User
 from pyinaturalist_convert import create_tables
 from pyinaturalist_convert.db import save_observations
+from pyinaturalist_convert.fts import create_observation_fts_table
 
-from naturtag.storage.client import ObservationDbController
+from naturtag.storage.client import ObservationDbController, iNatDbClient
 
 THUMB_URL = 'https://static.inaturalist.org/photos/10/square.jpg'
 
@@ -69,3 +73,33 @@ def test_search_user_db_paginated__calls_each_page(obs_controller):
     calls = obs_controller.search_user_db.call_args_list
     assert calls[0].kwargs['page'] == 1
     assert calls[1].kwargs['page'] == 2
+
+
+def test_save__concurrent(tmp_path: Path) -> None:
+    """The same new records can be saved from multiple threads at once"""
+    db_path = tmp_path / 'observations.db'
+    create_tables(db_path)
+    create_observation_fts_table(db_path)
+    client = iNatDbClient(db_path, session=MagicMock())
+    n_rounds, n_records = 5, 30
+
+    def save(barrier: Barrier, func: Callable, records: list) -> None:
+        barrier.wait(timeout=10)
+        func(records)
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        for i in range(n_rounds):
+            ids = range(i * 100 + 1, i * 100 + 1 + n_records)
+            taxa = [Taxon(id=id, name=f'taxon {id}', rank='species') for id in ids]
+            user = User(id=1, login='user')
+            observations = [Observation(id=t.id, taxon=t, user=user) for t in taxa]
+            barrier = Barrier(3)
+            futures = [
+                executor.submit(save, barrier, client.observations.save, observations),
+                executor.submit(save, barrier, client.observations.save, observations[:1]),
+                executor.submit(save, barrier, client.taxa.save, taxa),
+            ]
+            for future in futures:
+                future.result()
+
+    assert client.observations.count_db() == n_rounds * n_records

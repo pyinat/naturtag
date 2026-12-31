@@ -50,6 +50,9 @@ def setup(
     logger.info('Running database setup')
     if overwrite:
         logger.info('Overwriting existing tables')
+        # Save this first, so if anything fails after this, setup runs again on the next startup
+        app_state.setup_complete = False
+        app_state.reset_obs_sync()
         with sqlite3.connect(db_path) as conn:
             conn.execute('DROP TABLE IF EXISTS observation')
             conn.execute('DROP TABLE IF EXISTS observation_fts')
@@ -79,14 +82,17 @@ def setup(
 
 
 def _taxon_table_populated(db_path: Path) -> bool:
-    """Test whether the taxon table exists and contains at least one row.
+    """Test whether the taxon and taxon text search tables exist and contain at least one row.
+    Both are checked because taxa from the API are only saved to the taxon table.
     This guards against a case where taxonomy was loaded but setup otherwise didn't complete
     successfully, so setup_complete=False
     """
     try:
         with sqlite3.connect(db_path) as conn:
-            count = conn.execute('SELECT COUNT(*) FROM taxon LIMIT 1').fetchone()[0]
-            return count > 0
+            row = conn.execute(
+                'SELECT EXISTS(SELECT 1 FROM taxon) AND EXISTS(SELECT 1 FROM taxon_fts)'
+            ).fetchone()
+            return bool(row[0])
     except sqlite3.OperationalError:
         return False
 

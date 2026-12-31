@@ -20,6 +20,9 @@
 * Fix out-of-date thumbnails, observation pages, taxa, and observations occasionally replacing newer ones when loaded out of order
 * Fix icons and toggle switches keeping their previous colors after switching between light and dark mode
 * Fix observation details, comments, and taxon names containing characters like `<` or `&` displaying incorrectly, and only open web (HTTP/HTTPS) links from observation descriptions and comments
+* Fix missing updates to observations that were modified during a sync
+* Fix missing taxonomy and observations after a failed database reset
+* Fix broken thumbnails when tagging images that are still loading
 * Support EXIF rotation
 * Improve GUI responsiveness during searches, syncs, and other operations
 * Improve image loading speed and memory usage

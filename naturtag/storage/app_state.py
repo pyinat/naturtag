@@ -46,6 +46,7 @@ class AppState:
     setup_complete: bool = field(default=False)
     last_obs_check: Optional[datetime] = field(default=None)
     sync_resume_id: Optional[int] = field(default=None)
+    sync_started_at: Optional[datetime] = field(default=None)
     prev_version: str = field(default='N/A')
     window_size: tuple[int, int] = field(default=DEFAULT_WINDOW_SIZE)
 
@@ -98,8 +99,20 @@ class AppState:
         except ValueError:
             return None
 
+    def begin_obs_sync(self):
+        """Record the start time of an observation sync. If an interrupted sync is being resumed,
+        its original start time is kept. If that's unknown, the sync starts over.
+        """
+        if self.sync_resume_id is None or self.sync_started_at is None:
+            self.sync_resume_id = None
+            self.sync_started_at = datetime.now(timezone.utc).replace(microsecond=0)
+
     def set_obs_checkpoint(self):
-        self.last_obs_check = datetime.now(timezone.utc).replace(microsecond=0)
+        """After a complete observation sync, set the checkpoint to the time the sync started, so
+        the next sync includes any observations that were updated in the meantime
+        """
+        self.last_obs_check = self.sync_started_at
+        self.sync_started_at = None
         self.write()
 
     def reset_obs_sync(self):
@@ -108,6 +121,7 @@ class AppState:
         """
         self.last_obs_check = None
         self.sync_resume_id = None
+        self.sync_started_at = None
         self.write()
 
     def update_history(self, taxon_id: int):

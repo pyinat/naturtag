@@ -138,8 +138,8 @@ def test_check_first_run__shows_dialog(window, mock_app):
 @patch('naturtag.app.app.QMessageBox.question', return_value=QMessageBox.Yes)
 @patch.object(ObservationController, 'refresh')
 def test_reset_db(mock_refresh, _mock_question, _mock_dialog, window, mock_app):
-    """Confirming stops thumbnail pre-caching and schedules setup(). On success, the live app
-    state's sync checkpoint is cleared before observations are refreshed.
+    """Confirming stops thumbnail pre-caching, resets the live app state, and schedules setup().
+    Only on success is setup marked as complete, before observations are refreshed.
     """
     window.observation_controller._sync_in_progress = False
     mock_app.threadpool.schedule.reset_mock()
@@ -148,12 +148,29 @@ def test_reset_db(mock_refresh, _mock_question, _mock_dialog, window, mock_app):
 
     mock_app.threadpool.cancel.assert_called_once_with(PRECACHE_GROUP)
     mock_app.threadpool.schedule.assert_called_once()
+    mock_app.state.reset_obs_sync.assert_called_once()
+    assert mock_app.state.setup_complete is False
 
-    calls: list[str] = []
-    mock_app.state.reset_obs_sync.side_effect = lambda: calls.append('reset_obs_sync')
-    mock_refresh.side_effect = lambda: calls.append('refresh')
+    calls: list[tuple[str, bool]] = []
+    mock_app.state.write.side_effect = lambda: calls.append(
+        ('write', mock_app.state.setup_complete)
+    )
+    mock_refresh.side_effect = lambda: calls.append(('refresh', mock_app.state.setup_complete))
     mock_app._futures[-1].on_result.emit(None)
-    assert calls == ['reset_obs_sync', 'refresh']
+    assert calls == [('write', True), ('refresh', True)]
+
+
+@patch('naturtag.app.app.ResetDbDialog')
+@patch('naturtag.app.app.QMessageBox.question', return_value=QMessageBox.Yes)
+@patch.object(ObservationController, 'refresh')
+def test_reset_db__error(mock_refresh, _mock_question, _mock_dialog, window, mock_app):
+    """If a reset fails, setup stays incomplete, so it runs again on the next startup"""
+    window.observation_controller._sync_in_progress = False
+    window.reset_db()
+    mock_app._futures[-1].on_error.emit(OSError('disk full'))
+
+    assert mock_app.state.setup_complete is False
+    mock_refresh.assert_not_called()
 
 
 @patch('naturtag.app.app.QMessageBox.question', return_value=QMessageBox.Yes)

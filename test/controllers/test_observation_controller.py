@@ -357,6 +357,15 @@ def test_list_selection(controller, mock_app):
     mock_app.threadpool.schedule.assert_called_once()
 
 
+def test_start_background_sync__records_start_time(controller, mock_app):
+    """The start time is recorded before any observations are requested"""
+    mock_app.threadpool.schedule_paginator.side_effect = lambda *args, **kwargs: (
+        mock_app.state.begin_obs_sync.assert_called_once()
+    )
+    controller.start_background_sync()
+    mock_app.threadpool.schedule_paginator.assert_called_once()
+
+
 def test_sync_observations__passes_resume_id(controller, mock_app):
     """_sync_observations passes sync_resume_id as id_above to the client."""
     mock_app.state.last_obs_check = None

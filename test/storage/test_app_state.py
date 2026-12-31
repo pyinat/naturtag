@@ -10,6 +10,8 @@ import pytest
 from naturtag.constants import MAX_DISPLAY_HISTORY, MAX_DISPLAY_OBSERVED
 from naturtag.storage.app_state import AppState, _top_unique_ids
 
+SYNC_START = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
 
 @pytest.fixture
 def db_path(tmp_path) -> Path:
@@ -151,26 +153,56 @@ def test_check_version_change(state, prev, current, expected_setup_complete, exp
     assert state.prev_version == expected_prev
 
 
-def test_set_obs_checkpoint__sets_utc_time_and_writes(state):
+def test_begin_obs_sync__new(state):
     before = datetime.now(timezone.utc).replace(microsecond=0)
+    state.sync_started_at = SYNC_START
+    state.begin_obs_sync()
 
+    assert before <= state.sync_started_at <= datetime.now(timezone.utc)
+
+
+def test_begin_obs_sync__resumed(state):
+    """A resumed sync keeps its original start time, including after restarting the app"""
+    state.sync_started_at = SYNC_START
+    state.sync_resume_id = 1234
+    state.write()
+
+    loaded = AppState.read(state.db_path)
+    loaded.begin_obs_sync()
+    assert loaded.sync_started_at == SYNC_START
+    assert loaded.sync_resume_id == 1234
+
+
+def test_begin_obs_sync__resumed_without_start_time(state):
+    """If the original start time wasn't saved, the sync starts over"""
+    state.sync_resume_id = 1234
+    state.begin_obs_sync()
+
+    assert state.sync_started_at is not None
+    assert state.sync_resume_id is None
+
+
+def test_set_obs_checkpoint__uses_sync_start_time(state):
+    state.sync_started_at = SYNC_START
     with patch.object(state, 'write') as mock_write:
         state.set_obs_checkpoint()
 
-    after = datetime.now(timezone.utc).replace(microsecond=0)
-    assert before <= state.last_obs_check <= after
+    assert state.last_obs_check == SYNC_START
+    assert state.sync_started_at is None
     mock_write.assert_called_once()
 
 
 def test_reset_obs_sync__clears_checkpoint_and_writes(state):
     state.last_obs_check = datetime.now(timezone.utc)
     state.sync_resume_id = 1234
+    state.sync_started_at = SYNC_START
 
     with patch.object(state, 'write') as mock_write:
         state.reset_obs_sync()
 
     assert state.last_obs_check is None
     assert state.sync_resume_id is None
+    assert state.sync_started_at is None
     mock_write.assert_called_once()
 
 

@@ -369,6 +369,10 @@ class MainWindow(QMainWindow):
             return
 
         self.observation_controller.cancel_precache()
+        # setup() saves its own copy of the app state, but the GUI keeps using (and saving) the
+        # live one, so it must be updated too. If the reset fails, setup runs again on next startup.
+        self.app.state.setup_complete = False
+        self.app.state.reset_obs_sync()
         dialog = ResetDbDialog(self)
         dialog.show()
 
@@ -376,9 +380,8 @@ class MainWindow(QMainWindow):
             if isValid(dialog):
                 dialog.on_result(result)
             if isValid(self):
-                # setup() saves its own copy of the app state, but the GUI keeps using (and
-                # saving) the live one, so the sync checkpoint must be cleared there too
-                self.app.state.reset_obs_sync()
+                self.app.state.setup_complete = True
+                self.app.state.write()
                 self.observation_controller.refresh()
 
         def on_error(exc: Exception):
