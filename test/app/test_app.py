@@ -10,7 +10,7 @@ import pytest
 import shiboken6
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent, QWindow
-from PySide6.QtWidgets import QDialog, QLineEdit, QMessageBox, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QMessageBox, QWidget
 from sqlalchemy.exc import OperationalError
 
 from naturtag.app.app import MainWindow, install_excepthook, main, wait_for_expose
@@ -371,6 +371,25 @@ def test_show_settings__already_open(window, mock_app):
     assert username_input.text() == 'unsaved_user'
     assert mock_app.settings.username == 'unsaved_user'
     settings_menu.hide()
+
+
+def test_show_settings__no_parentless_widgets(window, qtbot):
+    """Rebuilding the settings menu doesn't leave any other widgets without a parent"""
+
+    def parentless_widgets() -> set[QWidget]:
+        # Top-level widgets also include popups (like combo box lists) that have a parent
+        return {w for w in QApplication.topLevelWidgets() if w.parentWidget() is None}
+
+    window.show_settings()
+    window.settings_menu.hide()
+    old_menu = window.settings_menu
+    before = parentless_widgets()
+
+    window.show_settings()
+    window.settings_menu.hide()
+    qtbot.waitUntil(lambda: not shiboken6.isValid(old_menu), timeout=1000)
+
+    assert parentless_widgets() - before == {window.settings_menu}
 
 
 @pytest.fixture

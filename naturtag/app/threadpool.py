@@ -647,6 +647,8 @@ class ProgressBar(QProgressBar):
 
     def remove(self, amount: int):
         """Decrease maximum by ``amount`` to account for cancelled tasks."""
+        if not isValid(self):
+            return
         new_max = max(self.maximum() - amount, self.value())
         self.setMaximum(new_max)
         if self.value() == new_max:

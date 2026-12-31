@@ -416,7 +416,10 @@ class MainWindow(QMainWindow):
         self.settings_menu.all_ranks.on_click.connect(self.taxon_controller.search.reset_ranks)
         self.settings_menu.dark_mode.on_click.connect(set_theme)
         self.settings_menu.show_logs.on_click.connect(self.toggle_log_tab)
-        self.settings_menu.precache_thumbnails.on_click.connect(self._on_precache_thumbnails_toggle)
+        # TODO: enable along with the precache_thumbnails setting in SettingsMenu
+        # self.settings_menu.precache_thumbnails.on_click.connect(
+        #     self._on_precache_thumbnails_toggle
+        # )
 
     def show_settings(self):
         """Show the settings menu. If it's not already open, first reload settings from disk and

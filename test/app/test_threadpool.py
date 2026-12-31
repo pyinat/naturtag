@@ -9,8 +9,9 @@ from unittest.mock import MagicMock
 
 import pytest
 from pytestqt.qtbot import QtBot
+from shiboken6 import delete as shiboken_delete
 
-from naturtag.app.threadpool import PaginatedWorker, ThreadPool, Worker
+from naturtag.app.threadpool import PaginatedWorker, ProgressBar, ThreadPool, Worker
 from naturtag.constants import PoolName, Priority
 
 
@@ -246,6 +247,13 @@ def test_progress_bar_remove__triggers_schedule_reset(progress_bar):
     progress_bar.advance(5)
     progress_bar.remove(5)
     assert progress_bar.reset_timer.isActive()
+
+
+def test_progress_bar_remove__deleted(qapp):
+    """Removing progress from a progress bar that was already deleted is ignored"""
+    progress_bar = ProgressBar()
+    shiboken_delete(progress_bar)
+    progress_bar.remove(3)
 
 
 def test_progress_bar_reset(progress_bar):

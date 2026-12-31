@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import delete as shiboken_delete
 
 logger = getLogger(__name__)
 
@@ -34,11 +35,15 @@ def clear_layout(layout: QLayout):
     """Remove and delete all widgets and child layouts from a layout, recursively"""
     for i in reversed(range(layout.count())):
         item = layout.takeAt(i)
-        if widget := item.widget():
-            widget.deleteLater()
-        elif child_layout := item.layout():
+        if child_layout := item.layout():
             clear_layout(child_layout)
             child_layout.deleteLater()
+            continue
+        if widget := item.widget():
+            widget.deleteLater()
+        # The caller owns a taken item, but PySide leaves it owned by C++, so nothing else would
+        # delete it. This doesn't delete the item's widget.
+        shiboken_delete(item)
 
 
 class GroupBoxLayout(QVBoxLayout):

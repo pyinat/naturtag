@@ -138,12 +138,13 @@ class SettingsMenu(BaseController):
 
         # User data settings
         user_data = self.add_group('User Data', self.settings_layout)
-        self.precache_thumbnails = ToggleSetting(
-            self.app.settings,
-            icon_str='fa6s.images',
-            setting_attr='precache_thumbnails',
-        )
-        # TODO: enable after more testing
+        # TODO: enable after more testing (and the on_click connection in MainWindow). It's not
+        #   created until then, since a setting that isn't in a layout has no parent widget.
+        # self.precache_thumbnails = ToggleSetting(
+        #     self.app.settings,
+        #     icon_str='fa6s.images',
+        #     setting_attr='precache_thumbnails',
+        # )
         # user_data.addLayout(self.precache_thumbnails)
         use_last_dir = ToggleSetting(
             self.app.settings,
