@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING, Optional, Sequence
 
 from pyinaturalist import ClientSession, Photo
 from pyinaturalist.converters import format_file_size
-from pyrate_limiter import MemoryListBucket
 from requests_cache import SQLiteDict
+from requests_ratelimiter import InMemoryBucket
 
 from naturtag.constants import IMAGE_CACHE, PathOrStr
 
@@ -15,6 +15,11 @@ if TYPE_CHECKING:
 
 logger = getLogger(__name__)
 
+# Rate limits for images requested for display.
+# Note: per-minute limits must not exceed per_second * 60; the rate limiter raises an error if a
+# longer interval allows a higher average rate than a shorter one.
+IMAGE_PER_SECOND = 5
+IMAGE_PER_MINUTE = 300
 # Rate limits for background precaching, separate from (and in addition to) on-demand image requests
 PRECACHE_PER_SECOND = 1
 PRECACHE_PER_MINUTE = 60
@@ -24,13 +29,13 @@ class ImageFetcher:
     """Fetches and caches remote images (mainly taxon and observation thumbnails)"""
 
     def __init__(self, cache_path: Path = IMAGE_CACHE):
-        self.session = ClientSession(per_second=5, per_minute=400)
+        self.session = ClientSession(per_second=IMAGE_PER_SECOND, per_minute=IMAGE_PER_MINUTE)
         # Background precaching uses its own in-memory rate limit, so it doesn't delay images
         # requested for display
         self.precache_session = ClientSession(
             per_second=PRECACHE_PER_SECOND,
             per_minute=PRECACHE_PER_MINUTE,
-            bucket_class=MemoryListBucket,
+            bucket_class=InMemoryBucket,
         )
         # Use manual image cache instead of HTTP cache
         self.session.settings.disabled = True

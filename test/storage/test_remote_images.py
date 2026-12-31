@@ -1,11 +1,13 @@
 """Tests for naturtag/storage/remote_images.py"""
 
+from functools import partial
 from io import BytesIO
 from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
 from PIL import Image
-from pyinaturalist import Photo
+from pyinaturalist import ClientSession, Photo
+from requests_mock import Mocker
 
 from naturtag.storage.remote_images import ImageFetcher, _cache_key
 from test.conftest import _make_rotated_jpeg
@@ -72,6 +74,30 @@ def test_get_image__uses_display_session(tmp_path):
 
     assert fetcher.get_image(Photo(url=THUMB_URL)) == b'data'
     fetcher.precache_session.get.assert_not_called()
+
+
+@pytest.mark.parametrize('method', ['get_image', 'precache_image'])
+def test_download__real_sessions(tmp_path, requests_mock: Mocker, method):
+    """Images can be downloaded and cached using real sessions, including their rate limits"""
+    # Keep session cache and rate limit files out of the user data dir
+    session_class = partial(
+        ClientSession,
+        cache_file=tmp_path / 'api_requests.db',
+        ratelimit_path=tmp_path / 'api_ratelimit.db',
+    )
+    with patch('naturtag.storage.remote_images.ClientSession', session_class):
+        fetcher = ImageFetcher(cache_path=tmp_path / 'images.db')
+    requests_mock.get(THUMB_URL, content=b'data')
+    photo = Photo(url=THUMB_URL)
+
+    # precache_image suppresses errors, so check the cache directly
+    if method == 'get_image':
+        fetcher.get_image(photo)
+    else:
+        fetcher.precache_image([THUMB_URL])
+
+    assert fetcher.image_cache[_cache_key(photo, THUMB_URL)] == b'data'
+    assert requests_mock.call_count == 1
 
 
 def test_get_qimage__local_path__exif_orientation(fetcher, tmp_path, qapp):

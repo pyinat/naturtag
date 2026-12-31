@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 env:
-  LATEST_PY_VERSION: '3.14'
+  LATEST_PY_VERSION: '3.15'
   COV_FORMATS: 'term xml'
   PYTEST_VERBOSE: 'true'
 
@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ['3.14', '3.13']
+        python-version: ['3.15', '3.14']
       fail-fast: false
 
     steps:

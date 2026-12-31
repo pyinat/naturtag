@@ -2,6 +2,9 @@
 
 ## 0.10.0 (Unreleased)
 
+* Add support for python 3.15, and drop support for python 3.13
+* Update to PySide6 6.12.1 (Qt 6.12 LTS)
+* Update to pyinaturalist 1.0 (pre-release)
 * Bundle `nt` CLI with all platform packages, and add it to PATH for Linux (deb, rpm, pacman) and Windows packages
 * The `naturtag` command now launches the GUI when run without a CLI subcommand (use `nt` for CLI only)
 * Add support for RAW image formats: tagging, viewing, and preview thumbnails

@@ -161,7 +161,7 @@ class DerivedMetadata(BaseMetadata):
             obs = self.to_observation()
             try:
                 taxon_name = obs.taxon.full_name if obs.taxon else 'unknown taxon'
-            except (AttributeError, TypeError):
+            except AttributeError, TypeError:
                 logger.warning(
                     f'Malformed common name in Image {self.image_path}, Taxon {obs.taxon.id}: '
                     f'"{obs.taxon.preferred_common_name}"'

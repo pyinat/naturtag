@@ -85,7 +85,7 @@ click **More info > Run anyway**. This is required because the app is not signed
 
 ## Python package
 You can also use naturtag as a {ref}`plain python library <library>`, if you prefer:
-* First, [install python 3.13](https://www.python.org/downloads/) if you don't have it yet.
+* First, [install python 3.14 or newer](https://www.python.org/downloads/) if you don't have it yet.
 * It's recommended to install into a [virtual environment](https://docs.python.org/3/library/venv.html).
 * Install with `pip`:
     ```
