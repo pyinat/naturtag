@@ -24,8 +24,10 @@ from naturtag.controllers.image_gallery import (
     PathRole,
     PendingRole,
     PulseRole,
+    RawPathRole,
     load_thumbnail_meta,
 )
+from naturtag.utils import ImagePair
 
 ALL_KEYS = frozenset({'taxon', 'observation', 'geo', 'tags', 'sidecar'})
 
@@ -726,3 +728,124 @@ def test_paint_and_tooltips__no_file_io(qtbot, gallery, mock_app, image_files):
     assert summary_tooltip == 'Summary'
     assert pending_tooltip == PENDING_TOOLTIP
     assert error_tooltip == 'Error loading image: broken image'
+
+
+# --- RAW+JPG pairs ---
+
+
+@pytest.fixture
+def raw_pair(tmp_path) -> tuple[Path, Path]:
+    """A JPG and RAW file sharing a basename"""
+    jpg, raw = tmp_path / 'pair.jpg', tmp_path / 'pair.ORF'
+    jpg.write_bytes(b'\xff\xd8\xff\xe0')
+    raw.write_bytes(b'raw')
+    return jpg, raw
+
+
+def test_raw_pair__shown_as_one_row(gallery, mock_app, raw_pair, image_files):
+    """A RAW+JPG pair is loaded as a single row for the JPG, which is also found by its RAW path"""
+    jpg, raw = raw_pair
+    futures = _load(gallery, mock_app, [raw, jpg, image_files[0]])
+
+    assert len(futures) == 2
+    assert gallery.paths == [jpg, image_files[0]]
+    assert gallery.get_raw_path(jpg) == raw
+    assert gallery.get_raw_path(image_files[0]) is None
+    assert gallery.model.row_of(raw) == gallery.model.row_of(jpg)
+    assert _index(gallery, jpg).data(RawPathRole) == raw
+
+
+@pytest.mark.parametrize('first_loaded', ['jpg', 'raw'])
+def test_raw_pair__paired_with_earlier_image(gallery, mock_app, raw_pair, first_loaded):
+    """Loading the other half of a pair later pairs it with the image that's already loaded. If the
+    JPG was loaded first, its row is kept as-is, without reloading it.
+    """
+    jpg, raw = raw_pair
+    first, second = (jpg, raw) if first_loaded == 'jpg' else (raw, jpg)
+    _load_all(gallery, mock_app, [first])
+    first_key = gallery.model.item(first).key
+
+    futures = _load(gallery, mock_app, [second])
+
+    assert gallery.paths == [jpg]
+    assert gallery.get_raw_path(jpg) == raw
+    if first_loaded == 'jpg':
+        assert futures == []
+        assert gallery.model.item(jpg).key == first_key
+        assert gallery.get_metadata(jpg) is not None
+    else:
+        assert len(futures) == 1
+        assert futures[0].kwargs['path'] == jpg
+
+
+def test_raw_pair__already_loaded(gallery, mock_app, raw_pair):
+    jpg, raw = raw_pair
+    _load_all(gallery, mock_app, [jpg, raw])
+    assert _load(gallery, mock_app, [raw]) == []
+    assert _load(gallery, mock_app, [jpg, raw]) == []
+    assert gallery.paths == [jpg]
+
+
+@pytest.mark.parametrize('remove_raw', [False, True], ids=['by_jpg', 'by_raw'])
+def test_raw_pair__remove(gallery, mock_app, raw_pair, remove_raw):
+    """Removing a paired row by either path removes both files"""
+    jpg, raw = raw_pair
+    _load_all(gallery, mock_app, [jpg, raw])
+
+    gallery.remove_image(raw if remove_raw else jpg)
+
+    assert gallery.paths == []
+    assert not gallery.model.contains(jpg)
+    assert not gallery.model.contains(raw)
+
+
+def test_raw_pair__sorted(gallery, mock_app, tmp_path):
+    """Pairs and standalone images are shown in path order"""
+    paths = [tmp_path / name for name in ['b.jpg', 'a.ORF', 'c.ORF', 'a.jpg']]
+    for path in paths:
+        path.write_bytes(b'\xff\xd8\xff\xe0')
+    _load_all(gallery, mock_app, paths)
+    assert gallery.paths == [tmp_path / 'a.jpg', tmp_path / 'b.jpg', tmp_path / 'c.ORF']
+
+
+def test_model__add_pairs_replaces_standalone_raw(raw_pair, image_files):
+    model = ImageGalleryModel()
+    jpg, raw = raw_pair
+    model.add_paths([image_files[0], raw])
+
+    operations = model.add_pairs([ImagePair(jpg, raw)])
+
+    assert model.paths == [image_files[0], jpg]
+    assert list(operations) == [jpg]
+    assert model.row_of(raw) == 1
+
+
+@pytest.mark.parametrize('paired', [False, True])
+def test_context_menu__remove_tooltip(gallery, paired):
+    menu = gallery.view.context_menu
+    raw = Path('/tmp/image.ORF') if paired else None
+    menu.refresh_actions(Path('/tmp/image.jpg'), _metadata(), raw)
+    action = next(a for a in menu.actions() if a.text() == 'Remove image')
+    expected = (
+        'Remove this image and paired RAW file (image.ORF) from the selection'
+        if paired
+        else 'Remove this image from the selection'
+    )
+    assert action.statusTip() == expected
+
+
+def test_raw_pair__tooltip(qtbot, gallery, mock_app, raw_pair, image_files):
+    jpg, raw = raw_pair
+    _load_all(gallery, mock_app, [jpg, raw, image_files[0]])
+    delegate = gallery.view.delegate
+    paired, unpaired = _index(gallery, jpg), _index(gallery, image_files[0])
+    paired_rect = gallery.view.visualRect(paired)
+    unpaired_rect = gallery.view.visualRect(unpaired)
+
+    assert not gallery.view.grab().isNull()
+    assert _tooltip(gallery, paired, delegate.pair_icon_rect(paired_rect).center()) == (
+        'Paired with pair.ORF'
+    )
+    assert _tooltip(gallery, unpaired, delegate.pair_icon_rect(unpaired_rect).center()) == (
+        'summary'
+    )

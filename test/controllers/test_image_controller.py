@@ -13,7 +13,7 @@ from naturtag.controllers.image_controller import ImageController, refresh_metad
 from naturtag.controllers.image_gallery import MetadataState, PendingRole
 from naturtag.metadata import DerivedMetadata
 from naturtag.widgets import ObservationList, TaxonList
-from test.conftest import _make_obs, _make_taxon
+from test.conftest import SAMPLE_DATA_DIR, _make_obs, _make_taxon
 
 
 @pytest.fixture
@@ -86,7 +86,7 @@ def test_run__schedules_tagging(controller, mock_app, image_path, taxon_id, obs_
     _add_image(controller, mock_app, image_path)
     controller.selected_taxon_id = taxon_id
     controller.selected_observation_id = obs_id
-    tagged = MagicMock(has_taxon=True, has_observation=bool(obs_id))
+    tagged = MagicMock(image_path=image_path, has_taxon=True, has_observation=bool(obs_id))
 
     with (
         patch(
@@ -614,3 +614,67 @@ def test_select_by_id__failed(
     else:
         on_message.assert_called_once_with(message.format(name))
     assert not controller.has_selection
+
+
+@pytest.fixture
+def raw_pair(tmp_path) -> tuple[Path, Path]:
+    """A JPG and RAW file sharing a basename"""
+    jpg, raw = tmp_path / 'pair.jpg', tmp_path / 'pair.ORF'
+    Image.new('RGB', (64, 64)).save(jpg)
+    raw.write_bytes((SAMPLE_DATA_DIR / 'raw_without_sidecar.ORF').read_bytes())
+    return jpg, raw
+
+
+def test_run__raw_pair(controller: ImageController, mock_app: QApplication, raw_pair) -> None:
+    """Both files in a RAW+JPG pair are tagged in one task, and the JPG's row is updated"""
+    jpg, raw = raw_pair
+    taxon = _make_taxon(id=101)
+    mock_app.client.from_id.return_value = Observation(taxon=taxon)
+    _add_image(controller, mock_app, raw)
+    _add_image(controller, mock_app, jpg)
+    controller.select_taxon(taxon)
+
+    controller.run()
+    (task,) = mock_app._futures
+    assert task.kwargs == {'image_path': jpg, 'raw_path': raw}
+    assert _run_tasks(mock_app) == 1
+
+    assert DerivedMetadata(jpg).taxon_id == taxon.id
+    assert DerivedMetadata(raw).taxon_id == taxon.id
+    assert controller.gallery.get_metadata(jpg).taxon_id == taxon.id
+
+
+def test_run__raw_pair_failure(controller: ImageController, mock_app: QApplication, raw_pair):
+    """If one file in a pair fails to write, a message is shown, and the other is still updated"""
+    jpg, raw = raw_pair
+    _add_image(controller, mock_app, raw)
+    _add_image(controller, mock_app, jpg)
+    controller.select_taxon(_make_taxon())
+    on_message = MagicMock()
+    controller.on_message.connect(on_message)
+
+    def tag_images(paths, *args, failed_paths, **kwargs):
+        failed_paths.append(raw)
+        return [MagicMock(image_path=jpg)]
+
+    with (
+        patch('naturtag.controllers.image_controller.tag_images', side_effect=tag_images),
+        patch.object(MetadataState, 'from_metadata', return_value=_state('Tagged')),
+    ):
+        controller.run()
+        _run_tasks(mock_app)
+
+    on_message.assert_any_call('Failed to tag: pair.ORF')
+    assert controller.gallery.model.item(jpg).state.summary == 'Tagged'
+
+
+def test_refresh__raw_pair(controller: ImageController, mock_app: QApplication, raw_pair):
+    jpg, raw = raw_pair
+    _add_image(controller, mock_app, raw)
+    _add_image(controller, mock_app, jpg)
+
+    controller.refresh()
+
+    (task,) = mock_app._futures
+    assert task.kwargs['metadata'] is controller.gallery.get_metadata(jpg)
+    assert task.kwargs['raw_path'] == raw

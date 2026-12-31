@@ -124,19 +124,33 @@ class ImageController(BaseController):
         # Images are tagged in separate tasks, but the observation and taxon are only looked up once
         lookup = SourceLookup(self.app.client)
 
-        def tag_image(image_path: Path) -> Optional[MetadataState]:
+        def tag_image(image_path: Path, raw_path: Optional[Path]) -> Optional[MetadataState]:
+            # Tag a paired RAW file in the same task, since it shares a sidecar with the image
+            paths = [p for p in (image_path, raw_path) if p is not None]
+            failed_paths: list[Path] = []
             results = tag_images(
-                [image_path],
+                paths,
                 obs_id,
                 taxon_id,
                 client=lookup,
                 settings=self.app.settings,
+                failed_paths=failed_paths,
             )
-            return MetadataState.from_metadata(results[0]) if results else None
+            if failed_paths:
+                self.info(f'Failed to tag: {", ".join(p.name for p in failed_paths)}')
+            result = next((m for m in results if m.image_path == image_path), None)
+            return MetadataState.from_metadata(result) if result else None
+
+        def tag_kwargs(operation: MetadataOperation) -> dict[str, Any]:
+            # Get the paired RAW file when the write starts, in case it was paired while queued
+            return {
+                'image_path': operation.path,
+                'raw_path': self.gallery.get_raw_path(operation.path),
+            }
 
         for image_path in image_paths:
             if operation := self.gallery.begin_operation(image_path, 'tag'):
-                self._writes.add(operation, tag_image, lambda op: {'image_path': op.path})
+                self._writes.add(operation, tag_image, tag_kwargs)
         self.info(f'Tagging {len(image_paths)} images with metadata for {selected_id}')
 
     def refresh(self):
@@ -166,7 +180,12 @@ class ImageController(BaseController):
         """
         if (metadata := self.gallery.get_metadata(operation.path)) is None:
             return None
-        return {'metadata': metadata, 'client': lookup, 'settings': self.app.settings}
+        return {
+            'metadata': metadata,
+            'client': lookup,
+            'settings': self.app.settings,
+            'raw_path': self.gallery.get_raw_path(operation.path),
+        }
 
     @property
     def pending_writes(self) -> int:
@@ -304,12 +323,15 @@ class ImageController(BaseController):
 
 
 def refresh_metadata(
-    metadata: DerivedMetadata, client: ObservationSource, settings: 'Settings'
+    metadata: DerivedMetadata,
+    client: ObservationSource,
+    settings: 'Settings',
+    raw_path: Optional[Path] = None,
 ) -> Optional[MetadataState]:
-    """Refresh tags for an image (thread-safe). The displayed metadata isn't modified; a private
-    copy is refreshed and returned.
+    """Refresh tags for an image and its paired RAW file, if any (thread-safe). The displayed
+    metadata isn't modified; a private copy is refreshed and returned.
     """
-    refreshed = refresh_metadata_tags(copy.deepcopy(metadata), client, settings)
+    refreshed = refresh_metadata_tags(copy.deepcopy(metadata), client, settings, raw_path=raw_path)
     return MetadataState.from_metadata(refreshed) if refreshed else None
 
 
