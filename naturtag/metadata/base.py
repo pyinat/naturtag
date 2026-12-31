@@ -155,7 +155,11 @@ class BaseMetadata:
         write_xmp: bool = True,
         write_sidecar: bool = True,
     ):
-        """Write current metadata to image and sidecar"""
+        """Write current metadata to image and sidecar
+
+        Raises:
+            RuntimeError: If exiv2 can't open or write to a file (e.g., corrupted metadata)
+        """
         fixed_xmp = self._fix_xmp()
         # pyexiv2 deletes tags with a value of None
         xmp_changes = {**dict.fromkeys(self.deleted_xmp - fixed_xmp.keys()), **fixed_xmp}
@@ -165,9 +169,7 @@ class BaseMetadata:
         # Write to metadata_path (sidecar for RAW, image file for JPEG/PNG)
         if any([write_exif, write_iptc, write_xmp]):
             logger.info(f'Writing metadata to {self.metadata_path}')
-            img = self._read_exiv2_image(self.metadata_path)
-            if img is None:
-                return
+            img = Image(str(self.metadata_path))
             try:
                 if write_exif:
                     img.modify_exif(self.simple_exif)
@@ -186,9 +188,7 @@ class BaseMetadata:
     def _write_sidecar(self, xmp_changes: dict):
         logger.info(f'Writing metadata to {self.sidecar_path}')
         _create_sidecar_stub(self.sidecar_path)
-        sidecar_img = self._read_exiv2_image(self.sidecar_path)
-        if sidecar_img is None:
-            return
+        sidecar_img = Image(str(self.sidecar_path))
         try:
             sidecar_img.modify_xmp(xmp_changes)
             _fix_xmp_bag_types(sidecar_img)
