@@ -176,7 +176,7 @@ class Settings:
         path = Path(path)
         if path in self.recent_image_dirs:
             self.recent_image_dirs.remove(path)
-        self.recent_image_dirs = [path] + self.recent_image_dirs[:MAX_DIR_HISTORY]
+        self.recent_image_dirs = [path] + self.recent_image_dirs[: MAX_DIR_HISTORY - 1]
 
     def remove_favorite_dir(self, image_dir: Path):
         if image_dir in self.favorite_image_dirs:

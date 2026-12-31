@@ -26,6 +26,13 @@
 * Fix missing updates to observations that were modified during a sync
 * Fix missing taxonomy and observations after a failed database reset
 * Fix broken thumbnails when tagging images that are still loading
+* Fix refreshing observations without a username, which started downloading observations from all users
+* Fix an error when looking up a taxon or observation ID that doesn't exist, and show a message for failed lookups
+* Fix observation download starting after closing the welcome dialog, and show a message in the dialog if a download fails
+* Fix missing older observations after changing to a different username
+* Fix errors saving taxa and observations while the database is being reset
+* Fix downloading photos for previously selected taxa and observations when quickly browsing through them
+* Fix Darwin Core metadata from a previous observation or taxon remaining after re-tagging an image
 * Support EXIF rotation
 * Improve GUI responsiveness during searches, syncs, and other operations
 * Improve image loading speed and memory usage

@@ -30,6 +30,7 @@ from naturtag.utils import quote
 
 NULL_COORDS = (0, 0)
 DWC_NAMESPACES = ['dcterms', 'dwc']
+DWC_XMP_PREFIXES = tuple(f'Xmp.{namespace}.' for namespace in DWC_NAMESPACES)
 logger = getLogger().getChild(__name__)
 
 
@@ -225,6 +226,9 @@ class DerivedMetadata(BaseMetadata):
         hierarchical: bool = False,
     ) -> 'DerivedMetadata':
         """Update metadata from an iNaturalist Observation"""
+        # Remove DwC tags from any previous observation or taxon, so they aren't mixed with new ones
+        self.delete_xmp(k for k in self.xmp if k.startswith(DWC_XMP_PREFIXES))
+
         # Get all specified keyword categories
         keywords = _get_taxonomy_keywords(observation.taxon)
         if hierarchical:

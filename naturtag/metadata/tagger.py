@@ -137,19 +137,20 @@ def _tag_images_iter(
     if not observation:
         return
 
-    inat_metadata = DerivedMetadata().from_observation(
-        observation,
-        common_names=settings.common_names,
-        hierarchical=settings.hierarchical,
-    )
+    def _from_observation(metadata: DerivedMetadata) -> DerivedMetadata:
+        return metadata.from_observation(
+            observation,
+            common_names=settings.common_names,
+            hierarchical=settings.hierarchical,
+        )
+
     if not image_paths:
-        yield inat_metadata
+        yield _from_observation(DerivedMetadata())
         return
 
-    def _tag_image(
-        image_path,
-    ):
-        img_metadata = DerivedMetadata(image_path).merge(inat_metadata)
+    def _tag_image(image_path):
+        # Update existing metadata in place, so any stale DwC tags from previous tagging are removed
+        img_metadata = _from_observation(DerivedMetadata(image_path))
         img_metadata.write(
             write_exif=settings.exif,
             write_iptc=settings.iptc,
