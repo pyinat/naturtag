@@ -265,7 +265,12 @@ class InfoCardModel(QAbstractListModel):
             logger.debug(f'Failed to load thumbnail {url}: {exc}')
 
         fetch_image_async(
-            on_image, priority=Priority.NORMAL, group=self.group, on_error=on_error, url=url
+            on_image,
+            priority=Priority.NORMAL,
+            group=self.group,
+            on_error=on_error,
+            is_current=lambda: self._thumbnail_requests.is_current(request_id),
+            url=url,
         )
 
     def _cancel_thumbnails(self):

@@ -151,7 +151,7 @@ class ObservationInfoSection(StylableWidget):
 
     @property
     def thumbnail_group(self) -> str:
-        """Thread pool group for additional thumbnails"""
+        """Thread pool group for the main photo and additional thumbnails"""
         return task_group(self, 'images')
 
     def load(self, obs: Observation):
@@ -174,16 +174,18 @@ class ObservationInfoSection(StylableWidget):
         self.group_box.setTitle(obs.taxon.full_name if obs.taxon else 'unknown taxon')
         self.image.hover_event = True
         self.image.observation = obs
+        # Drop any queued requests for previous images
+        get_app().threadpool.cancel(self.thumbnail_group)
         set_pixmap_async(
             self.image,
             photo=obs.default_photo,
             size='medium',
             priority=Priority.HIGH,
+            group=self.thumbnail_group,
         )
         self._update_buttons()
 
-        # Load additional thumbnails, and drop any queued requests for previous ones
-        get_app().threadpool.cancel(self.thumbnail_group)
+        # Load additional thumbnails
         self.thumbnails.clear()
         for i, photo in enumerate(obs.photos[1:11] if obs.photos else []):
             thumb = ObservationPhoto(observation=obs, idx=i + 1, rounded=True)

@@ -1,9 +1,9 @@
 """Tests for TaxonController and TaxonTabs."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
-from pyinaturalist import TaxonCount
+from pyinaturalist import Photo, TaxonCount
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QImage, QResizeEvent
 
@@ -435,3 +435,48 @@ def test_display_taxon__supersedes_lookup(controller, mock_app):
     lookup_a.on_result.emit(_make_taxon(id=1))
 
     assert controller.selected_taxon.id == 3
+
+
+@pytest.mark.parametrize('superseded', [False, True])
+@pytest.mark.parametrize(
+    'signal, value, message',
+    [
+        ('on_result', None, 'Taxon 1 not found'),
+        ('on_error', OSError('offline'), 'Failed to load Taxon 1'),
+    ],
+    ids=['not_found', 'error'],
+)
+def test_display_taxon_by_id__failed(controller, mock_app, signal, value, message, superseded):
+    """Show a message if a record doesn't exist or can't be loaded, unless the lookup was superseded"""
+    mock_app._futures.clear()
+    controller.display_taxon_by_id(1)
+    lookup = mock_app._futures[-1]
+    if superseded:
+        controller.display_taxon_by_id(2)
+    on_message = MagicMock()
+    controller.on_message.connect(on_message)
+
+    getattr(lookup, signal).emit(value)
+
+    if superseded:
+        on_message.assert_not_called()
+    else:
+        on_message.assert_called_once_with(message)
+    assert controller.selected_taxon is None
+
+
+def test_taxon_info_load__image_group(controller, mock_app):
+    """The main photo and thumbnails are in the same group, and queued requests for the previous
+    taxon's images are cancelled before requesting new ones
+    """
+    photos = [Photo(id=i, url=f'https://example.com/photos/{i}/square.jpg') for i in range(3)]
+    info = controller.taxon_info
+    calls = MagicMock()
+    mock_app.threadpool.cancel = calls.cancel
+    with patch('naturtag.controllers.taxon_view.set_pixmap_async', calls.set_pixmap):
+        info.load(_make_taxon(id=1, default_photo=photos[0], taxon_photos=photos))
+
+    assert calls.mock_calls[0] == call.cancel(info.thumbnail_group)
+    assert calls.cancel.call_count == 1
+    groups = [c.kwargs['group'] for c in calls.set_pixmap.call_args_list]
+    assert groups == [info.thumbnail_group] * 3

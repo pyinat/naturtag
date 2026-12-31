@@ -424,6 +424,24 @@ def test_set_pixmap_async__download(pixmap_label, mock_app, is_local):
     assert pixmap_label._pixmap.size() == QSize(20, 10)
 
 
+@pytest.mark.real_pixmap
+@pytest.mark.parametrize('is_local', [True, False])
+def test_set_pixmap_async__superseded_download(pixmap_label, mock_app, is_local):
+    """If a request is superseded while checking for a local image, nothing is downloaded. A local
+    image is still added to the cache.
+    """
+    mock_app._futures.clear()
+    set_pixmap_async(pixmap_label, url='https://example.com/1.jpg')
+    set_pixmap_async(pixmap_label, url='https://example.com/2.jpg')
+    superseded, _ = mock_app._futures
+
+    superseded.on_result.emit(_qimage(20, 10) if is_local else None)
+
+    assert len(mock_app._futures) == 2
+    assert pixmap_label._pixmap.isNull()
+    assert bool(get_cached_pixmap(url='https://example.com/1.jpg')) is is_local
+
+
 # --- Painting ---
 
 

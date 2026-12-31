@@ -170,6 +170,17 @@ def test_get_local_qimage__cached(tmp_path, qapp, request_kwargs):
     fetcher.session.get.assert_called_once()
 
 
+def test_get_local_qimage__single_read(tmp_path, qapp):
+    """A cached image is only read from the cache once"""
+    fetcher = _fetcher(tmp_path)
+    fetcher.image_cache = MagicMock()
+    fetcher.image_cache.__getitem__.return_value = _jpeg_bytes((50, 50))
+
+    assert fetcher.get_local_qimage(url=MEDIUM_URL).width() == 50
+    fetcher.image_cache.__getitem__.assert_called_once()
+    fetcher.image_cache.__contains__.assert_not_called()
+
+
 def test_get_local_qimage__path(fetcher, tmp_path, qapp):
     path = _make_rotated_jpeg(tmp_path / 'image.jpg')
     assert fetcher.get_local_qimage(path=path).width() == 100

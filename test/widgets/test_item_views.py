@@ -201,7 +201,10 @@ def test_thumbnail__stale_after_set_items(mock_app, mock_fetch):
     model.set_items([Item(1)])
     _decoration(model)
     stale_on_image = mock_fetch.call_args.args[0]
+    is_current = mock_fetch.call_args.kwargs['is_current']
+    assert is_current()
     model.set_items([Item(1)])
+    assert not is_current()
     mock_app.threadpool.cancel.assert_called_with(model.group)
     on_data_changed = MagicMock()
     model.dataChanged.connect(on_data_changed)

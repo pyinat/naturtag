@@ -62,6 +62,7 @@ from naturtag.controllers import BaseController
 from naturtag.metadata import DerivedMetadata
 from naturtag.utils import generate_thumbnail, get_valid_image_paths
 from naturtag.utils.tasks import RequestTracker, task_group
+from naturtag.utils.thumbnails import read_stable
 from naturtag.widgets import ImageWindow, VerticalLayout
 from naturtag.widgets.images import fill_rounded, rounded_pixmap
 from naturtag.widgets.item_views import ROOT_INDEX
@@ -154,7 +155,7 @@ def load_thumbnail_meta(
     """
     error = None
     try:
-        image: Optional[QImage] = generate_thumbnail(path, size)
+        image: Optional[QImage] = read_stable(path, lambda: generate_thumbnail(path, size))[1]
     except Exception as e:
         logger.warning(f'Error generating thumbnail for {path}:', exc_info=True)
         image = None

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from naturtag.utils import read_display_locales
+from naturtag.utils.tasks import RequestTracker
 from naturtag.widgets.layouts import GroupBoxLayout
 
 logger = getLogger(__name__)
@@ -82,7 +83,8 @@ class WelcomeDialog(QDialog):
     * Input: user enters their iNaturalist username and optionally locale
     * Download: download observations in background and show progress bar
 
-    Closing during step 1 cancels everything. Closing during step 2 just
+    Closing during step 1 (including while getting the observation count) cancels everything.
+    Closing during step 2 just
     dismisses the dialog; the download continues in the background.
     """
 
@@ -91,6 +93,7 @@ class WelcomeDialog(QDialog):
         self.app = app
         self.observation_controller = observation_controller
         self._step = _STEP_INPUT
+        self._count_requests = RequestTracker(self)
 
         self.setWindowTitle('iNaturalist Setup')
         self.setMinimumWidth(420)
@@ -250,10 +253,11 @@ class WelcomeDialog(QDialog):
         self._start_count(username)
 
         # Fetch total count from API in a background thread
+        request_id = self._count_requests.new()
         self.app.threadpool.schedule(
             lambda: self.app.client.observations.count(username),
-            on_result=self._on_count_received,
-            on_error=self._on_count_error,
+            on_result=self._count_requests.bind(self._on_count_received, request_id),
+            on_error=self._count_requests.bind(self._on_count_error, request_id),
         )
 
     def _on_cancel(self):
@@ -323,6 +327,8 @@ class WelcomeDialog(QDialog):
         self.username_input.selectAll()
 
     def done(self, result: int):
+        """Close the dialog. If the observation count is still loading, its result is ignored."""
+        self._count_requests.new()
         try:
             self.observation_controller.on_sync_progress.disconnect(self._on_sync_progress)
             self.observation_controller.on_sync_finished.disconnect(self._on_sync_finished)
@@ -340,9 +346,16 @@ class WelcomeDialog(QDialog):
         self.progress_bar.setValue(loaded)
         self._update_dl_label(loaded, total)
 
-    @Slot()
-    def _on_sync_finished(self):
-        """Auto-close when the download completes."""
+    @Slot(bool)
+    def _on_sync_finished(self, succeeded: bool):
+        """Auto-close when the download completes. If it failed, show a message instead."""
+        if not succeeded:
+            self.status_label.setText(
+                'Download stopped before finishing. Use Refresh to try again.'
+            )
+            self.background_note.hide()
+            self.background_button.setText('Close')
+            return
         logger.info('Download finished; closing sync dialog')
         self.status_label.setText('<b>Download complete!</b>')
         QTimer.singleShot(1000, self.accept)

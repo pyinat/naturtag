@@ -47,6 +47,7 @@ class AppState:
     last_obs_check: Optional[datetime] = field(default=None)
     sync_resume_id: Optional[int] = field(default=None)
     sync_started_at: Optional[datetime] = field(default=None)
+    sync_username: Optional[str] = field(default=None)  #: User that the sync state belongs to
     prev_version: str = field(default='N/A')
     window_size: tuple[int, int] = field(default=DEFAULT_WINDOW_SIZE)
 
@@ -99,10 +100,17 @@ class AppState:
         except ValueError:
             return None
 
-    def begin_obs_sync(self):
+    def begin_obs_sync(self, username: str):
         """Record the start time of an observation sync. If an interrupted sync is being resumed,
         its original start time is kept. If that's unknown, the sync starts over.
+
+        If the previous sync was for a different (or unknown) user, its checkpoint and resume point
+        don't apply, so all of this user's observations are downloaded.
         """
+        if username != self.sync_username:
+            self.sync_username = username
+            self.last_obs_check = None
+            self.sync_resume_id = None
         if self.sync_resume_id is None or self.sync_started_at is None:
             self.sync_resume_id = None
             self.sync_started_at = datetime.now(timezone.utc).replace(microsecond=0)

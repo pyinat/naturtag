@@ -241,6 +241,7 @@ class MainWindow(QMainWindow):
 
         dialog = WelcomeDialog(self, self.app, self.observation_controller)
         dialog.exec()
+        dialog.deleteLater()
 
     def closeEvent(self, event: Optional[QCloseEvent]):
         """Stop background workers and save settings before closing the app. Also close any other
@@ -305,6 +306,7 @@ class MainWindow(QMainWindow):
     def check_for_updates(self):
         """Check GitHub for a newer release and show the result in a dialog."""
         dialog = QMessageBox(self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.setWindowTitle('Check for Updates')
         dialog.setTextFormat(Qt.RichText)
         dialog.setText('Checking for updates...')
@@ -378,6 +380,7 @@ class MainWindow(QMainWindow):
         self.app.state.setup_complete = False
         self.app.state.reset_obs_sync()
         dialog = ResetDbDialog(self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.show()
 
         def on_result(result):
@@ -392,10 +395,14 @@ class MainWindow(QMainWindow):
             if isValid(dialog):
                 dialog.on_error(exc)
 
+        def reset():
+            # Tasks that are still running (like taxon lookups) can't save records while tables
+            # are being replaced
+            with self.app.client.db_write_lock:
+                return setup(db_path=self.app.settings.db_path, overwrite=True)
+
         self.app.threadpool.schedule(
-            setup,
-            db_path=self.app.settings.db_path,
-            overwrite=True,
+            reset,
             on_result=on_result,
             on_error=on_error,
         )

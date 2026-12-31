@@ -156,7 +156,7 @@ def test_check_version_change(state, prev, current, expected_setup_complete, exp
 def test_begin_obs_sync__new(state):
     before = datetime.now(timezone.utc).replace(microsecond=0)
     state.sync_started_at = SYNC_START
-    state.begin_obs_sync()
+    state.begin_obs_sync('user')
 
     assert before <= state.sync_started_at <= datetime.now(timezone.utc)
 
@@ -165,10 +165,11 @@ def test_begin_obs_sync__resumed(state):
     """A resumed sync keeps its original start time, including after restarting the app"""
     state.sync_started_at = SYNC_START
     state.sync_resume_id = 1234
+    state.sync_username = 'user'
     state.write()
 
     loaded = AppState.read(state.db_path)
-    loaded.begin_obs_sync()
+    loaded.begin_obs_sync('user')
     assert loaded.sync_started_at == SYNC_START
     assert loaded.sync_resume_id == 1234
 
@@ -176,10 +177,30 @@ def test_begin_obs_sync__resumed(state):
 def test_begin_obs_sync__resumed_without_start_time(state):
     """If the original start time wasn't saved, the sync starts over"""
     state.sync_resume_id = 1234
-    state.begin_obs_sync()
+    state.sync_username = 'user'
+    state.begin_obs_sync('user')
 
     assert state.sync_started_at is not None
     assert state.sync_resume_id is None
+
+
+@pytest.mark.parametrize('previous_user', ['user', 'other_user', None])
+def test_begin_obs_sync__username(state, previous_user):
+    """The checkpoint is only kept if it was for the same user, including after a restart"""
+    state.last_obs_check = SYNC_START
+    state.sync_resume_id = 1234
+    state.sync_started_at = SYNC_START
+    state.sync_username = previous_user
+    state.write()
+
+    loaded = AppState.read(state.db_path)
+    loaded.begin_obs_sync('user')
+
+    is_same_user = previous_user == 'user'
+    assert loaded.last_obs_check == (SYNC_START if is_same_user else None)
+    assert loaded.sync_resume_id == (1234 if is_same_user else None)
+    assert (loaded.sync_started_at == SYNC_START) is is_same_user
+    assert loaded.sync_username == 'user'
 
 
 def test_set_obs_checkpoint__uses_sync_start_time(state):

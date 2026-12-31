@@ -579,3 +579,38 @@ def test_select_by_id__clear_then_late_result(controller, mock_app, source):
     lookup.on_result.emit(_make_source(source, 1))
 
     assert _selected(controller) == (None, None)
+
+
+@pytest.mark.parametrize('superseded', [False, True])
+@pytest.mark.parametrize(
+    'signal, value, message',
+    [
+        ('on_result', None, '{} 1 not found'),
+        ('on_error', OSError('offline'), 'Failed to load {} 1'),
+    ],
+    ids=['not_found', 'error'],
+)
+@pytest.mark.parametrize(
+    'method, name',
+    [('select_taxon_by_id', 'Taxon'), ('select_observation_by_id', 'Observation')],
+    ids=['taxon', 'observation'],
+)
+def test_select_by_id__failed(
+    controller, mock_app, method, name, signal, value, message, superseded
+):
+    """Show a message if a record doesn't exist or can't be loaded, unless the lookup was superseded"""
+    mock_app._futures.clear()
+    getattr(controller, method)(1)
+    lookup = mock_app._futures[-1]
+    if superseded:
+        getattr(controller, method)(2)
+    on_message = MagicMock()
+    controller.on_message.connect(on_message)
+
+    getattr(lookup, signal).emit(value)
+
+    if superseded:
+        on_message.assert_not_called()
+    else:
+        on_message.assert_called_once_with(message.format(name))
+    assert not controller.has_selection

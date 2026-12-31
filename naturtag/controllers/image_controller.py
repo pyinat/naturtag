@@ -10,7 +10,6 @@ from pyinaturalist import Observation, Taxon
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QSizePolicy
 
-from naturtag.constants import Priority
 from naturtag.controllers import BaseController, ImageGallery, get_app
 from naturtag.controllers.image_gallery import MetadataOperation, MetadataState
 from naturtag.metadata import (
@@ -212,30 +211,32 @@ class ImageController(BaseController):
     #   added too much spaghetti
     def select_taxon_by_id(self, taxon_id: int):
         """Load a taxon by ID (pasted or directly entered)"""
-        on_result = self._selection_requests.bind(self._apply_taxon)
+        self._selection_requests.new()
         if self.selected_taxon_id == taxon_id:
             return
 
         app = get_app()
         logger.info(f'Loading taxon {taxon_id}')
-        app.threadpool.schedule(
+        self.lookup(
             lambda: app.client.taxa(taxon_id, locale=app.settings.locale),
-            priority=Priority.HIGH,
-            on_result=on_result,
+            requests=self._selection_requests,
+            on_result=self._apply_taxon,
+            description=f'Taxon {taxon_id}',
         )
 
     def select_observation_by_id(self, observation_id: int):
         """Load an observation by ID (pasted or directly entered)"""
-        on_result = self._selection_requests.bind(self._apply_observation)
+        self._selection_requests.new()
         if self.selected_observation_id == observation_id:
             return
 
         app = get_app()
         logger.info(f'Loading observation {observation_id}')
-        app.threadpool.schedule(
+        self.lookup(
             lambda: app.client.observations(observation_id, taxonomy=True),
-            priority=Priority.HIGH,
-            on_result=on_result,
+            requests=self._selection_requests,
+            on_result=self._apply_observation,
+            description=f'Observation {observation_id}',
         )
 
     def _add_source_card(self, card: InfoCardList, item: Taxon | Observation) -> InfoCardList:

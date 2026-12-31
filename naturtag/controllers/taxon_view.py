@@ -126,7 +126,7 @@ class TaxonInfoSection(StylableWidget):
 
     @property
     def thumbnail_group(self) -> str:
-        """Thread pool group for additional thumbnails"""
+        """Thread pool group for the main photo and additional thumbnails"""
         return task_group(self, 'images')
 
     def load(self, taxon: Taxon):
@@ -149,16 +149,18 @@ class TaxonInfoSection(StylableWidget):
         self.group_box.setTitle(taxon.full_name)
         self.image.hover_event = True
         self.image.taxon = taxon
+        # Drop any queued requests for previous images
+        get_app().threadpool.cancel(self.thumbnail_group)
         set_pixmap_async(
             self.image,
             photo=taxon.default_photo,
             size='medium',
             priority=Priority.HIGH,
+            group=self.thumbnail_group,
         )
         self._update_buttons()
 
-        # Load additional thumbnails, and drop any queued requests for previous ones
-        get_app().threadpool.cancel(self.thumbnail_group)
+        # Load additional thumbnails
         self.thumbnails.clear()
         for i, photo in enumerate(taxon.taxon_photos[1:11] if taxon.taxon_photos else []):
             thumb = TaxonPhoto(taxon=taxon, idx=i + 1, rounded=True)

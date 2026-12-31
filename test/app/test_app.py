@@ -10,7 +10,7 @@ import pytest
 import shiboken6
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent, QWindow
-from PySide6.QtWidgets import QLineEdit, QMessageBox, QWidget
+from PySide6.QtWidgets import QDialog, QLineEdit, QMessageBox, QWidget
 from sqlalchemy.exc import OperationalError
 
 from naturtag.app.app import MainWindow, install_excepthook, main, wait_for_expose
@@ -183,6 +183,20 @@ def test_reset_db(mock_refresh, _mock_question, _mock_dialog, window, mock_app):
     mock_refresh.side_effect = lambda: calls.append(('refresh', mock_app.state.setup_complete))
     mock_app._futures[-1].on_result.emit(None)
     assert calls == [('write', True), ('refresh', True)]
+
+
+@patch('naturtag.app.app.ResetDbDialog')
+@patch('naturtag.app.app.QMessageBox.question', return_value=QMessageBox.Yes)
+def test_reset_db__write_lock(_mock_question, _mock_dialog, window, mock_app):
+    """Other tasks can't save to the database while it's being reset"""
+    lock = mock_app.client.db_write_lock = threading.Lock()
+    window.observation_controller._sync_in_progress = False
+    window.reset_db()
+
+    with patch('naturtag.app.app.setup', side_effect=lambda **_: lock.locked()) as mock_setup:
+        assert mock_app._futures[-1].run() is True
+    mock_setup.assert_called_once_with(db_path=mock_app.settings.db_path, overwrite=True)
+    assert not lock.locked()
 
 
 @patch('naturtag.app.app.ResetDbDialog')
@@ -597,3 +611,28 @@ def test_check_for_updates__dialog_closed(window, mock_app):
     shiboken6.delete(dialog)
 
     mock_app._futures[-1].on_result.emit(None)
+
+
+def test_dialogs__deleted_when_closed(window, mock_app, qtbot):
+    """Closed dialogs are deleted, instead of accumulating until the main window is closed"""
+
+    def get_dialogs() -> list[QDialog]:
+        return window.findChildren(QDialog, options=Qt.FindDirectChildrenOnly)
+
+    existing = len(get_dialogs())
+    window.check_for_updates()
+    window.observation_controller._sync_in_progress = False
+    with patch('naturtag.app.app.QMessageBox.question', return_value=QMessageBox.Yes):
+        window.reset_db()
+    mock_app._futures[-1].on_error.emit(OSError('disk full'))
+    dialogs = get_dialogs()[existing:]
+    assert len(dialogs) == 2
+
+    for dialog in dialogs:
+        dialog.reject()
+    qtbot.waitUntil(lambda: len(get_dialogs()) == existing)
+
+    mock_app.settings.username = ''
+    with patch('naturtag.app.app.WelcomeDialog.exec'):
+        window.check_first_run()
+    qtbot.waitUntil(lambda: len(get_dialogs()) == existing)

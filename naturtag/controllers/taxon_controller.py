@@ -81,7 +81,7 @@ class TaxonController(BaseController):
         # Supersede any pending lookups, even if this taxon is already selected. Results are
         # matched by request rather than by ID, since the API may return a different ID (for
         # merged or synonym taxa).
-        on_result = self._taxon_requests.bind(self._apply_taxon)
+        self._taxon_requests.new()
         if self.selected_taxon and self.selected_taxon.id == taxon_id:
             return
 
@@ -89,11 +89,12 @@ class TaxonController(BaseController):
         self.info(f'Loading taxon {taxon_id}')
         client = self.app.client
         self.app.threadpool.cancel(group='taxonomy')
-        self.app.threadpool.schedule(
+        self.lookup(
             lambda: client.taxa(taxon_id, locale=self.app.settings.locale),
-            priority=Priority.HIGH,
+            requests=self._taxon_requests,
+            on_result=self._apply_taxon,
+            description=f'Taxon {taxon_id}',
             group='taxonomy',
-            on_result=on_result,
         )
 
     @Slot(Taxon)
