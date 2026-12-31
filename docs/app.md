@@ -133,6 +133,11 @@ tagged with, iNaturalist info used in search filters, and other behavior:
 The settings in the **Metadata** section also apply to the {ref}`cli`.
 ```
 
+The sidecar setting controls whether Naturtag creates new sidecars for JPEG, PNG and WebP
+files. An existing sidecar is always updated. RAW and GIF files always use an XMP sidecar,
+even when embedded XMP and sidecar writes are disabled in Settings. Naturtag leaves the RAW
+or GIF file unchanged. See {ref}`metadata` for supported formats.
+
 ## Image Directories
 Under the **File** menu, there are submenus with shortcuts to commonly used image directories:
 * **Open Recent** Will show the most recently used directories

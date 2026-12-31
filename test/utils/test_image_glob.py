@@ -6,6 +6,7 @@ import pytest
 from naturtag.constants import APP_LOGO, ASSETS_DIR, ICONS_DIR, RAW_FILETYPES
 from naturtag.utils.image_glob import (
     get_images_from_dir,
+    get_sidecar_path,
     get_valid_image_paths,
     is_image_path,
     is_raw_path,
@@ -111,16 +112,6 @@ def test_get_valid_image_paths__raw_with_sidecar():
     assert result_path == sidecar_path
 
 
-def test_get_valid_image_paths__raw_without_sidecar():
-    raw_path = SAMPLE_DATA_DIR / 'raw_without_sidecar.ORF'
-    sidecar_path = SAMPLE_DATA_DIR / 'raw_without_sidecar.xmp'  # Doesn't exist
-    assert len(get_valid_image_paths([raw_path])) == 0
-
-    # Passing a raw image path should create a sidecar if it doesn't exist
-    result_path = list(get_valid_image_paths([raw_path], create_sidecars=True))[0]
-    assert result_path == sidecar_path
-
-
 def test_get_valid_image_paths__glob_raw_with_sidecar():
     raw_glob = SAMPLE_DATA_DIR / '*.ORF'
     sidecar_path = SAMPLE_DATA_DIR / 'raw_with_sidecar.xmp'
@@ -130,15 +121,24 @@ def test_get_valid_image_paths__glob_raw_with_sidecar():
     assert result_path == sidecar_path
 
 
-def test_get_valid_image_paths__glob_raw_without_sidecar():
-    raw_glob = SAMPLE_DATA_DIR / '*.ORF'
-    sidecar_path_1 = SAMPLE_DATA_DIR / 'raw_with_sidecar.xmp'  # exists
-    sidecar_path_2 = SAMPLE_DATA_DIR / 'raw_without_sidecar.xmp'  # Doesn't exist
-    assert len(get_valid_image_paths([raw_glob])) == 0
+def test_get_valid_image_paths__exclude_non_images(tmp_path: Path) -> None:
+    notes = tmp_path / 'notes.txt'
+    notes.touch()
+    notes.with_suffix('.xmp').touch()
+    (tmp_path / 'folder.jpg').mkdir()
+    assert not get_valid_image_paths([notes, tmp_path], include_sidecars=True, include_raw=True)
 
-    results = list(get_valid_image_paths([raw_glob], include_sidecars=True, create_sidecars=True))
-    assert sidecar_path_1 in results
-    assert sidecar_path_2 in results
+
+def test_get_sidecar_path__case_and_precedence(tmp_path: Path) -> None:
+    path = tmp_path / 'upper.JPG'
+    path.touch()
+    sidecar = tmp_path / 'upper.XMP'
+    sidecar.touch()
+    assert get_valid_image_paths([sidecar], include_sidecars=True) == {sidecar}
+    assert get_sidecar_path(path) == sidecar
+    alternate = tmp_path / 'upper.JPG.xMp'
+    alternate.touch()
+    assert get_sidecar_path(path) == alternate
 
 
 def test_get_valid_image_paths__removes_duplicates():
@@ -203,3 +203,10 @@ def test_raw_filetypes_recognized(ext, tmp_path):
     assert is_raw_path(path) is True
     assert is_image_path(path, include_raw=True) is True
     assert is_image_path(path, include_raw=False) is False
+
+
+def test_get_valid_image_paths__raw_without_sidecar_logged(caplog: pytest.LogCaptureFixture):
+    """A RAW path is skipped with a warning if RAW images are disabled and it has no sidecar"""
+    raw_path = SAMPLE_DATA_DIR / 'raw_without_sidecar.ORF'
+    assert get_valid_image_paths([raw_path], include_sidecars=True) == set()
+    assert 'no sidecar was found' in caplog.text

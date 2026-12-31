@@ -96,6 +96,7 @@ FlagsRole = Qt.UserRole + 3  #: Available metadata types (frozenset of METADATA_
 ErrorRole = Qt.UserRole + 4  #: Error message, if the image couldn't be loaded
 PendingRole = Qt.UserRole + 5  #: Pending metadata types not yet written to this image
 PulseRole = Qt.UserRole + 6  #: Progress (0-1) of the 'updated' highlight, if active
+WriteErrorRole = Qt.UserRole + 7  #: Error message, if the latest metadata write failed
 
 # Thumbnail card layout
 CELL_MARGIN = 6
@@ -105,7 +106,7 @@ META_ICON_SPACING = 6  #: Space between metadata icons
 META_ICON_PADDING = 3  #: Padding around metadata icons, within their background
 
 #: Type of metadata read or write for a gallery row
-OperationKind = Literal['load', 'tag', 'refresh']
+OperationKind = Literal['load', 'tag', 'refresh', 'reload']
 
 
 @frozen
@@ -171,7 +172,8 @@ class MetadataOperation:
         path: Image path used to look up the current row
         key: Identity of the row (which changes if an image is removed and added again)
         number: Operation number for the row, so older results can be ignored
-        kind: Operation type: ``'load'``, ``'tag'``, or ``'refresh'``
+        kind: One of ``'load'``, ``'tag'``, ``'refresh'``, or ``'reload'``. A reload reads metadata
+            from disk after a partially successful write.
         revision: The pending selection revision when the operation was scheduled
     """
 
@@ -191,6 +193,7 @@ class GalleryItem:
     thumbnail: Optional[QPixmap] = None
     state: Optional[MetadataState] = None
     error: Optional[str] = None
+    write_error: Optional[str] = None
     loaded: bool = False
     #: Number of the latest operation scheduled for this row
     operation: int = 0
@@ -264,6 +267,8 @@ class ImageGalleryModel(QAbstractListModel):
             return item.path
         elif role == ErrorRole:
             return item.error
+        elif role == WriteErrorRole:
+            return item.write_error
         elif role == PendingRole:
             return self._pending_keys(item)
         elif role == PulseRole:
@@ -376,9 +381,28 @@ class ImageGalleryModel(QAbstractListModel):
 
         item.state = state
         item.metadata_operation = operation.number
+        # A reload after a failed write keeps showing the error
+        if operation.kind != 'reload':
+            item.write_error = None
         if operation.kind == 'tag' and operation.revision == self._revision:
             item.tagged_revision = operation.revision
         self._start_pulse(item)
+        self._emit_changed(row)
+        return True
+
+    def set_write_error(self, operation: MetadataOperation, message: str) -> bool:
+        """Show the error from a failed metadata write, if it's for a current row and no newer
+        write has succeeded
+
+        Returns:
+            ``True`` if the error was applied
+        """
+        if (row := self._operation_row(operation)) is None:
+            return False
+        item = self._items[row]
+        if operation.number <= item.metadata_operation:
+            return False
+        item.write_error = message
         self._emit_changed(row)
         return True
 
@@ -483,7 +507,7 @@ class ThumbnailDelegate(QStyledItemDelegate):
         dpr = painter.device().devicePixelRatioF()
         cell = option.rect
         thumb = self.thumbnail_rect(cell)
-        error = index.data(ErrorRole)
+        error = index.data(ErrorRole) or index.data(WriteErrorRole)
         pulse = index.data(PulseRole)
 
         # Thumbnail (or placeholder), with hover overlay
@@ -551,8 +575,8 @@ class ThumbnailDelegate(QStyledItemDelegate):
         if event.type() != QHelpEvent.Type.ToolTip or not index.isValid():
             return super().helpEvent(event, view, option, index)
         cell = option.rect
-        if (error := index.data(ErrorRole)) and self.error_icon_rect(cell).contains(event.pos()):
-            text = f'Error loading image: {error}'
+        if (error := self._error_text(index)) and self.error_icon_rect(cell).contains(event.pos()):
+            text = error
         elif index.data(PendingRole) and self.pending_icon_rect(cell).contains(event.pos()):
             text = PENDING_TOOLTIP
         else:
@@ -562,6 +586,16 @@ class ThumbnailDelegate(QStyledItemDelegate):
         else:
             QToolTip.hideText()
         return True
+
+    @staticmethod
+    def _error_text(index: QModelIndex | QPersistentModelIndex) -> str:
+        """Get tooltip text for any load and write errors"""
+        messages = []
+        if load_error := index.data(ErrorRole):
+            messages.append(f'Error loading image: {load_error}')
+        if write_error := index.data(WriteErrorRole):
+            messages.append(write_error)
+        return '\n'.join(messages)
 
     def label_font(self, base_font: QFont) -> QFont:
         if self._label_font is None:
@@ -836,6 +870,9 @@ class ImageGallery(BaseController):
 
     def update_metadata(self, operation: MetadataOperation, state: Optional[MetadataState]):
         self.model.update_metadata(operation, state)
+
+    def set_write_error(self, operation: MetadataOperation, message: str):
+        self.model.set_write_error(operation, message)
 
     def clear(self):
         """Clear all images from the viewer"""

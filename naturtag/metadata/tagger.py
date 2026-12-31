@@ -12,7 +12,7 @@ from typing import Iterable, Optional, Protocol
 from pyinaturalist import Observation
 
 from naturtag.constants import PathOrStr
-from naturtag.metadata import DerivedMetadata
+from naturtag.metadata import DerivedMetadata, MetadataError
 from naturtag.storage import Settings, iNatDbClient
 from naturtag.utils import get_valid_image_paths
 
@@ -82,7 +82,7 @@ def tag_images(
     observation_id: Optional[int] = None,
     taxon_id: Optional[int] = None,
     recursive: bool = False,
-    include_sidecars: bool = False,
+    include_sidecars: bool = True,
     client: Optional[ObservationSource] = None,
     settings: Optional[Settings] = None,
 ) -> list[DerivedMetadata]:
@@ -111,7 +111,7 @@ def tag_images(
         settings: Settings for metadata types to generate
 
     Returns:
-        Updated image metadata for each image
+        Updated metadata for each image that was successfully tagged, or a pathless preview
     """
     return list(
         _tag_images_iter(
@@ -125,7 +125,7 @@ def _tag_images_iter(
     observation_id: Optional[int] = None,
     taxon_id: Optional[int] = None,
     recursive: bool = False,
-    include_sidecars: bool = False,
+    include_sidecars: bool = True,
     client: Optional[ObservationSource] = None,
     settings: Optional[Settings] = None,
 ) -> Iterator[DerivedMetadata]:
@@ -137,36 +137,22 @@ def _tag_images_iter(
     if not observation:
         return
 
-    def _from_observation(metadata: DerivedMetadata) -> DerivedMetadata:
-        return metadata.from_observation(
-            observation,
-            common_names=settings.common_names,
-            hierarchical=settings.hierarchical,
-        )
-
     if not image_paths:
-        yield _from_observation(DerivedMetadata())
-        return
-
-    def _tag_image(image_path):
-        # Update existing metadata in place, so any stale DwC tags from previous tagging are removed
-        img_metadata = _from_observation(DerivedMetadata(image_path))
-        img_metadata.write(
-            write_exif=settings.exif,
-            write_iptc=settings.iptc,
-            write_xmp=settings.xmp,
-            write_sidecar=settings.sidecar,
+        yield observation_to_metadata(
+            observation, common_names=settings.common_names, hierarchical=settings.hierarchical
         )
-        return img_metadata
+        return
 
     for image_path in get_valid_image_paths(
         image_paths,
         recursive=recursive,
         include_sidecars=include_sidecars,
-        create_sidecars=settings.sidecar,
         include_raw=True,
     ):
-        yield _tag_image(image_path)
+        try:
+            yield tag_metadata(DerivedMetadata(image_path), observation, settings)
+        except MetadataError as error:
+            logger.error(error)
 
 
 def refresh_tags(
@@ -204,9 +190,37 @@ def _refresh_tags_iter(
     settings = settings or Settings.read()
     client = client or iNatDbClient(settings.db_path)
     for image_path in get_valid_image_paths(
-        image_paths, recursive, create_sidecars=settings.sidecar, include_raw=True
+        image_paths, recursive, include_sidecars=True, include_raw=True
     ):
-        yield refresh_metadata_tags(DerivedMetadata(image_path), client, settings)
+        try:
+            yield refresh_metadata_tags(DerivedMetadata(image_path), client, settings)
+        except MetadataError as error:
+            logger.error(error)
+
+
+def tag_metadata(
+    metadata: DerivedMetadata, observation: Observation, settings: Settings
+) -> DerivedMetadata:
+    """Tag and write metadata for a single image from an observation
+
+    Raises:
+        MetadataError: If the image's metadata couldn't be read or written
+    """
+    # Check before generating tags, since an incomplete read blocks the write anyway
+    metadata.check_read_error()
+    # Update existing metadata in place, so any stale DwC tags from previous tagging are removed
+    metadata.from_observation(
+        observation,
+        common_names=settings.common_names,
+        hierarchical=settings.hierarchical,
+    )
+    metadata.write(
+        write_exif=settings.exif,
+        write_iptc=settings.iptc,
+        write_xmp=settings.xmp,
+        write_sidecar=settings.sidecar,
+    )
+    return metadata
 
 
 def refresh_metadata_tags(
@@ -217,7 +231,11 @@ def refresh_metadata_tags(
     Returns:
         Updated metadata if existing IDs were found and their records could be looked up,
         otherwise ``None``
+
+    Raises:
+        MetadataError: If the image's metadata couldn't be read or written
     """
+    metadata.check_read_error()
     if not metadata.has_observation and not metadata.has_taxon:
         logger.debug(f'No IDs found in {metadata.image_path}')
         return None
@@ -231,19 +249,7 @@ def refresh_metadata_tags(
             f'taxon {metadata.taxon_id}; skipping {metadata.image_path}'
         )
         return None
-    metadata.from_observation(
-        observation,
-        common_names=settings.common_names,
-        hierarchical=settings.hierarchical,
-    )
-
-    metadata.write(
-        write_exif=settings.exif,
-        write_iptc=settings.iptc,
-        write_xmp=settings.xmp,
-        write_sidecar=settings.sidecar,
-    )
-    return metadata
+    return tag_metadata(metadata, observation, settings)
 
 
 def observation_to_metadata(

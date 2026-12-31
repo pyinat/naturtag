@@ -76,7 +76,9 @@ class Settings:
     # Metadata
     common_names: bool = doc_field(default=True, doc='Include common names in taxonomy keywords')
     hierarchical: bool = doc_field(default=True, doc='Generate hierarchical keywords')
-    sidecar: bool = doc_field(default=True, doc='Write XMP metadata to sidecar (separate file)')
+    sidecar: bool = doc_field(
+        default=True, doc='Create XMP sidecar files (existing sidecars are always updated)'
+    )
     exif: bool = doc_field(default=True, doc='Write EXIF metadata to image (embedded)')
     iptc: bool = doc_field(default=True, doc='Write IPTC metadata to image (embedded)')
     xmp: bool = doc_field(default=True, doc='Write XMP metadata to image (embedded)')

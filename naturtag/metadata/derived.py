@@ -4,6 +4,7 @@ from typing import Any, Optional
 
 from pyinaturalist import INAT_BASE_URL, RANKS, Coordinates, Observation, Taxon
 from pyinaturalist_convert import dwc_record_to_observation, to_dwc
+from pyinaturalist_convert.dwc import CONSTANTS, ID_FIELDS, OBSERVATION_FIELDS
 
 from naturtag.constants import (
     COMMON_NAME_IGNORE_TERMS,
@@ -28,10 +29,58 @@ from naturtag.metadata import (
 )
 from naturtag.utils import quote
 
-NULL_COORDS = (0, 0)
-DWC_NAMESPACES = ['dcterms', 'dwc']
-DWC_XMP_PREFIXES = tuple(f'Xmp.{namespace}.' for namespace in DWC_NAMESPACES)
 logger = getLogger().getChild(__name__)
+NULL_COORDS = (0, 0)
+
+
+def _dwc_xmp_key(term: str) -> str | None:
+    """Get DwC terms as XMP tags.
+    Note: exiv2 will automatically add recognized XML namespace URLs when adding properties
+    """
+    namespace, name = term.split(':')
+    return f'Xmp.{namespace}.{name}' if namespace in ('dwc', 'dcterms') else None
+
+
+# Terms emitted by to_dwc() for observations and standalone taxa, including optional fields.
+DWC_TERMS = {
+    *OBSERVATION_FIELDS.values(),
+    *ID_FIELDS.values(),
+    *CONSTANTS,
+    'dcterms:license',
+    'dcterms:rightsHolder',
+    'dwc:associatedReferences',
+    'dwc:coordinateUncertaintyInMeters',
+    'dwc:countryCode',
+    'dwc:county',
+    'dwc:datasetName',
+    'dwc:day',
+    'dwc:decimalLatitude',
+    'dwc:decimalLongitude',
+    'dwc:dynamicProperties',
+    'dwc:eventDate',
+    'dwc:eventTime',
+    'dwc:identifier',
+    'dwc:identificationVerificationStatus',
+    'dwc:informationWithheld',
+    'dwc:lifeStage',
+    'dwc:month',
+    'dwc:occurrenceID',
+    'dwc:occurrenceRemarks',
+    'dwc:otherCatalogueNumbers',
+    'dwc:parentNameUsageID',
+    'dwc:recordedBy',
+    'dwc:recordedByID',
+    'dwc:reproductiveCondition',
+    'dwc:sex',
+    'dwc:specificEpithet',
+    'dwc:stateProvince',
+    'dwc:taxonID',
+    'dwc:verbatimEventDate',
+    'dwc:verbatimLocality',
+    'dwc:vitality',
+    'dwc:year',
+}
+DWC_XMP_KEYS = frozenset(filter(None, map(_dwc_xmp_key, DWC_TERMS)))
 
 
 # TODO: If there's no taxon ID but a `rank=name` tag, look up taxon based on that
@@ -187,27 +236,26 @@ class DerivedMetadata(BaseMetadata):
 
     def merge(self, other: 'DerivedMetadata') -> 'DerivedMetadata':
         """Update metadata from another instance"""
-        self.exif.update(other.exif)
-        self.xmp.update(other.xmp)
-        self.iptc.update(other.iptc)
-        self._update_derived_properties()
+        self.update(other.combined)
         return self
 
-    def update(self, new_metadata: dict):
+    def update(self, new_metadata: dict) -> None:
         """Update arbitrary EXIF, IPTC, and/or XMP metadata, and reset/update derived properties"""
         if not new_metadata:
             return
         super().update(new_metadata)
         self._update_derived_properties()
 
-    def update_coordinates(self, coordinates: Coordinates, accuracy: Optional[int] = None):
+    def update_coordinates(
+        self, coordinates: Coordinates | None, accuracy: Optional[int] = None
+    ) -> None:
         if not coordinates:
             self._coordinates = NULL_COORDS
             return
 
-        self.exif.update(to_exif_coords(coordinates, accuracy))
-        self.xmp.update(to_xmp_coords(coordinates, accuracy))
-        self._update_derived_properties()
+        self.update(
+            {**to_exif_coords(coordinates, accuracy), **to_xmp_coords(coordinates, accuracy)}
+        )
         self._coordinates = coordinates
 
     def update_keywords(self, keywords):
@@ -227,7 +275,7 @@ class DerivedMetadata(BaseMetadata):
     ) -> 'DerivedMetadata':
         """Update metadata from an iNaturalist Observation"""
         # Remove DwC tags from any previous observation or taxon, so they aren't mixed with new ones
-        self.delete_xmp(k for k in self.xmp if k.startswith(DWC_XMP_PREFIXES))
+        self.delete_xmp(DWC_XMP_KEYS.intersection(self.xmp))
 
         # Get all specified keyword categories
         keywords = _get_taxonomy_keywords(observation.taxon)
@@ -247,17 +295,10 @@ class DerivedMetadata(BaseMetadata):
         # TODO: Add other metadata like title, description, tags, etc.
         self.update_coordinates(observation.location, observation.positional_accuracy)
 
-        def _format_key(k):
-            """Get DwC terms as XMP tags.
-            Note: exiv2 will automatically add recognized XML namespace URLs when adding properties
-            """
-            namespace, term = k.split(':')
-            return f'Xmp.{namespace}.{term}' if namespace in DWC_NAMESPACES else None
-
         # Convert and add DwC metadata
         tag_observations = [observation] if observation.id else None
         dwc = to_dwc(observations=tag_observations, taxa=[observation.taxon])[0]
-        dwc_xmp = {fk: v for k, v in dwc.items() if (fk := _format_key(k))}
+        dwc_xmp = {fk: v for k, v in dwc.items() if (fk := _dwc_xmp_key(k))}
         self.update(dwc_xmp)
 
         return self

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from PIL import Image
 from PySide6.QtCore import QEvent, QMimeData, QModelIndex, QPoint, Qt, QUrl
 from PySide6.QtGui import QHelpEvent, QImage
 from PySide6.QtWidgets import QApplication
@@ -24,6 +25,7 @@ from naturtag.controllers.image_gallery import (
     PathRole,
     PendingRole,
     PulseRole,
+    WriteErrorRole,
     load_thumbnail_meta,
 )
 
@@ -470,6 +472,25 @@ def test_update_metadata__latest_operation_wins(gallery, mock_app, image_files):
     assert gallery.get_metadata(image_files[0]) is second_state.metadata
 
 
+def test_write_error(gallery, mock_app, image_files):
+    """A failed write is shown until a later write succeeds. A reload keeps showing it, and an
+    error from a write older than the displayed metadata is ignored.
+    """
+    _load_all(gallery, mock_app, image_files[:1])
+    index = _index(gallery, image_files[0])
+    stale, failed = _begin(gallery, image_files[0]), _begin(gallery, image_files[0])
+
+    assert gallery.model.set_write_error(failed, 'Write failed')
+    gallery.update_metadata(_begin(gallery, image_files[0], 'reload'), _state())
+    assert index.data(WriteErrorRole) == 'Write failed'
+    assert index.data(ErrorRole) is None
+
+    gallery.update_metadata(_begin(gallery, image_files[0]), _state())
+    assert index.data(WriteErrorRole) is None
+    assert not gallery.model.set_write_error(stale, 'Stale write failed')
+    assert index.data(WriteErrorRole) is None
+
+
 def test_late_initial_load_after_tagging(gallery, mock_app, image_files):
     """An initial load that finishes after a write supplies the thumbnail, but keeps the newer
     metadata
@@ -705,6 +726,7 @@ def test_paint_and_tooltips__no_file_io(qtbot, gallery, mock_app, image_files):
     futures = _load(gallery, mock_app, image_files)
     _finish_load(futures[0], state=_state(summary='Summary'))
     futures[1].on_result.emit((None, _state(), 'broken image'))
+    gallery.set_write_error(_begin(gallery, image_files[1]), 'Write failed')
     gallery.model.set_pending(frozenset({'taxon'}))
     gallery.model.pulse(image_files[0])
     qtbot.wait(10)
@@ -725,4 +747,16 @@ def test_paint_and_tooltips__no_file_io(qtbot, gallery, mock_app, image_files):
 
     assert summary_tooltip == 'Summary'
     assert pending_tooltip == PENDING_TOOLTIP
-    assert error_tooltip == 'Error loading image: broken image'
+    assert error_tooltip == 'Error loading image: broken image\nWrite failed'
+
+
+def test_load_thumbnail_meta__unreadable_sidecar(tmp_path: Path, qapp: QApplication) -> None:
+    path = tmp_path / 'photo.jpg'
+    Image.new('RGB', (16, 16)).save(path)
+    sidecar = path.with_suffix('.xmp')
+    sidecar.write_bytes(b'unreadable')
+    image, state, error = load_thumbnail_meta(path)
+    assert image is not None and error is None
+    assert state.metadata.read_error is not None
+    assert state.metadata.read_error.path == sidecar
+    assert path.name in state.summary

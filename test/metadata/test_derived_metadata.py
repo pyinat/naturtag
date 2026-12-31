@@ -1,8 +1,16 @@
+from pathlib import Path
+
 import pytest
+from PIL import Image
 from pyinaturalist import Observation
 
-from naturtag.metadata.derived import DerivedMetadata, get_inaturalist_ids, simplify_keys
-from test.conftest import DEMO_IMAGES_DIR
+from naturtag.metadata.derived import (
+    DWC_XMP_KEYS,
+    DerivedMetadata,
+    get_inaturalist_ids,
+    simplify_keys,
+)
+from test.conftest import DEMO_IMAGES_DIR, _make_obs, _make_taxon
 
 DEMO_IMAGE = DEMO_IMAGES_DIR / '78513963.jpg'
 
@@ -146,3 +154,73 @@ def test_summary__no_taxon():
     meta._summary = None
     assert 'unknown taxon' in meta.summary
     assert 'Chrysopilus ornatus' not in meta.summary
+
+
+def test_update__keyword_edits(tmp_path: Path) -> None:
+    path = tmp_path / 'photo.jpg'
+    Image.new('RGB', (4, 4)).save(path)
+    meta = DerivedMetadata(path)
+    for taxon_id in (42, 54, None, 42):
+        expected = [f'inat:taxon_id={taxon_id}'] if taxon_id else []
+        if taxon_id:
+            meta.update({'Xmp.dc.subject': expected})
+        else:
+            meta.delete_xmp(['Xmp.dc.subject'])
+            assert 'Xmp.dc.subject' not in meta.xmp
+        assert meta.taxon_id == taxon_id
+        assert meta.keyword_meta.keywords == expected
+    meta.write(write_sidecar=False)
+    reopened = DerivedMetadata(path)
+    assert reopened.taxon_id == 42
+    assert reopened.keyword_meta.keywords == ['inat:taxon_id=42']
+
+
+def test_merge_and_update_coordinates(tmp_path: Path) -> None:
+    path = tmp_path / 'photo.jpg'
+    Image.new('RGB', (4, 4)).save(path)
+    meta = DerivedMetadata(path)
+    other = DerivedMetadata()
+    title = {'lang="x-default"': 'Title', 'lang="de-DE"': 'Titel'}
+    other.update(
+        {'Xmp.xmp.Label': 'merged', 'Xmp.dc.title': title, 'Iptc.Application2.City': 'Ames'}
+    )
+    meta.merge(other)
+    meta.update_coordinates((41.5, -93.5))
+    meta.write()
+    reopened = DerivedMetadata(path)
+    assert reopened.iptc['Iptc.Application2.City'] == 'Ames'
+    assert reopened.embedded_xmp['Xmp.xmp.Label'] == 'merged'
+    assert reopened.sidecar_xmp['Xmp.xmp.Label'] == 'merged'
+    assert reopened.xmp['Xmp.dc.title'] == title
+    assert reopened.coordinates == (41.5, -93.5)
+    assert DerivedMetadata(meta.sidecar_path).coordinates == (41.5, -93.5)
+
+
+def test_summary__pathless_preview() -> None:
+    meta = DerivedMetadata().from_observation(DerivedMetadata(DEMO_IMAGE).to_observation())
+    assert 'Chrysopilus ornatus' in meta.summary
+    assert not meta.has_sidecar
+
+
+@pytest.mark.parametrize('observation_id', [100, None], ids=['observation', 'taxon'])
+def test_from_observation__dwc_tags_tracked(observation_id: int | None) -> None:
+    """Every DwC tag generated from an observation or taxon is one that re-tagging removes, so
+    DWC_TERMS stays in sync with to_dwc()
+    """
+    taxon = _make_taxon(
+        parent_id=199,
+        rank_level=10,
+        ancestors=[_make_taxon(id=47118, name='Animalia', rank='kingdom')],
+    )
+    observation = _make_obs(
+        id=observation_id,
+        taxon=taxon,
+        description='Notes',
+        license_code='cc-by',
+        uri='https://www.inaturalist.org/observations/100',
+        uuid='6448d03a-7f9a-4099-86d7-a3a4cbeac2ba',
+    )
+    meta = DerivedMetadata().from_observation(observation)
+    generated = {k for k in meta.xmp if k.startswith(('Xmp.dwc.', 'Xmp.dcterms.'))}
+    assert generated
+    assert generated - DWC_XMP_KEYS == set()

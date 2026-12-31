@@ -110,7 +110,7 @@ See {ref}`metadata` for more details on the metadata than naturtag generates.
 ### Tag examples
 Just generate keywords from a taxon, without writing to a file:
 ```ini
-$ nt tag -p -t 48978
+$ nt tag -t 48978
 Fetching taxon 48978
 12 parent taxa found
 22 keywords generated
@@ -139,18 +139,17 @@ Nudibranchs
 inaturalist:taxon_id=48978
 ```
 
-Generate tags for an observation, and write to two images and one sidecar file:
+Use `-p` to print existing tags from an image.
+
+```bash
+nt tag -p img00001.jpg
 ```
-$ nt tag -o 45524803 img00001.jpg img00002.jpg
-Fetching observation 45524803
-Fetching taxon 48978
-12 parent taxa found
-23 keywords generated
-Getting darwincore terms for observation 45524803
-Writing 39 tags to img00001.jpg
-Writing 37 tags to img00001.xmp
-Writing 39 tags to img00002.jpg
-No existing XMP sidecar file found for img00002.jpg; skipping
+
+Tag two images with an observation. With the default settings, Naturtag also writes
+`img00001.xmp` and `img00002.xmp`.
+
+```bash
+nt tag -o 45524803 img00001.jpg img00002.jpg
 ```
 
 ## Refresh

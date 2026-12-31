@@ -2,7 +2,7 @@
 
 from fnmatch import fnmatch
 from glob import glob
-from itertools import chain
+from itertools import chain, product
 from logging import getLogger
 from pathlib import Path, PosixPath, PureWindowsPath
 from typing import Iterator
@@ -13,29 +13,23 @@ from pyinaturalist import Iterable
 from naturtag.constants import ALL_IMAGE_FILETYPES, IMAGE_FILETYPES, RAW_FILETYPES, PathOrStr
 
 logger = getLogger().getChild(__name__)
+XMP_SUFFIXES = tuple('.' + ''.join(chars) for chars in product('xX', 'mM', 'pP'))
 
 
 def get_valid_image_paths(
     paths_or_uris: Iterable[PathOrStr],
     recursive: bool = False,
     include_sidecars: bool = False,
-    create_sidecars: bool = False,
     include_raw: bool = False,
 ) -> set[Path]:
     """
     Get all images of supported filetypes from one or more dirs and/or image paths, including URIs.
 
-    Notes on sidecar files:
-
-    * Directly passing a path to a sidecar file is allowed
-    * When passing a path to a file that is not writeable (e.g., RAW images), a sidecar file will be
-      created or updated for it
-
     Args:
         paths: Paths or file URIs to images and/or image directories
         recursive: Recursively get images from subdirectories
         include_sidecars: Allow loading a sidecar file without an associated image
-        create_sidecars: Create a new sidecar file if a non-writeable file path is provided
+        include_raw: Include RAW image files
 
     Returns:
          Combined list of image file paths
@@ -51,19 +45,18 @@ def get_valid_image_paths(
             continue
 
         path = uri_to_path(path)
-        sidecar_path = get_sidecar_path(path)
         if path.is_dir():
             image_paths.extend(
                 get_images_from_dir(path, recursive=recursive, include_raw=include_raw)
             )
         elif is_image_path(path, include_sidecars=include_sidecars, include_raw=include_raw):
             image_paths.append(path)
-        elif include_sidecars and sidecar_path.is_file():
-            logger.debug(f'{path} is not writable; using existing sidecar: {sidecar_path}')
-            image_paths.append(sidecar_path)
-        elif path.is_file() and create_sidecars:
-            logger.debug(f'{path} is not writable; creating sidecar: {sidecar_path}')
-            image_paths.append(sidecar_path)
+        elif include_sidecars and is_raw_path(path) and path.is_file():
+            sidecar = get_sidecar_path(path)
+            if sidecar.is_file():
+                image_paths.append(sidecar)
+            else:
+                logger.warning(f'RAW images are not enabled, and no sidecar was found for: {path}')
         else:
             logger.warning(f'Not a valid path: {path}')
 
@@ -89,7 +82,7 @@ def get_images_from_dir(
     suffixes = {ext.removeprefix('*') for ext in filetypes}
     # Walk the directory once, rather than once per file type
     candidates = path.rglob('*') if recursive else path.glob('*')
-    paths = [p for p in candidates if p.suffix.lower() in suffixes]
+    paths = [p for p in candidates if p.suffix.lower() in suffixes and p.is_file()]
     logger.debug(f'{len(paths)} images found in directory: {path}')
     return paths
 
@@ -122,9 +115,16 @@ def glob_paths(path_patterns: Iterable[PathOrStr]) -> list[Path]:
 
 
 def get_sidecar_path(path: Path) -> Path:
-    default_path = path.with_suffix('.xmp')
-    alt_path = path.with_suffix(f'{path.suffix}.xmp')
-    return alt_path if alt_path.is_file() else default_path
+    """Prefer image.ext.xmp over image.xmp, allowing any case for the XMP suffix."""
+    if not path.name or path.suffix.lower() == '.xmp':
+        return path
+    # Check a fixed number of names instead of scanning a whole directory per image.
+    for stem in (path.name, path.stem):
+        for suffix in XMP_SUFFIXES:
+            candidate = path.with_name(stem + suffix)
+            if candidate.is_file():
+                return candidate
+    return path.with_suffix('.xmp')
 
 
 def is_image_path(path: Path, include_sidecars: bool = False, include_raw: bool = False) -> bool:

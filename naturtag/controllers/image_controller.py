@@ -14,10 +14,11 @@ from naturtag.controllers import BaseController, ImageGallery, get_app
 from naturtag.controllers.image_gallery import MetadataOperation, MetadataState
 from naturtag.metadata import (
     DerivedMetadata,
+    MetadataWriteError,
     ObservationSource,
     SourceLookup,
     refresh_metadata_tags,
-    tag_images,
+    tag_metadata,
 )
 from naturtag.utils import get_ids_from_url
 from naturtag.utils.tasks import RequestTracker
@@ -100,7 +101,9 @@ class ImageController(BaseController):
         self.on_selection_changed.connect(self.gallery.model.set_pending)
         photo_layout.addWidget(self.gallery)
         # Keep writes ordered even if an image is removed and added again during a write.
-        self._writes = MetadataWriteQueue(on_result=self.gallery.update_metadata)
+        self._writes = MetadataWriteQueue(
+            on_result=self.gallery.update_metadata, on_error=self._on_write_error
+        )
 
     def run(self):
         """Run image tagging for selected images and input"""
@@ -125,14 +128,10 @@ class ImageController(BaseController):
         lookup = SourceLookup(self.app.client)
 
         def tag_image(image_path: Path) -> Optional[MetadataState]:
-            results = tag_images(
-                [image_path],
-                obs_id,
-                taxon_id,
-                client=lookup,
-                settings=self.app.settings,
-            )
-            return MetadataState.from_metadata(results[0]) if results else None
+            if not (observation := lookup.from_id(obs_id, taxon_id)):
+                return None
+            metadata = tag_metadata(DerivedMetadata(image_path), observation, self.app.settings)
+            return MetadataState.from_metadata(metadata)
 
         for image_path in image_paths:
             if operation := self.gallery.begin_operation(image_path, 'tag'):
@@ -167,6 +166,16 @@ class ImageController(BaseController):
         if (metadata := self.gallery.get_metadata(operation.path)) is None:
             return None
         return {'metadata': metadata, 'client': lookup, 'settings': self.app.settings}
+
+    def _on_write_error(self, operation: MetadataOperation, error: Exception):
+        """Show a failed write on its image. If the file was partly written, reload its metadata so
+        the gallery matches the file.
+        """
+        self.gallery.set_write_error(operation, str(error))
+        self.info(f'Failed to update metadata for {operation.path.name}')
+        if isinstance(error, MetadataWriteError) and error.saved:
+            if reload := self.gallery.begin_operation(operation.path, 'reload'):
+                self._writes.add(reload, reload_metadata, lambda op: {'path': op.path})
 
     @property
     def pending_writes(self) -> int:
@@ -313,6 +322,11 @@ def refresh_metadata(
     return MetadataState.from_metadata(refreshed) if refreshed else None
 
 
+def reload_metadata(path: Path) -> MetadataState:
+    """Read the current metadata for an image (thread-safe)"""
+    return MetadataState.from_metadata(DerivedMetadata(path))
+
+
 @frozen
 class QueuedWrite:
     """A metadata write waiting for its turn in a :py:class:`MetadataWriteQueue`"""
@@ -329,10 +343,16 @@ class MetadataWriteQueue:
 
     Args:
         on_result: Called with each write's operation and its result
+        on_error: Called with each failed write's operation and its exception
     """
 
-    def __init__(self, on_result: Callable[[MetadataOperation, Optional[MetadataState]], Any]):
+    def __init__(
+        self,
+        on_result: Callable[[MetadataOperation, Optional[MetadataState]], Any],
+        on_error: Callable[[MetadataOperation, Exception], Any],
+    ):
         self.on_result = on_result
+        self.on_error = on_error
         self._queues: dict[Path, deque[QueuedWrite]] = {}
         self._stopped = False
 
@@ -380,6 +400,7 @@ class MetadataWriteQueue:
         get_app().threadpool.schedule(
             write.callback,
             on_result=partial(self.on_result, write.operation),
+            on_error=partial(self.on_error, write.operation),
             on_finished=partial(self._finish, key),
             **kwargs,
         )

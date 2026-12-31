@@ -1,8 +1,10 @@
 """Tests for ImageController."""
 
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pyexiv2
 import pytest
 from PIL import Image
 from pyinaturalist import Observation
@@ -10,8 +12,13 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
 from naturtag.controllers.image_controller import ImageController, refresh_metadata
-from naturtag.controllers.image_gallery import MetadataState, PendingRole
-from naturtag.metadata import DerivedMetadata
+from naturtag.controllers.image_gallery import MetadataState, PendingRole, WriteErrorRole
+from naturtag.metadata import (
+    DerivedMetadata,
+    MetadataError,
+    MetadataReadError,
+    MetadataWriteError,
+)
 from naturtag.widgets import ObservationList, TaxonList
 from test.conftest import _make_obs, _make_taxon
 
@@ -86,11 +93,13 @@ def test_run__schedules_tagging(controller, mock_app, image_path, taxon_id, obs_
     _add_image(controller, mock_app, image_path)
     controller.selected_taxon_id = taxon_id
     controller.selected_observation_id = obs_id
+    observation = Observation(id=obs_id, taxon=_make_taxon(id=taxon_id or 1))
+    mock_app.client.from_id.return_value = observation
     tagged = MagicMock(has_taxon=True, has_observation=bool(obs_id))
 
     with (
         patch(
-            'naturtag.controllers.image_controller.tag_images', return_value=[tagged]
+            'naturtag.controllers.image_controller.tag_metadata', return_value=tagged
         ) as mock_tag,
         patch.object(MetadataState, 'from_metadata', return_value=_state('Tagged')),
     ):
@@ -99,7 +108,10 @@ def test_run__schedules_tagging(controller, mock_app, image_path, taxon_id, obs_
         result = task.run()
     task.on_result.emit(result)
 
-    assert mock_tag.call_args.args[:3] == ([image_path], obs_id, taxon_id)
+    mock_app.client.from_id.assert_called_once_with(obs_id, taxon_id)
+    metadata, tag_observation, _ = mock_tag.call_args.args
+    assert metadata.image_path == image_path
+    assert tag_observation is observation
     assert controller.gallery.get_metadata(image_path) is result.metadata
 
 
@@ -158,6 +170,47 @@ def _run_tasks(mock_app: QApplication) -> int:
         task.on_finished.emit()
         count += 1
     return count
+
+
+@pytest.mark.parametrize('failure', ['read', 'partial_write'])
+def test_run__write_error(
+    controller: ImageController, mock_app: Any, image_path: Path, failure: str
+) -> None:
+    """A failed write is shown on its image. After a partial write, the image's metadata is
+    reloaded so the gallery matches the file.
+    """
+    if failure == 'partial_write':
+        Image.new('RGB', (64, 64)).save(image_path)
+    _add_image(controller, mock_app, image_path)
+    loaded = controller.gallery.get_metadata(image_path)
+    taxon = _make_taxon(id=101)
+    mock_app.client.from_id.return_value = Observation(taxon=taxon)
+    controller.select_taxon(taxon)
+    on_message = MagicMock()
+    controller.on_message.connect(on_message)
+
+    controller.run()
+    (task,) = mock_app._futures
+    mock_app._futures.clear()
+    with (
+        patch.object(pyexiv2.Image, 'modify_exif', side_effect=RuntimeError('write failed')),
+        pytest.raises(MetadataError) as exc,
+    ):
+        task.run()
+    task.on_error.emit(exc.value)
+    task.on_finished.emit()
+
+    assert isinstance(exc.value, MetadataReadError if failure == 'read' else MetadataWriteError)
+    index = controller.gallery.model.index(0)
+    assert index.data(WriteErrorRole) == str(exc.value)
+    on_message.assert_any_call(f'Failed to update metadata for {image_path.name}')
+    if failure == 'read':
+        assert not mock_app._futures
+        assert controller.gallery.get_metadata(image_path) is loaded
+    else:
+        assert _run_tasks(mock_app) == 1
+        assert controller.gallery.get_metadata(image_path).taxon_id == taxon.id
+        assert index.data(WriteErrorRole) == str(exc.value)
 
 
 def test_source_looked_up_once_per_batch(
@@ -445,7 +498,7 @@ def test_tag_result__removed_image(controller, mock_app, image_path):
     """A tagging result for an image that was removed from the gallery is ignored"""
     _add_image(controller, mock_app, image_path)
     controller.selected_taxon_id = 42
-    with patch('naturtag.controllers.image_controller.tag_images'):
+    with patch('naturtag.controllers.image_controller.tag_metadata'):
         controller.run()
     controller.gallery.remove_image(image_path)
 

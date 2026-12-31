@@ -1,10 +1,15 @@
+import pickle
 import shutil
+from collections.abc import MutableMapping
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pyexiv2
 import pytest
+from PIL import Image
 
-from naturtag.metadata import BaseMetadata
+from naturtag.metadata import BaseMetadata, base
 from test.conftest import DEMO_IMAGES_DIR, SAMPLE_DATA_DIR
 
 DEMO_IMAGE = DEMO_IMAGES_DIR / '78513963.jpg'
@@ -121,8 +126,14 @@ def test_write__lr_hierarchical_subject_uses_rdf_bag(tmp_path):
     shutil.copy(DEMO_IMAGE, img_copy)
 
     meta = BaseMetadata(img_copy)
-    meta.xmp['Xmp.lr.hierarchicalSubject'] = ['Animalia', 'Animalia|Arthropoda']
-    meta.write(write_exif=False, write_iptc=False, write_xmp=True, write_sidecar=False)
+    meta.update(
+        {
+            'Xmp.lr.hierarchicalSubject': ['Animalia', 'Animalia|Arthropoda'],
+            'Exif.Image.Make': 'camera',
+            'Iptc.Application2.City': 'Ames',
+        }
+    )
+    meta.write(write_sidecar=False)
 
     img = pyexiv2.Image(str(img_copy))
     try:
@@ -197,5 +208,279 @@ def test_read_metadata__non_utf8(tmp_path):
     with patch('naturtag.metadata.base.Image', return_value=mock_image):
         meta = BaseMetadata(img_copy)
 
+    assert meta.read_error is None
     assert meta.exif == {'Exif.Image.Make': 'Camera'}
     mock_image.read_xmp.assert_called_with(encoding='unicode_escape')
+
+
+def test_read_metadata__physical_sources() -> None:
+    meta = BaseMetadata(DEMO_IMAGE)
+    with closing(pyexiv2.Image(str(DEMO_IMAGE))) as img:
+        assert meta.embedded_exif == img.read_exif()
+        assert meta.embedded_iptc == img.read_iptc()
+        assert meta.embedded_xmp == img.read_xmp()
+    with closing(pyexiv2.Image(str(meta.sidecar_path))) as img:
+        assert meta.sidecar_xmp == img.read_xmp()
+    assert meta.xmp == {**meta.embedded_xmp, **meta.sidecar_xmp}
+    for source in (meta.embedded_exif, meta.embedded_iptc, meta.embedded_xmp, meta.sidecar_xmp):
+        assert not isinstance(source, MutableMapping)
+
+    sidecar = BaseMetadata(meta.sidecar_path)
+    assert sidecar.sidecar_xmp == meta.sidecar_xmp
+    assert not (sidecar.embedded_exif or sidecar.embedded_iptc or sidecar.embedded_xmp)
+
+
+def test_read_metadata__both_decodings_fail(tmp_path: Path) -> None:
+    path = tmp_path / 'photo.jpg'
+    shutil.copy(DEMO_IMAGE, path)
+    img = MagicMock()
+    error = UnicodeDecodeError('unicode_escape', b'\\', 0, 1, 'truncated escape')
+    img.read_exif.side_effect = error
+    with patch('naturtag.metadata.base.Image', return_value=img):
+        meta = BaseMetadata(path)
+    assert img.read_exif.call_count == 2
+    assert isinstance(meta.read_error, base.MetadataReadError)
+    assert meta.read_error.path == path
+    assert meta.read_error.__cause__ is error
+
+
+@pytest.mark.parametrize('broken_suffix', ['.jpg', '.xmp'])
+def test_read_metadata__unreadable_source(tmp_path: Path, broken_suffix: str) -> None:
+    path = tmp_path / 'photo.jpg'
+    sidecar = path.with_suffix('.xmp')
+    shutil.copy(DEMO_IMAGE, path)
+    shutil.copy(DEMO_IMAGE.with_suffix('.xmp'), sidecar)
+    broken = path.with_suffix(broken_suffix)
+    broken.write_bytes(b'unreadable')
+    before = path.read_bytes(), sidecar.read_bytes()
+
+    meta = BaseMetadata(path)
+    assert meta.xmp  # The other source is still readable
+    assert isinstance(meta.read_error, base.MetadataReadError)
+    assert meta.read_error.path == broken
+    assert isinstance(meta.read_error.__cause__, RuntimeError)
+    meta.update({'Xmp.xmp.Label': 'edited'})
+    with pytest.raises(base.MetadataReadError, match=broken.name):
+        meta.write()
+    assert (path.read_bytes(), sidecar.read_bytes()) == before
+
+
+def test_read_metadata__empty_image_without_sidecar(tmp_path: Path) -> None:
+    path = tmp_path / 'photo.jpg'
+    Image.new('RGB', (4, 4)).save(path)
+    meta = BaseMetadata(path)
+    assert meta.read_error is None
+    assert not (meta.exif or meta.iptc or meta.xmp)
+    meta.update({'Xmp.xmp.Label': 'edited'})
+    meta.write()
+    assert BaseMetadata(meta.sidecar_path).xmp['Xmp.xmp.Label'] == 'edited'
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_write__only_edited_tags(tmp_path: Path, existing: bool) -> None:
+    path = tmp_path / 'photo.jpg'
+    Image.new('RGB', (4, 4)).save(path)
+    sidecar = path.with_suffix('.xmp')
+    title = {'lang="x-default"': 'Title', 'lang="de-DE"': 'Titel'}
+    with closing(pyexiv2.Image(str(path))) as img:
+        img.modify_xmp({'Xmp.dc.title': title, 'Xmp.xmp.Label': 'embedded'})
+    if existing:
+        sidecar.write_text(base.NEW_XMP_CONTENTS.strip())
+        with closing(pyexiv2.Image(str(sidecar))) as img:
+            img.modify_xmp({'Xmp.dc.title': title, 'Xmp.xmp.Label': 'sidecar'})
+
+    meta = BaseMetadata(path)
+    meta.update({'Xmp.xmp.Rating': '5'})
+    meta.write()
+    assert 'Xmp.xmp.Rating' not in meta.embedded_xmp
+    assert 'Xmp.xmp.Rating' not in meta.sidecar_xmp
+    assert meta.xmp['Xmp.dc.title'] == title
+    with closing(pyexiv2.Image(str(path))) as img:
+        embedded = img.read_xmp()
+    with closing(pyexiv2.Image(str(sidecar))) as img:
+        separate = img.read_xmp()
+    assert embedded['Xmp.xmp.Rating'] == separate['Xmp.xmp.Rating'] == '5'
+    assert embedded['Xmp.dc.title'] == title
+    assert embedded['Xmp.xmp.Label'] == 'embedded'
+    if existing:
+        assert separate['Xmp.dc.title'] == title
+        assert separate['Xmp.xmp.Label'] == 'sidecar'
+    else:
+        assert 'Xmp.xmp.Label' not in separate
+        assert 'Xmp.dc.title' not in separate
+
+
+@pytest.mark.parametrize('suffix', ['.jpg', '.ORF', '.gif', '.xmp'])
+@pytest.mark.parametrize('delete', [True, False])
+def test_write__sidecar_mapped_fields(tmp_path: Path, suffix: str, delete: bool) -> None:
+    path = tmp_path / f'photo{suffix}'
+    if suffix == '.ORF':
+        shutil.copy(SAMPLE_DATA_DIR / 'raw_without_sidecar.ORF', path)
+    elif suffix != '.xmp':
+        Image.new('RGB', (4, 4)).save(path)
+
+    sidecar = path.with_suffix('.xmp')
+    sidecar.write_text(base.NEW_XMP_CONTENTS.strip())
+    unchanged = {
+        'Xmp.exif.DateTimeOriginal': '2021-03-10T12:09:58',
+        'Xmp.tiff.Model': 'E-M1MarkII',
+        'Xmp.exif.GPSAltitude': '250/1',
+        'Xmp.photoshop.City': 'Ames',
+        'Xmp.dc.title': {'lang="x-default"': 'Title', 'lang="de-DE"': 'Titel'},
+        'Xmp.dc.creator': ['Someone'],
+    }
+    with closing(pyexiv2.Image(str(sidecar))) as img:
+        img.modify_xmp(
+            {
+                **unchanged,
+                'Xmp.exif.GPSLatitude': '12,0.0N',
+                'Xmp.exif.GPSLongitude': '13,0.0E',
+                'Xmp.dc.subject': ['taxon 42'],
+            }
+        )
+    replacements = {
+        'Xmp.exif.GPSLatitude': '41,30.0N',
+        'Xmp.exif.GPSLongitude': '90,30.0W',
+        'Xmp.dc.subject': ['taxon 54'],
+    }
+    meta = BaseMetadata(path)
+    meta.update(dict.fromkeys(replacements) if delete else replacements)
+    meta.write()
+    with closing(pyexiv2.Image(str(sidecar))) as img:
+        xmp = img.read_xmp()
+    for key, value in unchanged.items():
+        assert xmp[key] == value
+    for key, value in replacements.items():
+        if delete:
+            assert key not in xmp
+        else:
+            assert xmp[key] == value
+
+
+def test_write__oversized_xmp(tmp_path: Path) -> None:
+    path = tmp_path / 'photo.jpg'
+    shutil.copy(DEMO_IMAGE, path)
+    meta = BaseMetadata(path)
+    meta.update(
+        {
+            'Xmp.xmp.Label': 'x' * 70_000,
+            'Exif.Image.Make': 'changed',
+            'Iptc.Application2.City': 'changed',
+        }
+    )
+    with pytest.raises(base.MetadataWriteError, match=path.name) as exc:
+        meta.write()
+    assert isinstance(exc.value.__cause__, RuntimeError)
+    assert not exc.value.saved
+    assert path.read_bytes() == DEMO_IMAGE.read_bytes()
+    assert not meta.has_sidecar
+
+
+@pytest.mark.parametrize('failure', ['open', 'exif', 'sidecar'])
+def test_write__failure_reports_saved_formats(tmp_path: Path, failure: str) -> None:
+    path = tmp_path / 'photo.jpg'
+    Image.new('RGB', (4, 4)).save(path)
+    meta = BaseMetadata(path)
+    meta.update({'Xmp.xmp.Label': 'saved', 'Exif.Image.Make': 'camera'})
+    if failure == 'open':
+        path.unlink()
+    elif failure == 'sidecar':
+        meta.sidecar_path.mkdir()
+
+    if failure == 'exif':
+        with patch.object(pyexiv2.Image, 'modify_exif', side_effect=RuntimeError('write failed')):
+            with pytest.raises(base.MetadataWriteError) as exc:
+                meta.write()
+    else:
+        with pytest.raises(base.MetadataWriteError) as exc:
+            meta.write()
+
+    error = exc.value
+    assert error.path == (meta.sidecar_path if failure == 'sidecar' else path)
+    assert str(error.path) in str(error)
+    assert isinstance(error.__cause__, (OSError, RuntimeError))
+    if failure == 'open':
+        assert not error.saved
+    else:
+        assert (path, 'XMP') in error.saved
+        assert 'XMP' in str(error) and str(path) in str(error)
+        assert BaseMetadata(path).xmp['Xmp.xmp.Label'] == 'saved'
+        assert ((path, 'EXIF') in error.saved) is (failure == 'sidecar')
+
+
+def test_write__lang_alt_values(tmp_path: Path) -> None:
+    """Tags with values in multiple languages are written with all languages"""
+    path = tmp_path / 'photo.jpg'
+    Image.new('RGB', (4, 4)).save(path)
+    title = {'lang="x-default"': 'Title', 'lang="de-DE"': 'Titel'}
+    meta = BaseMetadata(path)
+    meta.update({'Xmp.dc.title': title})
+    meta.write()
+    assert BaseMetadata(path).embedded_xmp['Xmp.dc.title'] == title
+    assert BaseMetadata(path).sidecar_xmp['Xmp.dc.title'] == title
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_write__sidecar_disabled(tmp_path: Path, existing: bool) -> None:
+    """With sidecar writes disabled, a new sidecar isn't created, but an existing one is updated"""
+    path = tmp_path / 'photo.jpg'
+    Image.new('RGB', (4, 4)).save(path)
+    sidecar = path.with_suffix('.xmp')
+    if existing:
+        sidecar.write_text(base.NEW_XMP_CONTENTS.strip())
+        with closing(pyexiv2.Image(str(sidecar))) as img:
+            img.modify_xmp({'Xmp.xmp.Label': 'old'})
+
+    meta = BaseMetadata(path)
+    meta.update({'Xmp.xmp.Label': 'new'})
+    meta.write(write_sidecar=False)
+
+    updated = BaseMetadata(path)
+    assert updated.embedded_xmp['Xmp.xmp.Label'] == 'new'
+    assert updated.xmp['Xmp.xmp.Label'] == 'new'
+    assert sidecar.is_file() is existing
+
+
+def test_check_read_error__new_exception(tmp_path: Path) -> None:
+    """Each check raises a new exception, so the stored error's traceback doesn't grow"""
+    path = tmp_path / 'photo.jpg'
+    path.write_bytes(b'unreadable')
+    meta = BaseMetadata(path)
+    errors = []
+    for _ in range(2):
+        with pytest.raises(base.MetadataReadError) as exc:
+            meta.check_read_error()
+        errors.append(exc.value)
+
+    assert errors[0] is not errors[1]
+    assert all(error.path == path for error in errors)
+    assert meta.read_error is not None
+    assert meta.read_error.__traceback__ is None
+
+
+def test_read_metadata__both_sources_unreadable(tmp_path: Path) -> None:
+    """If the image and sidecar are both unreadable, the image's error is kept"""
+    path = tmp_path / 'photo.jpg'
+    path.write_bytes(b'unreadable')
+    path.with_suffix('.xmp').write_bytes(b'unreadable')
+    read_error = BaseMetadata(path).read_error
+    assert read_error is not None
+    assert read_error.path == path
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        base.MetadataReadError(Path('photo.jpg'), RuntimeError('read failed')),
+        base.MetadataWriteError(
+            Path('photo.xmp'), RuntimeError('write failed'), [(Path('photo.jpg'), 'XMP')]
+        ),
+    ],
+    ids=['read', 'write'],
+)
+def test_metadata_error__pickle(error: base.MetadataReadError | base.MetadataWriteError) -> None:
+    assert isinstance(error, base.MetadataError)
+    copied = pickle.loads(pickle.dumps(error))
+    assert type(copied) is type(error)
+    assert copied.path == error.path
+    assert str(copied) == str(error)

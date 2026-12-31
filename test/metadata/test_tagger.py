@@ -1,6 +1,7 @@
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -8,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pyexiv2
 import pytest
+from PIL import Image
 from pyinaturalist import Observation, Taxon
 
 from naturtag.metadata import DerivedMetadata, KeywordMetadata
@@ -278,11 +280,11 @@ def _client(observation: Observation) -> MagicMock:
     return MagicMock(from_id=MagicMock(return_value=observation))
 
 
-def _read_file(path: Path) -> tuple[dict, dict]:
-    """Read EXIF and XMP from a single file, without merging in a sidecar"""
+def _read_file(path: Path) -> tuple[dict, dict, dict]:
+    """Read EXIF, IPTC and XMP from a single file, without merging in a sidecar"""
     img = pyexiv2.Image(str(path))
     try:
-        return img.read_exif(), img.read_xmp()
+        return img.read_exif(), img.read_iptc(), img.read_xmp()
     finally:
         img.close()
 
@@ -330,17 +332,18 @@ def test_tag_images__write_settings(
     """Only the metadata formats enabled in settings are written"""
     for key, value in overrides.items():
         setattr(settings, key, value)
-    original_exif, _ = _read_file(image_path)
+    original_exif, original_iptc, _ = _read_file(image_path)
 
     tag_images([image_path], client=_client(OBSERVATION), settings=settings)
 
     sidecar_path = image_path.with_suffix('.xmp')
     assert sidecar_path.is_file() is sidecar_written
     if sidecar_written:
-        assert _observation_id(_read_file(sidecar_path)[1]) == str(OBSERVATION.id)
-    exif, xmp = _read_file(image_path)
+        assert _observation_id(_read_file(sidecar_path)[2]) == str(OBSERVATION.id)
+    exif, iptc, xmp = _read_file(image_path)
     assert (_observation_id(xmp) == str(OBSERVATION.id)) is xmp_written
     assert (exif != original_exif) is exif_written
+    assert (iptc != original_iptc) is settings.iptc
     if not any([xmp_written, exif_written]):
         assert image_path.read_bytes() == DEMO_IMAGE.read_bytes()
 
@@ -353,7 +356,7 @@ def test_tag_images__raw(tmp_path, settings):
     tag_images([raw_path], client=_client(OBSERVATION), settings=settings)
 
     assert raw_path.read_bytes() == DEMO_RAW.read_bytes()
-    assert _observation_id(_read_file(raw_path.with_suffix('.xmp'))[1]) == str(OBSERVATION.id)
+    assert _observation_id(_read_file(raw_path.with_suffix('.xmp'))[2]) == str(OBSERVATION.id)
     assert DerivedMetadata(raw_path).observation_id == OBSERVATION.id
 
 
@@ -361,7 +364,12 @@ def test_tag_images__retag_removes_stale_dwc(image_path, settings):
     """Re-tagging an image with a taxon only removes DwC tags from the previous observation, from
     both the image and its sidecar
     """
-    shutil.copy(DEMO_IMAGE.with_suffix('.xmp'), image_path.with_suffix('.xmp'))
+    sidecar = image_path.with_suffix('.xmp')
+    shutil.copy(DEMO_IMAGE.with_suffix('.xmp'), sidecar)
+    foreign = {'Xmp.dcterms.rights': 'Copyright photographer', 'Xmp.dwc.fieldNotes': 'Meadow'}
+    meta = DerivedMetadata(image_path)
+    meta.update(foreign)
+    meta.write()
     tag_images([image_path], client=_client(OBSERVATION), settings=settings)
 
     taxon_only = Observation(taxon=SUBSPECIES)
@@ -372,9 +380,13 @@ def test_tag_images__retag_removes_stale_dwc(image_path, settings):
     meta = DerivedMetadata(image_path)
     assert meta.observation_id is None
     assert meta.taxon_id == SUBSPECIES.id
-    assert _dwc_keys(meta.xmp) == expected_keys
-    assert _dwc_keys(_read_file(image_path)[1]) == expected_keys
-    assert _dwc_keys(_read_file(image_path.with_suffix('.xmp'))[1]) == expected_keys
+    for path in (image_path, sidecar):
+        xmp = _read_file(path)[2]
+        for key, value in foreign.items():
+            assert xmp[key] == value
+        # The demo files also contain legacy terms outside the converter's current output.
+        legacy = {'Xmp.dwc.captive', 'Xmp.dwc.inaturalistLogin', 'Xmp.dwc.occurrenceDetails'}
+        assert _dwc_keys(xmp) - legacy - foreign.keys() == expected_keys
     assert meta.xmp['Xmp.dwc.scientificName'] == 'Canis familiaris dingo'
 
 
@@ -402,3 +414,86 @@ def test_refresh_tags__untagged(tmp_path, settings):
     assert refresh_tags([raw_path], client=client, settings=settings) == []
     client.from_id.assert_not_called()
     assert not raw_path.with_suffix('.xmp').exists()
+
+
+@pytest.mark.parametrize('refresh', [False, True])
+def test_unreadable_sidecar(image_path: Path, settings: Settings, refresh: bool) -> None:
+    sidecar = image_path.with_suffix('.xmp')
+    sidecar.write_bytes(b'unreadable')
+    client = _client(OBSERVATION)
+    operation = refresh_tags if refresh else tag_images
+    assert operation([image_path], client=client, settings=settings) == []
+    if refresh:
+        client.from_id.assert_not_called()
+    assert image_path.read_bytes() == DEMO_IMAGE.read_bytes()
+    assert sidecar.read_bytes() == b'unreadable'
+
+
+@pytest.mark.parametrize('suffix', ['.ORF', '.gif', '.XMP'])
+@pytest.mark.parametrize('embedded, xmp', [(True, True), (True, False), (False, False)])
+def test_sidecar_only_destinations(
+    tmp_path: Path, settings: Settings, suffix: str, embedded: bool, xmp: bool
+) -> None:
+    path = tmp_path / f'photo{suffix}'
+    sidecar = path.with_suffix('.xmp')
+    if suffix == '.ORF':
+        shutil.copy(DEMO_RAW, path)
+    elif suffix == '.gif':
+        Image.new('RGB', (4, 4)).save(path)
+    else:
+        sidecar = path
+        shutil.copy(DEMO_IMAGE.with_suffix('.xmp'), path)
+    before = path.read_bytes()
+    settings.sidecar = False
+    settings.exif = settings.iptc = embedded
+    settings.xmp = xmp
+    for refresh, taxon in [(False, SPECIES), (True, SUBSPECIES)]:
+        operation = refresh_tags if refresh else tag_images
+        client = _client(Observation(id=OBSERVATION.id, taxon=taxon))
+        results = operation([path], client=client, settings=settings)
+        assert [meta.image_path for meta in results] == [path]
+        if path != sidecar:
+            assert path.read_bytes() == before
+        written = _read_file(sidecar)[2]
+        assert _observation_id(written) == str(OBSERVATION.id)
+        assert written['Xmp.dwc.scientificName'] == taxon.name
+        meta = DerivedMetadata(path)
+        assert not (meta.embedded_xmp or meta.embedded_exif or meta.embedded_iptc)
+        assert meta.sidecar_xmp == written
+
+
+@pytest.mark.parametrize('suffix', ['.png', '.WEBP'])
+def test_tag_images__embedded_formats(tmp_path: Path, settings: Settings, suffix: str) -> None:
+    path = tmp_path / f'photo{suffix}'
+    Image.new('RGB', (4, 4)).save(path)
+    assert tag_images([path], client=_client(OBSERVATION), settings=settings)
+    exif, iptc, xmp = _read_file(path)
+    assert exif['Exif.GPSInfo.GPSLatitudeRef'] == 'N'
+    assert bool(iptc) is (suffix == '.png')
+    assert _observation_id(xmp) == str(OBSERVATION.id)
+    assert _observation_id(_read_file(path.with_suffix('.xmp'))[2]) == str(OBSERVATION.id)
+
+
+@pytest.mark.parametrize('refresh', [False, True])
+def test_iptc_only_mixed_batch(image_path: Path, settings: Settings, refresh: bool) -> None:
+    webp = image_path.with_suffix('.webp')
+    Image.new('RGB', (4, 4)).save(webp)
+    with closing(pyexiv2.Image(str(webp))) as img:
+        img.modify_xmp({'Xmp.dc.subject': ['inat:taxon_id=42']})
+    before = webp.read_bytes()
+    settings.xmp = settings.exif = settings.sidecar = False
+    settings.iptc = True
+    operation = refresh_tags if refresh else tag_images
+    results = operation([webp, image_path], client=_client(OBSERVATION), settings=settings)
+    assert [meta.image_path for meta in results] == [image_path]
+    assert webp.read_bytes() == before
+    assert not webp.with_suffix('.xmp').exists()
+    assert _observation_id(_read_file(image_path)[1]) == str(OBSERVATION.id)
+
+
+def test_tag_images__no_destination(image_path: Path, settings: Settings) -> None:
+    settings.exif = settings.iptc = settings.xmp = settings.sidecar = False
+    assert not tag_images([image_path], client=_client(OBSERVATION), settings=settings)
+    assert image_path.read_bytes() == DEMO_IMAGE.read_bytes()
+    assert not image_path.with_suffix('.xmp').exists()
+    assert tag_images([], client=_client(OBSERVATION), settings=settings)[0].summary

@@ -9,6 +9,10 @@
 * Improve image loading speed and memory usage
 * Fix incorrect EXIF coordinates in the Eastern Hemisphere
 * Fix leftover Darwin Core metadata when re-tagging an image
+* Preserve unrelated tags and multilingual titles when editing images and XMP sidecars
+* Fix sidecar edits that restored old coordinates and keywords
+* Save GIF tags in XMP sidecars and skip unsupported IPTC writes on WebP
+* Prevent writes after metadata read failures and report incomplete writes
 
 **UI**
 * Improve responsiveness during searches, downloads, and other background tasks
