@@ -39,6 +39,9 @@ def _add_image(controller, mock_app, path: Path, loaded: bool = True):
     """Add an image to the gallery, and optionally finish loading it"""
     mock_app._futures.clear()
     controller.gallery.load_images([path])
+    (scan,) = mock_app._futures
+    mock_app._futures.clear()
+    scan.on_result.emit(scan.run())
     (signals,) = mock_app._futures
     if loaded:
         signals.on_result.emit((QImage(10, 10, QImage.Format_RGB32), _state('Loaded'), None))
@@ -135,13 +138,69 @@ def test_writes_only_queue_for_shared_files(
 ) -> None:
     """An unrelated file can proceed while a RAW and JPEG sharing an XMP file take turns."""
     jpg, raw, other = (tmp_path / name for name in ('a.jpg', 'a.orf', 'b.jpg'))
-    controller.gallery.model.add_paths([jpg, raw, other])
+    model = controller.gallery.model
+    for operation in model.add_paths([jpg, raw, other]).values():
+        model.apply_load(operation, None, _state(), None)
     controller.select_taxon(_make_taxon())
     controller.run()
 
     assert [job.kwargs['image_path'] for job in mock_app._futures] == [jpg, other]
     mock_app._futures[0].on_finished.emit()
     assert mock_app._futures[-1].kwargs['image_path'] == raw
+
+
+def _run_tasks(mock_app: QApplication) -> int:
+    """Run all scheduled tasks in order, including any started when an earlier one finishes"""
+    count = 0
+    while mock_app._futures:
+        task = mock_app._futures.pop(0)
+        task.on_result.emit(task.run())
+        task.on_finished.emit()
+        count += 1
+    return count
+
+
+def test_source_looked_up_once_per_batch(
+    controller: ImageController, mock_app: QApplication, tmp_path: Path
+) -> None:
+    """Images tagged or refreshed in one batch share a single observation/taxon lookup"""
+    taxon = _make_taxon(id=101)
+    mock_app.client.from_id.return_value = Observation(taxon=taxon)
+    for name in ('a.jpg', 'b.jpg'):
+        path = tmp_path / name
+        Image.new('RGB', (64, 64)).save(path)
+        _add_image(controller, mock_app, path)
+    controller.select_taxon(taxon)
+
+    controller.run()
+    assert _run_tasks(mock_app) == 2
+    mock_app.client.from_id.assert_called_once_with(None, taxon.id)
+    assert all(m.taxon_id == taxon.id for m in map(DerivedMetadata, tmp_path.glob('*.jpg')))
+
+    mock_app.client.from_id.reset_mock()
+    controller.refresh()
+    assert _run_tasks(mock_app) == 2
+    mock_app.client.from_id.assert_called_once_with(None, taxon.id)
+
+
+def test_stop_writes(controller: ImageController, mock_app: QApplication, image_path: Path) -> None:
+    """After writes are stopped, a finishing write doesn't start the next one, and no new writes
+    are queued
+    """
+    _add_image(controller, mock_app, image_path)
+    controller.select_taxon(_make_taxon())
+    controller.run()
+    controller.run()
+    assert controller.pending_writes == 2
+
+    controller.stop_writes()
+    assert controller.pending_writes == 1
+    controller.run()
+    (task,) = mock_app._futures
+    task.on_finished.emit()
+
+    assert len(mock_app._futures) == 1
+    assert controller.pending_writes == 0
 
 
 @pytest.mark.parametrize('success', [True, False])
@@ -398,15 +457,17 @@ def test_tag_result__removed_image(controller, mock_app, image_path):
 # --- Refresh ---
 
 
-def test_refresh__still_loading(controller, mock_app, image_path):
-    """Refresh waits until images have finished loading"""
+@pytest.mark.parametrize('method', ['run', 'refresh'])
+def test_still_loading(controller, mock_app, image_path, method):
+    """Tags aren't written until images have finished loading"""
     _add_image(controller, mock_app, image_path, loaded=False)
     on_message = MagicMock()
     controller.on_message.connect(on_message)
 
-    controller.refresh()
+    controller.selected_taxon_id = 42
+    getattr(controller, method)()
 
-    on_message.assert_any_call('Images are still loading; refresh again after they finish')
+    on_message.assert_any_call(f'Images are still loading; {method} again after they finish')
     mock_app.threadpool.schedule.assert_not_called()
 
 
@@ -518,3 +579,38 @@ def test_select_by_id__clear_then_late_result(controller, mock_app, source):
     lookup.on_result.emit(_make_source(source, 1))
 
     assert _selected(controller) == (None, None)
+
+
+@pytest.mark.parametrize('superseded', [False, True])
+@pytest.mark.parametrize(
+    'signal, value, message',
+    [
+        ('on_result', None, '{} 1 not found'),
+        ('on_error', OSError('offline'), 'Failed to load {} 1'),
+    ],
+    ids=['not_found', 'error'],
+)
+@pytest.mark.parametrize(
+    'method, name',
+    [('select_taxon_by_id', 'Taxon'), ('select_observation_by_id', 'Observation')],
+    ids=['taxon', 'observation'],
+)
+def test_select_by_id__failed(
+    controller, mock_app, method, name, signal, value, message, superseded
+):
+    """Show a message if a record doesn't exist or can't be loaded, unless the lookup was superseded"""
+    mock_app._futures.clear()
+    getattr(controller, method)(1)
+    lookup = mock_app._futures[-1]
+    if superseded:
+        getattr(controller, method)(2)
+    on_message = MagicMock()
+    controller.on_message.connect(on_message)
+
+    getattr(lookup, signal).emit(value)
+
+    if superseded:
+        on_message.assert_not_called()
+    else:
+        on_message.assert_called_once_with(message.format(name))
+    assert not controller.has_selection

@@ -81,7 +81,7 @@ class TaxonController(BaseController):
         # Supersede any pending lookups, even if this taxon is already selected. Results are
         # matched by request rather than by ID, since the API may return a different ID (for
         # merged or synonym taxa).
-        on_result = self._taxon_requests.bind(self._apply_taxon)
+        self._taxon_requests.new()
         if self.selected_taxon and self.selected_taxon.id == taxon_id:
             return
 
@@ -89,11 +89,12 @@ class TaxonController(BaseController):
         self.info(f'Loading taxon {taxon_id}')
         client = self.app.client
         self.app.threadpool.cancel(group='taxonomy')
-        self.app.threadpool.schedule(
+        self.lookup(
             lambda: client.taxa(taxon_id, locale=self.app.settings.locale),
-            priority=Priority.HIGH,
+            requests=self._taxon_requests,
+            on_result=self._apply_taxon,
+            description=f'Taxon {taxon_id}',
             group='taxonomy',
-            on_result=on_result,
         )
 
     @Slot(Taxon)
@@ -185,12 +186,12 @@ class TaxonTabs(QTabWidget):
 
         app.threadpool.schedule(
             get_recent_taxa,
-            priority=Priority.LOW,
+            priority=Priority.NORMAL,
             on_result=self.display_recent,
         )
         app.threadpool.schedule(
             self.get_user_observed_taxa,
-            priority=Priority.LOW,
+            priority=Priority.NORMAL,
             on_result=self.display_observed,
         )
 
@@ -213,16 +214,23 @@ class TaxonTabs(QTabWidget):
     @Slot(list)
     def display_recent(self, taxa: list[Taxon]):
         """After fetching taxon records for recent and frequent, add info cards for them in the
-        appropriate tabs
+        appropriate tabs.
+
+        Taxa may have been viewed while the records were being fetched, so the lists are built
+        from the current history, using taxa that are already displayed for any that weren't
+        fetched. IDs that still have no taxon record are skipped.
         """
-        taxa_by_id = {t.id: t for t in taxa}
+        displayed = [*self.recent.model().items, *self.frequent.model().items]
+        taxa_by_id = {t.id: t for t in (*displayed, *taxa)}
         self.recent.set_items([taxa_by_id.get(taxon_id) for taxon_id in self.user_taxa.top_history])
 
         # Add counts to taxon cards in 'Frequent' tab, for sorting later
-        def get_taxon_count(taxon_id: int) -> TaxonCount:
-            taxon = TaxonCount.copy(taxa_by_id[taxon_id])
-            taxon.count = self.user_taxa.view_count(taxon_id)
-            return taxon
+        def get_taxon_count(taxon_id: int) -> Optional[TaxonCount]:
+            if (taxon := taxa_by_id.get(taxon_id)) is None:
+                return None
+            taxon_count = TaxonCount.copy(taxon)
+            taxon_count.count = self.user_taxa.view_count(taxon_id)
+            return taxon_count
 
         self.frequent.set_items(
             [get_taxon_count(taxon_id) for taxon_id in self.user_taxa.top_frequent]
@@ -233,7 +241,7 @@ class TaxonTabs(QTabWidget):
         """After fetching observation taxon counts for the user, add info cards for them"""
         self.observed.set_items(list(taxon_counts)[:MAX_DISPLAY_OBSERVED])
         self.user_taxa.update_observed(taxon_counts)
-        self.user_taxa.write()
+        get_app().state_saver.save()
 
     @Slot(Taxon)
     def update_history(self, taxon: Taxon):

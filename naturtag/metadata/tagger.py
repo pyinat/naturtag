@@ -6,7 +6,8 @@
 # TODO: Include eol:dataObject info (metadata for an individual observation photo)
 from collections.abc import Iterator
 from logging import getLogger
-from typing import Iterable, Optional
+from threading import Lock
+from typing import Iterable, Optional, Protocol
 
 from pyinaturalist import Observation
 
@@ -17,6 +18,64 @@ from naturtag.utils import get_valid_image_paths
 
 logger = getLogger().getChild(__name__)
 
+#: Observation and taxon IDs to look up
+LookupKey = tuple[Optional[int], Optional[int]]
+
+
+class ObservationSource(Protocol):
+    """Looks up an observation and/or taxon by ID, like :py:meth:`.iNatDbClient.from_id`"""
+
+    def from_id(
+        self, observation_id: Optional[int] = None, taxon_id: Optional[int] = None
+    ) -> Optional[Observation]: ...
+
+
+class SourceLookup:
+    """Looks up each observation and/or taxon only once, for a batch of images that are tagged or
+    refreshed from multiple threads (thread-safe). Lookups for different IDs can run at the same
+    time, and a lookup for IDs that are already being looked up waits for that result.
+
+    Results are shared between threads, so they must be treated as read-only. Errors are cached
+    too, so a failed lookup isn't repeated for each image.
+
+    Args:
+        client: Client to use for lookups
+    """
+
+    def __init__(self, client: ObservationSource):
+        self.client = client
+        self._lock = Lock()
+        self._key_locks: dict[LookupKey, Lock] = {}
+        self._results: dict[LookupKey, Optional[Observation] | Exception] = {}
+
+    def from_id(
+        self, observation_id: Optional[int] = None, taxon_id: Optional[int] = None
+    ) -> Optional[Observation]:
+        """Get an observation and/or taxon by ID, from an earlier lookup if possible
+
+        Raises:
+            LookupError: If an earlier lookup for the same IDs failed
+        """
+        key = (observation_id, taxon_id)
+        with self._lock:
+            key_lock = self._key_locks.setdefault(key, Lock())
+        with key_lock:
+            if key not in self._results:
+                try:
+                    self._results[key] = self.client.from_id(observation_id, taxon_id)
+                # Any client error is cached and re-raised, so it isn't suppressed
+                except Exception as e:
+                    self._results[key] = e
+                    raise
+            result = self._results[key]
+
+        if isinstance(result, Exception):
+            # Raise a new exception, rather than raising the shared one again from each thread
+            raise LookupError(
+                f'Lookup failed for observation {observation_id}, taxon {taxon_id}'
+            ) from result
+        return result
+
 
 def tag_images(
     image_paths: Iterable[PathOrStr],
@@ -24,7 +83,7 @@ def tag_images(
     taxon_id: Optional[int] = None,
     recursive: bool = False,
     include_sidecars: bool = False,
-    client: Optional[iNatDbClient] = None,
+    client: Optional[ObservationSource] = None,
     settings: Optional[Settings] = None,
 ) -> list[DerivedMetadata]:
     """
@@ -67,7 +126,7 @@ def _tag_images_iter(
     taxon_id: Optional[int] = None,
     recursive: bool = False,
     include_sidecars: bool = False,
-    client: Optional[iNatDbClient] = None,
+    client: Optional[ObservationSource] = None,
     settings: Optional[Settings] = None,
 ) -> Iterator[DerivedMetadata]:
     """Same as :py:func:`tag_images`, but returns an iterator"""
@@ -78,19 +137,20 @@ def _tag_images_iter(
     if not observation:
         return
 
-    inat_metadata = DerivedMetadata().from_observation(
-        observation,
-        common_names=settings.common_names,
-        hierarchical=settings.hierarchical,
-    )
+    def _from_observation(metadata: DerivedMetadata) -> DerivedMetadata:
+        return metadata.from_observation(
+            observation,
+            common_names=settings.common_names,
+            hierarchical=settings.hierarchical,
+        )
+
     if not image_paths:
-        yield inat_metadata
+        yield _from_observation(DerivedMetadata())
         return
 
-    def _tag_image(
-        image_path,
-    ):
-        img_metadata = DerivedMetadata(image_path).merge(inat_metadata)
+    def _tag_image(image_path):
+        # Update existing metadata in place, so any stale DwC tags from previous tagging are removed
+        img_metadata = _from_observation(DerivedMetadata(image_path))
         img_metadata.write(
             write_exif=settings.exif,
             write_iptc=settings.iptc,
@@ -150,12 +210,13 @@ def _refresh_tags_iter(
 
 
 def refresh_metadata_tags(
-    metadata: DerivedMetadata, client: iNatDbClient, settings: Settings
+    metadata: DerivedMetadata, client: ObservationSource, settings: Settings
 ) -> Optional[DerivedMetadata]:
     """Refresh existing metadata for a single image
 
     Returns:
-        Updated metadata if existing IDs were found, otherwise ``None``
+        Updated metadata if existing IDs were found and their records could be looked up,
+        otherwise ``None``
     """
     if not metadata.has_observation and not metadata.has_taxon:
         logger.debug(f'No IDs found in {metadata.image_path}')
@@ -164,6 +225,12 @@ def refresh_metadata_tags(
     logger.debug(f'Refreshing tags for {metadata.image_path}')
     settings = settings or Settings.read()
     observation = client.from_id(metadata.observation_id, metadata.taxon_id)
+    if not observation:
+        logger.warning(
+            f'No records found for observation {metadata.observation_id}, '
+            f'taxon {metadata.taxon_id}; skipping {metadata.image_path}'
+        )
+        return None
     metadata.from_observation(
         observation,
         common_names=settings.common_names,

@@ -1,7 +1,7 @@
 import re
 from logging import getLogger
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import pyexiv2
 from pyexiv2 import Image
@@ -30,6 +30,8 @@ class BaseMetadata:
     def __init__(self, image_path: PathOrStr = ''):
         self.image_path = Path(image_path)
         self.exif, self.iptc, self.xmp = self.read_metadata()
+        # XMP tags to delete from the image and sidecar on the next write
+        self.deleted_xmp: set[str] = set()
 
     def read_metadata(self):
         """Read all formats of metadata from image + sidecar file"""
@@ -138,6 +140,14 @@ class BaseMetadata:
         self.iptc.update(_filter_tags('Iptc.'))
         self.xmp.update(_filter_tags('Xmp.'))
 
+    def delete_xmp(self, keys: Iterable[str]):
+        """Remove XMP tags. They will also be deleted from the image and sidecar on the next write,
+        unless they are set again first.
+        """
+        for key in list(keys):
+            self.xmp.pop(key, None)
+            self.deleted_xmp.add(key)
+
     def write(
         self,
         write_exif: bool = True,
@@ -147,6 +157,8 @@ class BaseMetadata:
     ):
         """Write current metadata to image and sidecar"""
         fixed_xmp = self._fix_xmp()
+        # pyexiv2 deletes tags with a value of None
+        xmp_changes = {**dict.fromkeys(self.deleted_xmp - fixed_xmp.keys()), **fixed_xmp}
         if self.is_sidecar or self.is_raw:
             _create_sidecar_stub(self.metadata_path)
 
@@ -162,23 +174,23 @@ class BaseMetadata:
                 if write_iptc:
                     img.modify_iptc(self.iptc)
                 if write_xmp:
-                    img.modify_xmp(fixed_xmp)
+                    img.modify_xmp(xmp_changes)
                     _fix_xmp_bag_types(img)
             finally:
                 img.close()
 
         # Write sidecar for non-RAW files (RAW already wrote to sidecar via metadata_path)
         if write_sidecar and not self.is_sidecar and not self.is_raw:
-            self._write_sidecar(fixed_xmp)
+            self._write_sidecar(xmp_changes)
 
-    def _write_sidecar(self, fixed_xmp: dict):
+    def _write_sidecar(self, xmp_changes: dict):
         logger.info(f'Writing metadata to {self.sidecar_path}')
         _create_sidecar_stub(self.sidecar_path)
         sidecar_img = self._read_exiv2_image(self.sidecar_path)
         if sidecar_img is None:
             return
         try:
-            sidecar_img.modify_xmp(fixed_xmp)
+            sidecar_img.modify_xmp(xmp_changes)
             _fix_xmp_bag_types(sidecar_img)
         finally:
             sidecar_img.close()

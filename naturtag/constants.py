@@ -1,7 +1,7 @@
 # ruff: noqa: F401
 from enum import IntEnum
 from pathlib import Path
-from typing import Optional, Union
+from typing import Literal, Optional, Union
 
 from platformdirs import user_data_dir
 from pyinaturalist.constants import ICONIC_TAXA, RANKS, Dimensions, IntOrStr
@@ -36,6 +36,10 @@ class Priority(IntEnum):
     LOW = 0
     NORMAL = 1
     HIGH = 2
+
+
+#: Thread pool to run a task on; see :py:class:`.ThreadPool`
+PoolName = Literal['main', 'network', 'background']
 
 
 # Project info

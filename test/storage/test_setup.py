@@ -4,15 +4,19 @@ import sqlite3
 import tarfile
 from collections.abc import Iterator
 from contextlib import closing
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 import requests
+from pyinaturalist import Taxon
+from pyinaturalist_convert.db import save_taxa
 from requests_mock import Mocker
 
 from naturtag.constants import TAXON_DB_URL
+from naturtag.storage import AppState
 from naturtag.storage.setup import _download_taxon_db, _load_taxon_db, _taxon_table_populated, setup
 
 
@@ -120,6 +124,32 @@ def test_setup__overwrite_drops_correct_tables_and_recreates(mock_setup_deps, db
     mock_conn.execute.assert_has_calls(expected_drops, any_order=False)
     mock_setup_deps['create_tables'].assert_called_once_with(db_path)
     mock_setup_deps['load_taxon_db'].assert_called_once_with(db_path, False)
+
+
+def test_setup__recover_from_failed_overwrite(db_path):
+    """If overwriting fails after tables are dropped, the next startup runs setup again, even if
+    individual taxa were saved in the meantime
+    """
+    with patch('naturtag.storage.setup._load_taxon_db'):
+        state = setup(db_path)
+    state.sync_started_at = datetime.now(timezone.utc)
+    state.set_obs_checkpoint()
+    state.write()
+
+    with (
+        patch('naturtag.storage.setup._load_taxon_db', side_effect=OSError('disk full')),
+        pytest.raises(OSError),
+    ):
+        setup(db_path, overwrite=True)
+    state = AppState.read(db_path)
+    assert state.setup_complete is False
+    assert state.last_obs_check is None
+
+    save_taxa([Taxon(id=1, name='taxon', rank='species')], db_path)
+    with patch('naturtag.storage.setup._load_taxon_db') as mock_load:
+        state = setup(db_path)
+    mock_load.assert_called_once()
+    assert state.setup_complete is True
 
 
 def test_setup__creates_parent_dirs(mock_setup_deps, tmp_path):

@@ -4,7 +4,7 @@ from importlib.metadata import version as pkg_version
 from itertools import chain
 from logging import getLogger
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 from attr import define, field
 from cattrs.preconf import json
@@ -46,6 +46,8 @@ class AppState:
     setup_complete: bool = field(default=False)
     last_obs_check: Optional[datetime] = field(default=None)
     sync_resume_id: Optional[int] = field(default=None)
+    sync_started_at: Optional[datetime] = field(default=None)
+    sync_username: Optional[str] = field(default=None)  #: User that the sync state belongs to
     prev_version: str = field(default='N/A')
     window_size: tuple[int, int] = field(default=DEFAULT_WINDOW_SIZE)
 
@@ -98,9 +100,35 @@ class AppState:
         except ValueError:
             return None
 
+    def begin_obs_sync(self, username: str):
+        """Record the start time of an observation sync. If an interrupted sync is being resumed,
+        its original start time is kept. If that's unknown, the sync starts over.
+
+        If the previous sync was for a different (or unknown) user, its checkpoint and resume point
+        don't apply, so all of this user's observations are downloaded.
+        """
+        if username != self.sync_username:
+            self.sync_username = username
+            self.last_obs_check = None
+            self.sync_resume_id = None
+        if self.sync_resume_id is None or self.sync_started_at is None:
+            self.sync_resume_id = None
+            self.sync_started_at = datetime.now(timezone.utc).replace(microsecond=0)
+
     def set_obs_checkpoint(self):
-        self.last_obs_check = datetime.now(timezone.utc).replace(microsecond=0)
-        self.write()
+        """After a complete observation sync, set the checkpoint to the time the sync started, so
+        the next sync includes any observations that were updated in the meantime
+        """
+        self.last_obs_check = self.sync_started_at
+        self.sync_started_at = None
+
+    def reset_obs_sync(self):
+        """Clear the observation sync checkpoint and resume point, so the next sync downloads all
+        observations again (for example, after the database is reset)
+        """
+        self.last_obs_check = None
+        self.sync_resume_id = None
+        self.sync_started_at = None
 
     def update_history(self, taxon_id: int):
         """Update history and frequent with a new or existing taxon ID"""
@@ -131,7 +159,7 @@ class AppState:
         try:
             with _get_session(db_path) as session:
                 state_json = session.execute(select(DbAppState)).first()[0].content
-        except (TypeError, OperationalError):
+        except TypeError, OperationalError:
             new_state = AppState()
             new_state.db_path = db_path
             return new_state
@@ -140,14 +168,21 @@ class AppState:
         obj.db_path = db_path
         return obj
 
+    def snapshot(self) -> dict[str, Any]:
+        """Get a serializable copy of the current state, which can be written from another thread"""
+        return JsonConverter.unstructure(self)
+
     def write(self):
         """Write app state to SQLite database. Table will be created if it doesn't exist."""
+        self.write_snapshot(self.snapshot())
+
+    def write_snapshot(self, snapshot: dict[str, Any]):
+        """Write a copy of app state from :py:meth:`snapshot`"""
         logger.debug(f'Writing app state to {self.db_path}')
         create_table(DbAppState, self.db_path)
-        state_json = JsonConverter.unstructure(self)
         with _get_session(self.db_path) as session:
             session.execute(delete(DbAppState))
-            session.add(DbAppState(content=state_json))
+            session.add(DbAppState(content=snapshot))  # type: ignore[call-arg]
             session.commit()
 
 

@@ -2,8 +2,10 @@
 
 from io import BytesIO, IOBase
 from logging import getLogger
+from os import stat_result
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from time import sleep
+from typing import TYPE_CHECKING, Callable, Optional
 
 from attr import frozen
 from PIL import Image
@@ -14,6 +16,11 @@ from naturtag.utils.image_glob import is_raw_path
 
 if TYPE_CHECKING:
     from PySide6.QtGui import QImage
+
+#: Number of times to try reading an image that's being modified
+READ_ATTEMPTS = 3
+#: Time to wait after a failed read, before checking if the image is being modified
+READ_RETRY_DELAY = 0.1
 
 logger = getLogger().getChild(__name__)
 
@@ -122,6 +129,44 @@ def load_local_image(path: Path, max_size: Optional[Dimensions] = None) -> 'QIma
     return read_qimage(path, max_size)
 
 
+def read_stable(path: Path, read: Callable[[], 'QImage']) -> tuple[stat_result, 'QImage']:
+    """Read an image file that may be modified at the same time (for example, while its metadata is
+    being written), and read it again if it changed in the meantime.
+
+    Args:
+        path: Image file path
+        read: Function that reads and decodes the file
+
+    Returns:
+        File info from before the image was read, and the image. The image may be null if it can't
+        be decoded.
+
+    Raises:
+        Exception: If the last attempt to read the image failed
+    """
+    for attempt in range(1, READ_ATTEMPTS + 1):
+        before = path.stat()
+        image: Optional['QImage'] = None
+        error: Optional[OSError] = None
+        try:
+            image = read()
+        except OSError as e:
+            error = e
+
+        # A file being written may not change for a moment, so wait before checking a failed read
+        if image is None or image.isNull():
+            sleep(READ_RETRY_DELAY)
+        after = path.stat()
+        changed = (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size)
+        if not changed or attempt == READ_ATTEMPTS:
+            break
+        logger.debug(f'{path} changed while reading; trying again')
+
+    if error is not None:
+        raise error
+    return before, image  # type: ignore[return-value]
+
+
 @frozen
 class FrameKey:
     """Identifies a decoded fullscreen image: a version of an image file, at a target size in
@@ -149,11 +194,15 @@ def load_local_frame(
     Returns:
         The frame key, and the decoded image (or ``None`` if it's already cached)
     """
-    stat = path.stat()
-    key = FrameKey(path, stat.st_mtime_ns, stat.st_size, target_size)
+
+    def get_key(stat: stat_result) -> FrameKey:
+        return FrameKey(path, stat.st_mtime_ns, stat.st_size, target_size)
+
+    key = get_key(path.stat())
     if key in cached:
         return key, None
-    return key, load_local_image(path, target_size)
+    stat, image = read_stable(path, lambda: load_local_image(path, target_size))
+    return get_key(stat), image
 
 
 def _get_orientated_image(

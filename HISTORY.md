@@ -2,40 +2,38 @@
 
 ## 0.10.0 (Unreleased)
 
-* Bundle `nt` CLI with all platform packages, and add it to PATH for Linux (deb, rpm, pacman) and Windows packages
-* The `naturtag` command now launches the GUI when run without a CLI subcommand (use `nt` for CLI only)
-* Add support for RAW image formats: tagging, viewing, and preview thumbnails
-* Add compatibility with digiKam TagsList
-* Add SBOM, checksums, and signed build provenance attestations for release packages
-* Fix parsing existing comma-separated keyword metadata
-* Fix incorrect EXIF coordinates for Eastern hemisphere
-* Fix potential resource leak when an exception occurs while writing image metadata
-* Fix bug when "Search within children" is enabled but no taxon is selected
-* Fix bug when closing the "Check for Updates" dialog before the request completes
-* Fix signal cleanup for settings menu and welcome dialog
-* Fix missed results, memory leaks, and log output from background threads, and improve log performance during heavy output
-* Fix saving Recent and Favorite directories, and keep unsaved changes when reopening the settings menu
-* Fix rank filters after changing the "all ranks" setting
-* Fix app not exiting when the settings menu or a fullscreen image is still open
-* Fix out-of-date thumbnails, observation pages, taxa, and observations occasionally replacing newer ones when loaded out of order
-* Fix icons and toggle switches keeping their previous colors after switching between light and dark mode
-* Fix observation details, comments, and taxon names containing characters like `<` or `&` displaying incorrectly, and only open web (HTTP/HTTPS) links from observation descriptions and comments
-* Support EXIF rotation
-* Improve GUI responsiveness during searches, syncs, and other operations
+**Images & metadata**
+* Add support for viewing RAW images, generating thumbnails, and tagging via XMP sidecars
+* Add support for digiKam hierarchical tags and fix parsing its flat keywords
+* Display images with the correct EXIF orientation and improve sharpness on high-DPI displays
 * Improve image loading speed and memory usage
-* Show sharper images on high-DPI displays
-* Add more keyboard navigation shortcuts for image gallery and the taxon and observation lists
+* Fix incorrect EXIF coordinates in the Eastern Hemisphere
+* Fix leftover Darwin Core metadata when re-tagging an image
 
-## 0.9.2 (Unreleased)
+**UI**
+* Improve responsiveness during searches, downloads, and other background tasks
+* Add keyboard navigation shortcuts for the image gallery, taxon lists, and observation lists
+* Fix outdated results and thumbnails appearing when quickly browsing images, taxa, and observations
+* Fix saving Recent and Favorite directories and preserving unsaved settings changes
+* Fix taxon search filters and improve error messages for failed taxon and observation lookups
+* Fix freezes and other issues when closing the application
 
-* Fix `AttributeError` when writing metadata to a corrupted image file (missing None check)
+**Observations & database**
+* Fix missing observations after changing usernames and missed updates during sync
+* Prevent downloading observations from all users when no username is configured
+* Fix missing data and save errors during database resets
+
+**CLI & packaging**
+* Bundle the CLI (`nt`) with all platform packages and add it to PATH by default on Windows and supported Linux distributions
+* Launch the GUI when running `naturtag` without arguments (use `nt` for CLI-only behavior)
+* Add support for Python 3.15 and drop support for Python 3.13
+* Update to PySide6 6.12.1 (Qt 6.12 LTS)
+
+## 0.9.2 (2026-03-19)
+
+* Fix errors and missing results in taxon search and autocomplete
+* Fix errors when tagging corrupted images or handling observations with missing taxon or location information
 * Fix fullscreen mode on macOS
-* Fix error when observation has no taxon
-* Fix error when observation has no `place_guess`
-* Fix error when searching taxa by name
-* Fix error when multiple `Taxon.preferred_common_name` values are present
-* Fix error when entering special characters in taxon autocomplete search
-* Fix empty results for some search sequences in taxon autocomplete search
 
 ## 0.9.1 (2026-03-07)
 

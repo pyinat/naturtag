@@ -1,11 +1,13 @@
 """Tests for naturtag/storage/remote_images.py"""
 
+from functools import partial
 from io import BytesIO
-from unittest.mock import create_autospec, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
 from PIL import Image
-from pyinaturalist import Photo
+from pyinaturalist import ClientSession, Photo
+from requests_mock import Mocker
 
 from naturtag.storage.remote_images import ImageFetcher, _cache_key
 from test.conftest import _make_rotated_jpeg
@@ -13,39 +15,89 @@ from test.conftest import _make_rotated_jpeg
 THUMB_URL = 'https://static.inaturalist.org/photos/10/square.jpg'
 
 
+MEDIUM_URL = 'https://static.inaturalist.org/photos/10/medium.jpg'
+
+
+def _fetcher(tmp_path) -> ImageFetcher:
+    """Make a fetcher with a separate mock for each session"""
+    with patch('naturtag.storage.remote_images.ClientSession', side_effect=lambda **_: MagicMock()):
+        return ImageFetcher(cache_path=tmp_path / 'images.db')
+
+
 @pytest.fixture
 def fetcher(tmp_path) -> ImageFetcher:
-    with patch('naturtag.storage.remote_images.ClientSession'):
-        f = ImageFetcher(cache_path=tmp_path / 'images.db')
+    f = _fetcher(tmp_path)
     f.get_image = create_autospec(f.get_image)  # type: ignore[method-assign]
     return f
 
 
-def test_precache_image(fetcher):
-    """precache_image calls get_image once per URL."""
-    url1 = THUMB_URL
-    url2 = 'https://static.inaturalist.org/photos/10/medium.jpg'
-    fetcher.precache_image([url1, url2])
+def test_precache_image(tmp_path):
+    """precache_image downloads and caches each URL with the precache session, and skips URLs
+    that are already cached
+    """
+    fetcher = _fetcher(tmp_path)
+    fetcher.precache_session.get.return_value.content = b'data'
+    fetcher.precache_image([THUMB_URL, MEDIUM_URL])
+    fetcher.precache_image([THUMB_URL])
 
-    assert fetcher.get_image.call_count == 2
+    assert fetcher.precache_session.get.call_count == 2
+    fetcher.session.get.assert_not_called()
+    assert fetcher.get_image(Photo(url=MEDIUM_URL)) == b'data'
 
 
-def test_precache_image__empty(fetcher):
+def test_precache_image__empty(tmp_path):
     """precache_image does nothing for an empty URL list."""
+    fetcher = _fetcher(tmp_path)
     fetcher.precache_image([])
 
-    fetcher.get_image.assert_not_called()
+    fetcher.precache_session.get.assert_not_called()
 
 
-def test_precache_image__suppresses_errors(fetcher):
+def test_precache_image__suppresses_errors(tmp_path):
     """precache_image suppresses exceptions and continues processing remaining URLs."""
-    url1 = THUMB_URL
-    url2 = 'https://static.inaturalist.org/photos/10/medium.jpg'
-    fetcher.get_image.side_effect = [Exception('Network error'), b'data']
+    fetcher = _fetcher(tmp_path)
+    fetcher.precache_session.get.side_effect = [
+        OSError('Network error'),
+        MagicMock(content=b'data'),
+    ]
 
-    fetcher.precache_image([url1, url2])
+    fetcher.precache_image([THUMB_URL, MEDIUM_URL])
 
-    assert fetcher.get_image.call_count == 2
+    assert fetcher.precache_session.get.call_count == 2
+    assert fetcher.get_image(Photo(url=MEDIUM_URL)) == b'data'
+
+
+def test_get_image__uses_display_session(tmp_path):
+    """Images requested for display don't wait on the precache rate limit"""
+    fetcher = _fetcher(tmp_path)
+    fetcher.session.get.return_value.content = b'data'
+
+    assert fetcher.get_image(Photo(url=THUMB_URL)) == b'data'
+    fetcher.precache_session.get.assert_not_called()
+
+
+@pytest.mark.parametrize('method', ['get_image', 'precache_image'])
+def test_download__real_sessions(tmp_path, requests_mock: Mocker, method):
+    """Images can be downloaded and cached using real sessions, including their rate limits"""
+    # Keep session cache and rate limit files out of the user data dir
+    session_class = partial(
+        ClientSession,
+        cache_file=tmp_path / 'api_requests.db',
+        ratelimit_path=tmp_path / 'api_ratelimit.db',
+    )
+    with patch('naturtag.storage.remote_images.ClientSession', session_class):
+        fetcher = ImageFetcher(cache_path=tmp_path / 'images.db')
+    requests_mock.get(THUMB_URL, content=b'data')
+    photo = Photo(url=THUMB_URL)
+
+    # precache_image suppresses errors, so check the cache directly
+    if method == 'get_image':
+        fetcher.get_image(photo)
+    else:
+        fetcher.precache_image([THUMB_URL])
+
+    assert fetcher.image_cache[_cache_key(photo, THUMB_URL)] == b'data'
+    assert requests_mock.call_count == 1
 
 
 def test_get_qimage__local_path__exif_orientation(fetcher, tmp_path, qapp):
@@ -90,8 +142,7 @@ def test_get_cached_qimage(fetcher, qapp, cached, expected_width):
 
 def test_get_cached_qimage__matches_get_image_cache(tmp_path, qapp):
     """An image downloaded by get_image is found by get_cached_qimage"""
-    with patch('naturtag.storage.remote_images.ClientSession'):
-        fetcher = ImageFetcher(cache_path=tmp_path / 'images.db')
+    fetcher = _fetcher(tmp_path)
     fetcher.session.get.return_value.content = _jpeg_bytes((50, 50))
     photo = Photo(id=10, url=THUMB_URL)
 
@@ -100,3 +151,36 @@ def test_get_cached_qimage__matches_get_image_cache(tmp_path, qapp):
 
     assert image is not None and image.width() == 50
     fetcher.session.get.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    'request_kwargs',
+    [{'url': MEDIUM_URL}, {'photo': Photo(id=10, url=THUMB_URL), 'size': 'medium'}],
+    ids=['url', 'photo'],
+)
+def test_get_local_qimage__cached(tmp_path, qapp, request_kwargs):
+    """Only images that were previously downloaded are returned"""
+    fetcher = _fetcher(tmp_path)
+    fetcher.session.get.return_value.content = _jpeg_bytes((50, 50))
+    assert fetcher.get_local_qimage(**request_kwargs) is None
+    fetcher.session.get.assert_not_called()
+
+    fetcher.get_qimage(**request_kwargs)
+    assert fetcher.get_local_qimage(**request_kwargs).width() == 50
+    fetcher.session.get.assert_called_once()
+
+
+def test_get_local_qimage__single_read(tmp_path, qapp):
+    """A cached image is only read from the cache once"""
+    fetcher = _fetcher(tmp_path)
+    fetcher.image_cache = MagicMock()
+    fetcher.image_cache.__getitem__.return_value = _jpeg_bytes((50, 50))
+
+    assert fetcher.get_local_qimage(url=MEDIUM_URL).width() == 50
+    fetcher.image_cache.__getitem__.assert_called_once()
+    fetcher.image_cache.__contains__.assert_not_called()
+
+
+def test_get_local_qimage__path(fetcher, tmp_path, qapp):
+    path = _make_rotated_jpeg(tmp_path / 'image.jpg')
+    assert fetcher.get_local_qimage(path=path).width() == 100

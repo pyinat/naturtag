@@ -1,9 +1,16 @@
+import shutil
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from unittest.mock import patch
+from pathlib import Path
+from typing import Optional
+from unittest.mock import MagicMock, patch
 
+import pyexiv2
 import pytest
 from pyinaturalist import Observation, Taxon
 
+from naturtag.metadata import DerivedMetadata, KeywordMetadata
 from naturtag.metadata.derived import (
     _get_common_keywords,
     _get_hierarchical_keywords,
@@ -11,7 +18,15 @@ from naturtag.metadata.derived import (
     _get_taxon_hierarchical_keywords,
     _get_taxonomy_keywords,
 )
-from naturtag.metadata.tagger import observation_to_metadata, tag_images
+from naturtag.metadata.tagger import (
+    SourceLookup,
+    observation_to_metadata,
+    refresh_metadata_tags,
+    refresh_tags,
+    tag_images,
+)
+from naturtag.storage import Settings
+from test.conftest import DEMO_IMAGES_DIR, SAMPLE_DATA_DIR
 
 KINGDOM = Taxon(id=1, name='Animalia', rank='kingdom', preferred_common_name='Animals')
 FAMILY = Taxon(id=3, name='Rhagionidae', rank='family', preferred_common_name='Snipe Flies')
@@ -179,3 +194,211 @@ def test_tag_images__returns_list():
 
     assert isinstance(result, list)
     assert result == [sentinel]
+
+
+def test_source_lookup__concurrent_calls_share_one_lookup():
+    """Threads that look up the same IDs at the same time wait for one lookup and share its result"""
+    calls: list[tuple] = []
+    started, release = threading.Event(), threading.Event()
+
+    def from_id(observation_id, taxon_id):
+        calls.append((observation_id, taxon_id))
+        started.set()
+        release.wait(timeout=5)
+        return Observation(id=observation_id)
+
+    lookup = SourceLookup(MagicMock(from_id=from_id))
+    with ThreadPoolExecutor(4) as executor:
+        futures = [executor.submit(lookup.from_id, 1, None) for _ in range(4)]
+        assert started.wait(timeout=2)
+        release.set()
+        results = [future.result(timeout=5) for future in futures]
+
+    assert calls == [(1, None)]
+    assert all(result is results[0] for result in results)
+
+
+def test_source_lookup__separate_keys():
+    client = MagicMock()
+    client.from_id.side_effect = lambda observation_id, taxon_id: (observation_id, taxon_id)
+    lookup = SourceLookup(client)
+
+    assert lookup.from_id(1, None) == (1, None)
+    assert lookup.from_id(None, 2) == (None, 2)
+    assert lookup.from_id(1, None) == (1, None)
+    assert client.from_id.call_count == 2
+
+
+def test_source_lookup__cached_error():
+    """A failed lookup is raised once, and later lookups for the same IDs fail without retrying"""
+    client = MagicMock()
+    client.from_id.side_effect = OSError('connection failed')
+    lookup = SourceLookup(client)
+
+    with pytest.raises(OSError):
+        lookup.from_id(1, None)
+    with pytest.raises(LookupError) as exc_info:
+        lookup.from_id(1, None)
+
+    assert isinstance(exc_info.value.__cause__, OSError)
+    client.from_id.assert_called_once()
+
+
+def test_refresh_metadata_tags__not_found():
+    """If the image's observation or taxon isn't found, nothing is written"""
+    metadata = MagicMock(has_observation=True, observation_id=1, taxon_id=None)
+    client = MagicMock()
+    client.from_id.return_value = None
+
+    assert refresh_metadata_tags(metadata, client, settings=MagicMock()) is None
+    metadata.write.assert_not_called()
+
+
+# -- Tagging and refreshing real image files --
+
+# Demo image previously tagged with a different observation, with a sidecar
+DEMO_IMAGE = DEMO_IMAGES_DIR / '48849031626_af2065ab64_k.jpg'
+DEMO_RAW = SAMPLE_DATA_DIR / 'raw_without_sidecar.ORF'
+
+
+@pytest.fixture
+def image_path(tmp_path) -> Path:
+    """A copy of a demo image, without its sidecar"""
+    path = tmp_path / DEMO_IMAGE.name
+    shutil.copy(DEMO_IMAGE, path)
+    return path
+
+
+@pytest.fixture
+def settings(tmp_path) -> Settings:
+    return Settings(path=tmp_path / 'settings.yml')
+
+
+def _client(observation: Observation) -> MagicMock:
+    return MagicMock(from_id=MagicMock(return_value=observation))
+
+
+def _read_file(path: Path) -> tuple[dict, dict]:
+    """Read EXIF and XMP from a single file, without merging in a sidecar"""
+    img = pyexiv2.Image(str(path))
+    try:
+        return img.read_exif(), img.read_xmp()
+    finally:
+        img.close()
+
+
+def _observation_id(xmp: dict) -> Optional[str]:
+    return KeywordMetadata(xmp).kv_keywords.get('inat:observation_id')
+
+
+def _dwc_keys(xmp: dict) -> set[str]:
+    """Get DwC tags with values (tags set to None aren't written)"""
+    return {
+        k for k, v in xmp.items() if k.startswith(('Xmp.dwc.', 'Xmp.dcterms.')) and v is not None
+    }
+
+
+def test_tag_images__round_trip(image_path, settings):
+    """Tags written from an observation can be read back from the image"""
+    results = tag_images([image_path], client=_client(OBSERVATION), settings=settings)
+
+    meta = DerivedMetadata(image_path)
+    assert [r.image_path for r in results] == [image_path]
+    assert meta.observation_id == OBSERVATION.id
+    assert meta.taxon_id == SPECIES.id
+    assert meta.coordinates == pytest.approx(OBSERVATION.location, abs=1e-4)
+    kv_keywords = meta.keyword_meta.kv_keywords
+    assert kv_keywords['taxonomy:family'] == 'Rhagionidae'
+    assert kv_keywords['taxonomy:species'] == 'Chrysopilus ornatus'
+    assert 'Animalia|Rhagionidae|Chrysopilus ornatus' in meta.keyword_meta.hier_keywords
+    assert 'Ornate Snipe Fly' in meta.keyword_meta.normal_keywords
+
+
+@pytest.mark.parametrize(
+    'overrides, sidecar_written, xmp_written, exif_written',
+    [
+        ({}, True, True, True),
+        ({'sidecar': False}, False, True, True),
+        ({'exif': False}, True, True, False),
+        ({'exif': False, 'iptc': False, 'xmp': False}, True, False, False),
+    ],
+    ids=['all', 'no-sidecar', 'no-exif', 'sidecar-only'],
+)
+def test_tag_images__write_settings(
+    image_path, settings, overrides, sidecar_written, xmp_written, exif_written
+):
+    """Only the metadata formats enabled in settings are written"""
+    for key, value in overrides.items():
+        setattr(settings, key, value)
+    original_exif, _ = _read_file(image_path)
+
+    tag_images([image_path], client=_client(OBSERVATION), settings=settings)
+
+    sidecar_path = image_path.with_suffix('.xmp')
+    assert sidecar_path.is_file() is sidecar_written
+    if sidecar_written:
+        assert _observation_id(_read_file(sidecar_path)[1]) == str(OBSERVATION.id)
+    exif, xmp = _read_file(image_path)
+    assert (_observation_id(xmp) == str(OBSERVATION.id)) is xmp_written
+    assert (exif != original_exif) is exif_written
+    if not any([xmp_written, exif_written]):
+        assert image_path.read_bytes() == DEMO_IMAGE.read_bytes()
+
+
+def test_tag_images__raw(tmp_path, settings):
+    """For RAW images, tags are written to a sidecar only"""
+    raw_path = tmp_path / DEMO_RAW.name
+    shutil.copy(DEMO_RAW, raw_path)
+
+    tag_images([raw_path], client=_client(OBSERVATION), settings=settings)
+
+    assert raw_path.read_bytes() == DEMO_RAW.read_bytes()
+    assert _observation_id(_read_file(raw_path.with_suffix('.xmp'))[1]) == str(OBSERVATION.id)
+    assert DerivedMetadata(raw_path).observation_id == OBSERVATION.id
+
+
+def test_tag_images__retag_removes_stale_dwc(image_path, settings):
+    """Re-tagging an image with a taxon only removes DwC tags from the previous observation, from
+    both the image and its sidecar
+    """
+    shutil.copy(DEMO_IMAGE.with_suffix('.xmp'), image_path.with_suffix('.xmp'))
+    tag_images([image_path], client=_client(OBSERVATION), settings=settings)
+
+    taxon_only = Observation(taxon=SUBSPECIES)
+    tag_images([image_path], client=_client(taxon_only), settings=settings)
+
+    expected = DerivedMetadata().from_observation(taxon_only, common_names=True, hierarchical=True)
+    expected_keys = _dwc_keys(expected.xmp)
+    meta = DerivedMetadata(image_path)
+    assert meta.observation_id is None
+    assert meta.taxon_id == SUBSPECIES.id
+    assert _dwc_keys(meta.xmp) == expected_keys
+    assert _dwc_keys(_read_file(image_path)[1]) == expected_keys
+    assert _dwc_keys(_read_file(image_path.with_suffix('.xmp'))[1]) == expected_keys
+    assert meta.xmp['Xmp.dwc.scientificName'] == 'Canis familiaris dingo'
+
+
+def test_refresh_tags(image_path, settings):
+    """Previously tagged images are updated with the latest observation data"""
+    tag_images([image_path], client=_client(OBSERVATION), settings=settings)
+    updated = Observation(id=OBSERVATION.id, taxon=SUBSPECIES)
+    client = _client(updated)
+
+    results = refresh_tags([image_path], client=client, settings=settings)
+
+    client.from_id.assert_called_once_with(OBSERVATION.id, SPECIES.id)
+    assert [r.image_path for r in results] == [image_path]
+    meta = DerivedMetadata(image_path)
+    assert meta.observation_id == OBSERVATION.id
+    assert meta.taxon_id == SUBSPECIES.id
+
+
+def test_refresh_tags__untagged(tmp_path, settings):
+    """Images without any observation or taxon IDs are skipped"""
+    raw_path = tmp_path / DEMO_RAW.name
+    shutil.copy(DEMO_RAW, raw_path)
+    client = _client(OBSERVATION)
+
+    assert refresh_tags([raw_path], client=client, settings=settings) == []
+    client.from_id.assert_not_called()
+    assert not raw_path.with_suffix('.xmp').exists()

@@ -68,19 +68,41 @@ def fetch_image_async(
     priority: Priority = Priority.NORMAL,
     group: str = 'images',
     on_error: Optional[Callable[[Exception], None]] = None,
+    is_current: Optional[Callable[[], bool]] = None,
     **kwargs,
 ) -> 'WorkerSignals':
     """Fetch an image (local or remote) from a separate thread, and pass the resulting QImage to
     ``on_image`` on the main thread. ``kwargs`` are passed to :py:meth:`.ImageFetcher.get_qimage`.
+
+    Only images that need to be downloaded use the network thread pool, so local and cached images
+    don't have to wait for downloads. If ``is_current`` is provided, it's checked before starting a
+    download, since the request may have been superseded while checking for a cached image.
     """
     from naturtag.controllers import get_app
 
     app = get_app()
+
+    def on_local_image(image: Optional[QImage]):
+        if image is not None:
+            on_image(image)
+            return
+        if is_current is not None and not is_current():
+            return
+        app.threadpool.schedule(
+            app.img_fetcher.get_qimage,
+            priority=priority,
+            group=group,
+            pool='network',
+            on_result=on_image,
+            on_error=on_error,
+            **kwargs,
+        )
+
     return app.threadpool.schedule(
-        app.img_fetcher.get_qimage,
+        app.img_fetcher.get_local_qimage,
         priority=priority,
         group=group,
-        on_result=on_image,
+        on_result=on_local_image,
         on_error=on_error,
         **kwargs,
     )
@@ -155,7 +177,14 @@ def set_pixmap_async(
         if requests.is_current(request_id):
             logger.debug(f'Failed to load image: {exc}')
 
-    return fetch_image_async(on_image, priority=priority, group=group, on_error=on_error, **kwargs)
+    return fetch_image_async(
+        on_image,
+        priority=priority,
+        group=group,
+        on_error=on_error,
+        is_current=lambda: requests.is_current(request_id),
+        **kwargs,
+    )
 
 
 class FAIcon(QLabel):
@@ -806,6 +835,7 @@ class RemoteImageWindow(ImageWindow):
             size='original',
             priority=Priority.HIGH,
             group=self.group,
+            pool='network',
             on_result=lambda image: on_loaded('original', image),
             on_error=lambda exc: on_failed('original', exc),
         )

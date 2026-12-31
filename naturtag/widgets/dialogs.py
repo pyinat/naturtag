@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from naturtag.utils import read_display_locales
+from naturtag.utils.tasks import RequestTracker
 from naturtag.widgets.layouts import GroupBoxLayout
 
 logger = getLogger(__name__)
@@ -26,13 +27,18 @@ _STEP_SYNCING = 'syncing'
 
 
 class ResetDbDialog(QDialog):
-    """Progress dialog shown while the database is being reset."""
+    """Progress dialog shown while the database is being reset. It's modal, so nothing else that
+    uses the database can be started in the meantime, and it can't be closed until the reset has
+    finished.
+    """
 
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle('Reset database')
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
         self.setMinimumWidth(300)
+        self.setModal(True)
+        self.finished_reset = False
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
@@ -52,13 +58,20 @@ class ResetDbDialog(QDialog):
         layout.addWidget(self.button_box)
 
     def on_result(self, _):
-        self.status_label.setText('Database reset complete.')
-        self.progress_bar.setVisible(False)
-        self.button_box.setVisible(True)
+        self._show_status('Database reset complete.')
 
     def on_error(self, exc: Exception):
         logger.warning('Database reset failed:', exc_info=exc)
-        self.status_label.setText(f'Database reset failed: {exc}')
+        self._show_status(f'Database reset failed: {exc}')
+
+    def reject(self):
+        """Ignore Escape and the window close button until the reset has finished"""
+        if self.finished_reset:
+            super().reject()
+
+    def _show_status(self, message: str):
+        self.finished_reset = True
+        self.status_label.setText(message)
         self.progress_bar.setVisible(False)
         self.button_box.setVisible(True)
 
@@ -70,7 +83,8 @@ class WelcomeDialog(QDialog):
     * Input: user enters their iNaturalist username and optionally locale
     * Download: download observations in background and show progress bar
 
-    Closing during step 1 cancels everything. Closing during step 2 just
+    Closing during step 1 (including while getting the observation count) cancels everything.
+    Closing during step 2 just
     dismisses the dialog; the download continues in the background.
     """
 
@@ -79,6 +93,7 @@ class WelcomeDialog(QDialog):
         self.app = app
         self.observation_controller = observation_controller
         self._step = _STEP_INPUT
+        self._count_requests = RequestTracker(self)
 
         self.setWindowTitle('iNaturalist Setup')
         self.setMinimumWidth(420)
@@ -238,10 +253,11 @@ class WelcomeDialog(QDialog):
         self._start_count(username)
 
         # Fetch total count from API in a background thread
+        request_id = self._count_requests.new()
         self.app.threadpool.schedule(
             lambda: self.app.client.observations.count(username),
-            on_result=self._on_count_received,
-            on_error=self._on_count_error,
+            on_result=self._count_requests.bind(self._on_count_received, request_id),
+            on_error=self._count_requests.bind(self._on_count_error, request_id),
         )
 
     def _on_cancel(self):
@@ -311,6 +327,8 @@ class WelcomeDialog(QDialog):
         self.username_input.selectAll()
 
     def done(self, result: int):
+        """Close the dialog. If the observation count is still loading, its result is ignored."""
+        self._count_requests.new()
         try:
             self.observation_controller.on_sync_progress.disconnect(self._on_sync_progress)
             self.observation_controller.on_sync_finished.disconnect(self._on_sync_finished)
@@ -328,9 +346,16 @@ class WelcomeDialog(QDialog):
         self.progress_bar.setValue(loaded)
         self._update_dl_label(loaded, total)
 
-    @Slot()
-    def _on_sync_finished(self):
-        """Auto-close when the download completes."""
+    @Slot(bool)
+    def _on_sync_finished(self, succeeded: bool):
+        """Auto-close when the download completes. If it failed, show a message instead."""
+        if not succeeded:
+            self.status_label.setText(
+                'Download stopped before finishing. Use Refresh to try again.'
+            )
+            self.background_note.hide()
+            self.background_button.setText('Close')
+            return
         logger.info('Download finished; closing sync dialog')
         self.status_label.setText('<b>Download complete!</b>')
         QTimer.singleShot(1000, self.accept)

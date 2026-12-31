@@ -1,5 +1,6 @@
 import math
 from collections import OrderedDict
+from itertools import chain
 from logging import getLogger
 from typing import Iterable, Iterator
 
@@ -20,6 +21,8 @@ from naturtag.widgets import HorizontalLayout, ObservationList
 from naturtag.widgets.style import fa_icon
 
 logger = getLogger(__name__)
+
+PRECACHE_GROUP = 'precache'  #: Thread pool group for thumbnail pre-caching
 
 
 @define
@@ -47,7 +50,7 @@ class DbPageResult:
 class ObservationController(BaseController):
     on_view_taxon = Signal(Taxon)  #: Request to switch to taxon tab
     on_sync_progress = Signal(int, int)  #: (loaded_count, total_count) as pages arrive
-    on_sync_finished = Signal()  #: Emitted when the background sync completes
+    on_sync_finished = Signal(bool)  #: The background sync has stopped; True if it succeeded
 
     def __init__(self):
         super().__init__()
@@ -77,6 +80,7 @@ class ObservationController(BaseController):
         # lookups
         self._observation_requests = RequestTracker(self)
         self._precache_in_progress: bool = False
+        self._precache_pending: bool = False  #: Start pre-caching after the next successful sync
 
         # User observations
         self.user_observations = ObservationList()
@@ -135,15 +139,16 @@ class ObservationController(BaseController):
     def display_observation_by_id(self, observation_id: int):
         """Display full observation details"""
         # Supersede any pending lookups, even if this observation is already displayed
-        on_result = self._observation_requests.bind(self._apply_observation)
+        self._observation_requests.new()
         if self.displayed_observation and self.displayed_observation.id == observation_id:
             return
 
         logger.info(f'Loading observation {observation_id}')
-        self.app.threadpool.schedule(
+        self.lookup(
             lambda: self.app.client.observations(observation_id, taxonomy=True, ident_taxa=True),
-            priority=Priority.HIGH,
-            on_result=on_result,
+            requests=self._observation_requests,
+            on_result=self._apply_observation,
+            description=f'Observation {observation_id}',
         )
 
     def load_observations_from_db(self):
@@ -168,20 +173,34 @@ class ObservationController(BaseController):
         self._cache_generation += 1
 
     def start_background_sync(self):
-        """Kick off a background worker to fetch all new/updated observations from the API"""
+        """Kick off a background worker to fetch all new/updated observations from the API.
+        This requires a username; otherwise the API would return observations from all users.
+        """
+        username = self.app.settings.username
+        if not username:
+            logger.info('Unknown user; skipping observation sync')
+            return
         self._sync_in_progress = True
         self._sync_succeeded = False
+        self.app.state.begin_obs_sync(username)
         logger.info('Starting background observation sync')
+        # Only one page is queued at a time, so this doesn't hold up other work
         self.app.threadpool.schedule_paginator(
             self._sync_observations,
-            priority=Priority.LOW,
+            priority=Priority.NORMAL,
             total_results=self.total_results or None,
             yield_between_pages=True,
+            username=username,
             on_result=self.on_sync_page_received,
             on_finished=self.on_sync_complete_common,
             on_complete=self.on_sync_complete_success,
             on_error=self.on_sync_error_received,
         )
+
+    @property
+    def sync_in_progress(self) -> bool:
+        """Whether a background observation sync is running"""
+        return self._sync_in_progress
 
     def next_page(self):
         if self.page < min(self.total_pages, self.loaded_pages):
@@ -197,10 +216,15 @@ class ObservationController(BaseController):
         if self._sync_in_progress:
             self.info('Refresh already in progress')
             return
+        if not self.app.settings.username:
+            self.info('Set your iNaturalist username in Settings to load observations')
+            return
         self.page = 1
         self._displayed_page = None
         self.loaded_pages = 0
         self.loaded_obs = 0
+        if self.app.state.sync_username != self.app.settings.username:
+            self.total_results = 0
         self._invalidate_page_cache()
         self.app.state.sync_resume_id = None
         self.load_observations_from_db()
@@ -214,7 +238,8 @@ class ObservationController(BaseController):
         self.app.threadpool.schedule_paginator(
             self._precache_urls,
             priority=Priority.LOW,
-            background=True,
+            group=PRECACHE_GROUP,
+            pool='background',
             url_lists=url_lists,
         )
 
@@ -227,26 +252,26 @@ class ObservationController(BaseController):
             logger.debug('Thumbnail pre-cache already in progress; skipping')
             return
         self._precache_in_progress = True
-        total = self.total_results or self.app.client.observations.count_db(
-            self.app.settings.username
-        )
-        logger.info(f'Starting thumbnail pre-cache for {total} observations')
+        logger.info('Starting thumbnail pre-cache for all observations')
         self.app.threadpool.schedule_paginator(
             self._precache_thumbnails,
             priority=Priority.LOW,
-            total_results=total or None,
-            background=True,
+            group=PRECACHE_GROUP,
+            pool='background',
             on_finished=self._on_precache_finished,
         )
 
+    def cancel_precache(self):
+        """Stop thumbnail pre-caching. Queued pages are dropped, and running ones stop after the
+        current image.
+        """
+        self.app.threadpool.cancel(PRECACHE_GROUP)
+
     def start_precache_when_ready(self):
-        """Start thumbnail pre-caching, or defer until sync completes if one is in progress."""
+        """Start thumbnail pre-caching, or defer until a sync succeeds if one is in progress."""
         if self._sync_in_progress:
             logger.debug('Sync in progress; deferring thumbnail pre-cache until sync completes')
-            self.on_sync_finished.connect(
-                self._start_precache_all_thumbnails,
-                Qt.SingleShotConnection,
-            )
+            self._precache_pending = True
         else:
             self._start_precache_all_thumbnails()
 
@@ -309,7 +334,7 @@ class ObservationController(BaseController):
         if observations:
             max_id = max(obs.id for obs in observations)
             self.app.state.sync_resume_id = max_id
-            self.app.state.write()
+            self.app.state_saver.save()
         self.loaded_obs += len(observations)
         self.update_pagination_buttons()
         self.on_sync_progress.emit(min(self.loaded_obs, self.total_results), self.total_results)
@@ -336,11 +361,10 @@ class ObservationController(BaseController):
 
     @Slot(Exception)
     def on_sync_error_received(self, exc: Exception):
-        """Called when the background sync fails"""
+        """Called when the background sync fails. This is emitted before
+        :py:meth:`on_sync_complete_common`, which does the remaining work.
+        """
         logger.warning('Background observation sync failed:', exc_info=exc)
-        self._sync_in_progress = False
-        if self._is_cold_start:
-            self.user_obs_group_box.set_title('My Observations')
         self.info(f'Observation sync failed: {exc}')
 
     @Slot()
@@ -360,15 +384,22 @@ class ObservationController(BaseController):
         if not self._sync_succeeded:
             # A partial sync can change cached pages, but pending reads have no replacement.
             self._page_cache.clear()
+            if self._is_cold_start:
+                self.user_obs_group_box.set_title('My Observations')
             logger.info('Background observation sync stopped before completion')
+            self.on_sync_finished.emit(False)
             return
 
         logger.info('Background observation sync complete')
         self._invalidate_page_cache()
         self.app.state.sync_resume_id = None
         self.app.state.set_obs_checkpoint()
+        self.app.state_saver.save()
         self.load_observations_from_db()
-        self.on_sync_finished.emit()
+        self.on_sync_finished.emit(True)
+        if self._precache_pending:
+            self._precache_pending = False
+            self._start_precache_all_thumbnails()
 
     @Slot()
     def _on_precache_finished(self):
@@ -402,9 +433,8 @@ class ObservationController(BaseController):
             obs, total_results=total_results, is_empty=False, page=page, generation=generation
         )
 
-    def _sync_observations(self) -> Iterator[SyncPage]:
+    def _sync_observations(self, username: str) -> Iterator[SyncPage]:
         """Fetch all new/updated observations from the API, yielding one page at a time"""
-        username = self.app.settings.username
         observations = self.app.client.observations
         for page in observations.search_user_paginated(
             username=username,
@@ -439,9 +469,9 @@ class ObservationController(BaseController):
     def _precache_urls(self, url_lists: Iterable[list[str]]) -> Iterator[list[str]]:
         """Fetch and cache thumbnails for each observation's image URLs.
 
-        Yields each observation's URLs after they're cached, as a page. This allows the
-        PaginatedWorker to check for cancellation between observations, for a quick shutdown.
+        Yields each URL after it's cached, as a single-item page. This allows the PaginatedWorker
+        to check for cancellation between (rate-limited) images, for a quick shutdown.
         """
-        for urls in url_lists:
-            self.app.img_fetcher.precache_image(urls)
-            yield urls
+        for url in chain.from_iterable(url_lists):
+            self.app.img_fetcher.precache_image([url])
+            yield [url]

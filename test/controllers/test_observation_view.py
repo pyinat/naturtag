@@ -1,7 +1,7 @@
 """Tests for ObservationInfoSection, ActivityCard, and related helpers."""
 
 from datetime import datetime
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from pyinaturalist import Comment, Identification, Photo, Taxon, User
@@ -216,22 +216,21 @@ def test_obs_info_load__resets_history_observation(obs_info):
 
 
 def test_obs_info_load__thumbnail_group(obs_info, mock_app):
-    """Loading a new observation drops queued thumbnail requests for the previous one, and
-    requests new thumbnails in this section's own group
+    """Loading a new observation drops queued image requests for the previous one, and then
+    requests the main photo and thumbnails in this section's own group
     """
     photos = [
         Photo(id=i, url=f'https://static.inaturalist.org/photos/{i}/square.jpg') for i in range(3)
     ]
-    with patch('naturtag.controllers.observation_view.set_pixmap_async') as mock_set_pixmap:
+    calls = MagicMock()
+    mock_app.threadpool.cancel = calls.cancel
+    with patch('naturtag.controllers.observation_view.set_pixmap_async', calls.set_pixmap):
         obs_info.load(_make_obs(id=1, photos=photos))
 
-    mock_app.threadpool.cancel.assert_called_once_with(obs_info.thumbnail_group)
-    thumbnail_groups = [
-        c.kwargs.get('group')
-        for c in mock_set_pixmap.call_args_list
-        if c.kwargs.get('size') == 'thumbnail'
-    ]
-    assert thumbnail_groups == [obs_info.thumbnail_group] * 2
+    assert calls.mock_calls[0] == call.cancel(obs_info.thumbnail_group)
+    assert calls.cancel.call_count == 1
+    groups = [c.kwargs['group'] for c in calls.set_pixmap.call_args_list]
+    assert groups == [obs_info.thumbnail_group] * 3
 
 
 def test_activity_card__username_escaped(qtbot, mock_app):

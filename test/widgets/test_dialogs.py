@@ -72,6 +72,34 @@ def test_on_count_error(dialog):
     assert 'baduser' in dialog.error_label.text()
 
 
+@pytest.mark.parametrize('signal, value', [('on_result', 42), ('on_error', OSError('offline'))])
+def test_dismissed_while_counting(dialog, mock_app, signal, value):
+    """If the dialog is closed while getting the count, nothing is saved or downloaded"""
+    dialog.username_input.setText('naturalist')
+    dialog._on_ok()
+    dialog.reject()
+
+    with patch.object(Settings, 'write') as mock_write:
+        getattr(mock_app._futures[-1], signal).emit(value)
+
+    mock_write.assert_not_called()
+    assert mock_app.settings.username == ''
+    dialog.observation_controller.start_background_sync.assert_not_called()
+    assert dialog._step == 'counting'
+
+
+@pytest.mark.parametrize('succeeded', [True, False])
+def test_on_sync_finished(dialog, succeeded):
+    """The dialog closes itself after a successful download, and otherwise shows a message"""
+    dialog._start_download(10)
+    with patch('naturtag.widgets.dialogs.QTimer.singleShot') as mock_timer:
+        dialog._on_sync_finished(succeeded)
+
+    assert mock_timer.called is succeeded
+    assert ('stopped' in dialog.status_label.text()) is not succeeded
+    assert (dialog.background_button.text() == 'Close') is not succeeded
+
+
 # ResetDbDialog
 # ----------------------------------------
 
@@ -96,6 +124,21 @@ def test_reset_dialog__on_result(reset_dialog):
     assert reset_dialog.progress_bar.isHidden()
     assert not reset_dialog.button_box.isHidden()
     assert 'complete' in reset_dialog.status_label.text().lower()
+
+
+@pytest.mark.parametrize('finish', [None, 'on_result', 'on_error'])
+def test_reset_dialog__reject(reset_dialog, finish):
+    """The dialog is modal, and can't be closed with Escape until the reset has finished"""
+    reset_dialog.show()
+    if finish == 'on_result':
+        reset_dialog.on_result(None)
+    elif finish == 'on_error':
+        reset_dialog.on_error(Exception('disk full'))
+
+    reset_dialog.reject()
+
+    assert reset_dialog.isModal()
+    assert reset_dialog.isVisible() == (finish is None)
 
 
 def test_reset_dialog__on_error(reset_dialog):

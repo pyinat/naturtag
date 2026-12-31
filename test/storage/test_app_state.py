@@ -10,6 +10,8 @@ import pytest
 from naturtag.constants import MAX_DISPLAY_HISTORY, MAX_DISPLAY_OBSERVED
 from naturtag.storage.app_state import AppState, _top_unique_ids
 
+SYNC_START = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
 
 @pytest.fixture
 def db_path(tmp_path) -> Path:
@@ -151,15 +153,89 @@ def test_check_version_change(state, prev, current, expected_setup_complete, exp
     assert state.prev_version == expected_prev
 
 
-def test_set_obs_checkpoint__sets_utc_time_and_writes(state):
+def test_begin_obs_sync__new(state):
     before = datetime.now(timezone.utc).replace(microsecond=0)
+    state.sync_started_at = SYNC_START
+    state.begin_obs_sync('user')
 
-    with patch.object(state, 'write') as mock_write:
-        state.set_obs_checkpoint()
+    assert before <= state.sync_started_at <= datetime.now(timezone.utc)
 
-    after = datetime.now(timezone.utc).replace(microsecond=0)
-    assert before <= state.last_obs_check <= after
-    mock_write.assert_called_once()
+
+def test_begin_obs_sync__resumed(state):
+    """A resumed sync keeps its original start time, including after restarting the app"""
+    state.sync_started_at = SYNC_START
+    state.sync_resume_id = 1234
+    state.sync_username = 'user'
+    state.write()
+
+    loaded = AppState.read(state.db_path)
+    loaded.begin_obs_sync('user')
+    assert loaded.sync_started_at == SYNC_START
+    assert loaded.sync_resume_id == 1234
+
+
+def test_begin_obs_sync__resumed_without_start_time(state):
+    """If the original start time wasn't saved, the sync starts over"""
+    state.sync_resume_id = 1234
+    state.sync_username = 'user'
+    state.begin_obs_sync('user')
+
+    assert state.sync_started_at is not None
+    assert state.sync_resume_id is None
+
+
+@pytest.mark.parametrize('previous_user', ['user', 'other_user', None])
+def test_begin_obs_sync__username(state, previous_user):
+    """The checkpoint is only kept if it was for the same user, including after a restart"""
+    state.last_obs_check = SYNC_START
+    state.sync_resume_id = 1234
+    state.sync_started_at = SYNC_START
+    state.sync_username = previous_user
+    state.write()
+
+    loaded = AppState.read(state.db_path)
+    loaded.begin_obs_sync('user')
+
+    is_same_user = previous_user == 'user'
+    assert loaded.last_obs_check == (SYNC_START if is_same_user else None)
+    assert loaded.sync_resume_id == (1234 if is_same_user else None)
+    assert (loaded.sync_started_at == SYNC_START) is is_same_user
+    assert loaded.sync_username == 'user'
+
+
+def test_set_obs_checkpoint__uses_sync_start_time(state):
+    state.sync_started_at = SYNC_START
+    state.set_obs_checkpoint()
+
+    assert state.last_obs_check == SYNC_START
+    assert state.sync_started_at is None
+
+
+def test_reset_obs_sync(state):
+    state.last_obs_check = datetime.now(timezone.utc)
+    state.sync_resume_id = 1234
+    state.sync_started_at = SYNC_START
+
+    state.reset_obs_sync()
+
+    assert state.last_obs_check is None
+    assert state.sync_resume_id is None
+    assert state.sync_started_at is None
+
+
+def test_write_snapshot(state, db_path):
+    """A snapshot isn't affected by later changes"""
+    state.history = [1, 2]
+    state.observed = {1: 1}
+    snapshot = state.snapshot()
+    state.update_history(3)
+    state.observed[2] = 2
+
+    state.write_snapshot(snapshot)
+
+    loaded = AppState.read(db_path)
+    assert loaded.history == [1, 2]
+    assert loaded.observed == {1: 1}
 
 
 def test_read__db_missing(db_path):

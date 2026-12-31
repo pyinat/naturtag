@@ -7,6 +7,7 @@ from pyinaturalist import Photo
 
 from naturtag.constants import Priority
 from naturtag.controllers.observation_controller import (
+    PRECACHE_GROUP,
     DbPageResult,
     ObservationController,
     SyncPage,
@@ -180,7 +181,7 @@ def test_on_sync_page_received__persists_resume_id(controller, mock_app):
     controller.on_sync_page_received(SyncPage(observations, len(observations)))
 
     assert mock_app.state.sync_resume_id == 20
-    mock_app.state.write.assert_called()
+    mock_app.state_saver.save.assert_called()
 
 
 def test_on_sync_page_received__cold_start_trigger(controller, mock_app):
@@ -196,34 +197,40 @@ def test_on_sync_page_received__cold_start_trigger(controller, mock_app):
 
 
 def test_on_sync_error_received(controller, mock_app):
-    """on_sync_error_received resets state and shows the error in the status bar."""
+    """on_sync_error_received shows the error in the status bar. The sync is still in progress until
+    its final signal, so another one can't be started before then.
+    """
     controller._sync_in_progress = True
 
     with patch.object(controller, 'info') as mock_info:
         controller.on_sync_error_received(RuntimeError('connection refused'))
 
-    assert controller._sync_in_progress is False
+    assert controller._sync_in_progress is True
     mock_info.assert_called_once()
     assert 'connection refused' in mock_info.call_args[0][0]
 
 
-def test_on_sync_error_received__cold_start_clears_title(controller, mock_app):
-    """on_sync_error_received resets title when no observations were loaded yet."""
+@pytest.mark.parametrize('error', [True, False], ids=['error', 'cancelled'])
+def test_sync__error_or_cancelled__cold_start_clears_title(controller, mock_app, error):
+    """An unsuccessful sync resets the title when no observations were loaded yet."""
     controller._is_cold_start = True
     controller.user_obs_group_box.set_title('My Observations (loading...)')
 
-    controller.on_sync_error_received(RuntimeError('timeout'))
+    if error:
+        controller.on_sync_error_received(RuntimeError('timeout'))
+    controller.on_sync_complete_common()
 
     assert 'loading...' not in controller.user_obs_group_box.box.title()
     assert 'My Observations' in controller.user_obs_group_box.box.title()
 
 
 def test_on_sync_error_received__warm_start_keeps_title(controller, mock_app):
-    """on_sync_error_received does not overwrite title when observations were already loaded."""
+    """A failed sync does not overwrite title when observations were already loaded."""
     controller._is_cold_start = False
     controller.user_obs_group_box.set_title('My Observations (42)')
 
     controller.on_sync_error_received(RuntimeError('timeout'))
+    controller.on_sync_complete_common()
 
     assert '42' in controller.user_obs_group_box.box.title()
 
@@ -240,6 +247,7 @@ def test_on_sync_complete(controller, mock_app):
     assert controller._sync_in_progress is False
     assert mock_app.state.sync_resume_id is None
     mock_app.state.set_obs_checkpoint.assert_called_once()
+    mock_app.state_saver.save.assert_called_once()
     assert len(_db_reads(controller, mock_app)) == 1
 
 
@@ -274,7 +282,7 @@ def test_sync_error_then_finished__does_not_finalize_success_state(controller, m
 
     assert mock_app.state.sync_resume_id == 42
     mock_app.state.set_obs_checkpoint.assert_not_called()
-    finished.assert_not_called()
+    finished.assert_called_once_with(False)
 
 
 def test_refresh(controller, mock_app):
@@ -292,6 +300,38 @@ def test_refresh(controller, mock_app):
     assert controller._sync_in_progress is True
     assert mock_app.threadpool.schedule.called
     assert mock_app.threadpool.schedule_paginator.called
+
+
+@pytest.mark.parametrize('previous_user, expected_total', [('testuser', 500), ('other', None)])
+def test_refresh__username_changed(controller, mock_app, previous_user, expected_total):
+    """The previous user's observation count isn't used after changing the username"""
+    mock_app.state.sync_username = previous_user
+    controller.total_results = 500
+
+    controller.refresh()
+
+    sync_call = mock_app.threadpool.schedule_paginator.call_args
+    assert sync_call.kwargs['total_results'] == expected_total
+    assert sync_call.kwargs['username'] == 'testuser'
+
+
+def test_refresh__no_username(controller, mock_app):
+    """Without a username, nothing is synced (which would include observations from all users)"""
+    mock_app.settings.username = ''
+    mock_app.threadpool.schedule.reset_mock()
+    mock_app.threadpool.schedule_paginator.reset_mock()
+    on_message = MagicMock()
+    controller.on_message.connect(on_message)
+
+    controller.refresh()
+    controller.start_background_sync()
+
+    mock_app.threadpool.schedule.assert_not_called()
+    mock_app.threadpool.schedule_paginator.assert_not_called()
+    mock_app.state.begin_obs_sync.assert_not_called()
+    assert controller.sync_in_progress is False
+    on_message.assert_called_once()
+    assert 'username' in on_message.call_args.args[0]
 
 
 def test_refresh__blocked_while_sync_in_progress(controller, mock_app):
@@ -356,13 +396,22 @@ def test_list_selection(controller, mock_app):
     mock_app.threadpool.schedule.assert_called_once()
 
 
+def test_start_background_sync__records_start_time(controller, mock_app):
+    """The start time is recorded before any observations are requested"""
+    mock_app.threadpool.schedule_paginator.side_effect = lambda *args, **kwargs: (
+        mock_app.state.begin_obs_sync.assert_called_once_with('testuser')
+    )
+    controller.start_background_sync()
+    mock_app.threadpool.schedule_paginator.assert_called_once()
+
+
 def test_sync_observations__passes_resume_id(controller, mock_app):
     """_sync_observations passes sync_resume_id as id_above to the client."""
     mock_app.state.last_obs_check = None
     mock_app.state.sync_resume_id = 42
     mock_app.client.observations.search_user_paginated.return_value = iter([])
 
-    list(controller._sync_observations())
+    list(controller._sync_observations('testuser'))
 
     mock_app.client.observations.search_user_paginated.assert_called_once_with(
         username='testuser',
@@ -410,21 +459,19 @@ def test_get_obs_image_urls__no_photos(controller):
 
 
 def test_precache_thumbnails__calls_precache_with_urls(controller, mock_app):
-    """_precache_thumbnails (DB path) collects URLs and calls precache_image once per page."""
+    """_precache_thumbnails (DB path) collects URLs and calls precache_image once per URL."""
     obs = _make_obs(id=1)
     mock_app.client.observations.search_user_db_paginated.return_value = [[obs]]
 
     list(controller._precache_thumbnails())
 
-    mock_app.img_fetcher.precache_image.assert_called_once()
-    urls = mock_app.img_fetcher.precache_image.call_args[0][0]
-    assert isinstance(urls, list)
-    assert all(isinstance(u, str) for u in urls)
+    expected = [[url] for url in controller._get_obs_image_urls(obs)]
+    assert [c.args[0] for c in mock_app.img_fetcher.precache_image.call_args_list] == expected
 
 
 def test_precache_thumbnails__pagination(controller, mock_app):
-    """_precache_thumbnails (DB path) yields one observation's URLs at a time across all DB pages,
-    so cancellation can be checked between observations
+    """_precache_thumbnails (DB path) yields one URL at a time across all DB pages, so
+    cancellation can be checked between images
     """
     obs_page1 = [_make_obs(id=i) for i in range(1, 4)]
     obs_page2 = [_make_obs(id=i) for i in range(4, 7)]
@@ -432,14 +479,16 @@ def test_precache_thumbnails__pagination(controller, mock_app):
 
     pages = list(controller._precache_thumbnails())
 
-    expected = [controller._get_obs_image_urls(obs) for obs in obs_page1 + obs_page2]
+    expected = [
+        [url] for obs in obs_page1 + obs_page2 for url in controller._get_obs_image_urls(obs)
+    ]
     assert pages == expected
     assert [c.args[0] for c in mock_app.img_fetcher.precache_image.call_args_list] == expected
 
 
 def test_start_precache_thumbnails__schedules_worker(controller, mock_app):
     """_start_precache_thumbnails schedules low-priority work on the background pool, one
-    observation at a time
+    image at a time
     """
     observations = [_make_obs(id=i) for i in range(3)]
     mock_app.threadpool.schedule_paginator.reset_mock()
@@ -450,11 +499,17 @@ def test_start_precache_thumbnails__schedules_worker(controller, mock_app):
     mock_app.threadpool.schedule_paginator.assert_called_once_with(
         controller._precache_urls,
         priority=Priority.LOW,
-        background=True,
+        group=PRECACHE_GROUP,
+        pool='background',
         url_lists=url_lists,
     )
     pages = list(controller._precache_urls(url_lists))
-    assert pages == url_lists
+    assert pages == [[url] for urls in url_lists for url in urls]
+
+
+def test_cancel_precache(controller, mock_app):
+    controller.cancel_precache()
+    mock_app.threadpool.cancel.assert_called_once_with(PRECACHE_GROUP)
 
 
 def test_start_precache_thumbnails__skips_when_no_urls(controller, mock_app):
@@ -507,10 +562,12 @@ def test_scheduling__precache_in_background_and_sync_in_foreground(controller, m
 
     precache_call, sync_call = mock_app.threadpool.schedule_paginator.call_args_list
     assert precache_call.args[0] == controller._precache_thumbnails
-    assert precache_call.kwargs['background'] is True
+    assert precache_call.kwargs['pool'] == 'background'
+    assert precache_call.kwargs['group'] == PRECACHE_GROUP
     assert sync_call.args[0] == controller._sync_observations
-    assert sync_call.kwargs.get('background', False) is False
+    assert 'pool' not in sync_call.kwargs
     assert sync_call.kwargs['yield_between_pages'] is True
+    assert sync_call.kwargs['priority'] == Priority.NORMAL
 
 
 def test_start_precache_when_ready__no_sync(controller, mock_app):
@@ -524,19 +581,24 @@ def test_start_precache_when_ready__no_sync(controller, mock_app):
 
 
 def test_start_precache_when_ready__during_sync(controller, mock_app):
-    """When sync is in progress, defers precache until on_sync_finished is emitted."""
+    """When sync is in progress, defers precache until a sync succeeds."""
     controller._sync_in_progress = True
     mock_app.threadpool.schedule_paginator.reset_mock()
 
+    controller.start_precache_when_ready()
     controller.start_precache_when_ready()
 
     # Not called yet — sync still in progress
     mock_app.threadpool.schedule_paginator.assert_not_called()
 
-    # Simulate sync completing
-    controller._sync_in_progress = False
-    controller.on_sync_finished.emit()
+    # Still deferred after a sync that failed or was cancelled
+    controller.on_sync_complete_common()
+    mock_app.threadpool.schedule_paginator.assert_not_called()
 
+    # Started once after a successful sync, but not after later ones
+    for _ in range(2):
+        controller.on_sync_complete_success()
+        controller.on_sync_complete_common()
     mock_app.threadpool.schedule_paginator.assert_called_once()
 
 
@@ -653,7 +715,7 @@ def test_sync_navigation_uses_saved_count(
     client = mock_app.client.observations
     client.search_user_paginated.return_value = [[_make_obs(id=i)] for i in (1, 2, 3)]
     client.count_db.side_effect = [200, 200, 400]
-    pages = controller._sync_observations()
+    pages = controller._sync_observations('testuser')
     controller.on_sync_page_received(next(pages))
     controller.on_db_page_loaded(_page_result(1, controller._cache_generation, 50, 200))
     assert controller.total_pages == 24
@@ -748,7 +810,7 @@ def test_sync__success_signal_sequence(controller, mock_app, warm_cache):
     assert controller._page_cache[1][0].id == 100
     assert mock_app.state.sync_resume_id is None
     mock_app.state.set_obs_checkpoint.assert_called_once()
-    on_sync_finished.assert_called_once()
+    on_sync_finished.assert_called_once_with(True)
     assert controller._sync_in_progress is False
 
 
@@ -770,7 +832,7 @@ def test_sync__error_or_cancelled(controller, mock_app, error):
     assert mock_app.state.sync_resume_id == 999
     mock_app.state.set_obs_checkpoint.assert_not_called()
     assert _db_reads(controller, mock_app) == []
-    on_sync_finished.assert_not_called()
+    on_sync_finished.assert_called_once_with(False)
     assert controller._sync_in_progress is False
     if error:
         on_message.assert_any_call('Observation sync failed: network down')
@@ -843,3 +905,33 @@ def test_display_observation__supersedes_lookup(controller, mock_app):
     lookup_a.on_result.emit(_make_obs(id=1))
 
     assert controller.displayed_observation.id == 3
+
+
+@pytest.mark.parametrize('superseded', [False, True])
+@pytest.mark.parametrize(
+    'signal, value, message',
+    [
+        ('on_result', None, 'Observation 1 not found'),
+        ('on_error', OSError('offline'), 'Failed to load Observation 1'),
+    ],
+    ids=['not_found', 'error'],
+)
+def test_display_observation_by_id__failed(
+    controller, mock_app, signal, value, message, superseded
+):
+    """Show a message if a record doesn't exist or can't be loaded, unless the lookup was superseded"""
+    mock_app._futures.clear()
+    controller.display_observation_by_id(1)
+    lookup = mock_app._futures[-1]
+    if superseded:
+        controller.display_observation_by_id(2)
+    on_message = MagicMock()
+    controller.on_message.connect(on_message)
+
+    getattr(lookup, signal).emit(value)
+
+    if superseded:
+        on_message.assert_not_called()
+    else:
+        on_message.assert_called_once_with(message)
+    assert controller.displayed_observation is None

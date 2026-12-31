@@ -2,7 +2,7 @@
 
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -13,10 +13,12 @@ from naturtag.utils.thumbnails import (
     _open_raw_image,
     generate_preview,
     generate_thumbnail,
+    load_local_frame,
     load_local_image,
     read_qimage,
+    read_stable,
 )
-from test.conftest import SAMPLE_DATA_DIR
+from test.conftest import SAMPLE_DATA_DIR, _qimage
 
 SAMPLE_RAW_FILES = [SAMPLE_DATA_DIR / 'IMG20210310_120958.ORF', SAMPLE_DATA_DIR / 'DSC05627.ARW']
 
@@ -332,3 +334,82 @@ def test_load_local_image(raw, tmp_path):
 
     assert isinstance(image, QImage)
     assert not image.isNull()
+
+
+# --- Reading files that are being modified ---
+
+
+def _append(path: Path):
+    with path.open('ab') as f:
+        f.write(b'0')
+
+
+@pytest.fixture
+def mock_sleep():
+    with patch('naturtag.utils.thumbnails.sleep') as mock_sleep:
+        yield mock_sleep
+
+
+@pytest.mark.parametrize('failure', [OSError('truncated'), QImage()], ids=['error', 'null_image'])
+def test_read_stable__changed_after_failure(sample_image, mock_sleep, failure):
+    """A failed read is retried if the file changes, including during the wait after the failure"""
+    image = _qimage(10, 10)
+    read = MagicMock(side_effect=[failure, image])
+    mock_sleep.side_effect = lambda _: _append(sample_image)
+
+    stat, result = read_stable(sample_image, read)
+
+    assert result is image
+    assert stat.st_size == sample_image.stat().st_size
+    assert read.call_count == 2
+
+
+def test_read_stable__changed_while_reading(sample_image, mock_sleep):
+    """An image is read again if the file changed, since it may only be partly decoded. After the
+    last attempt, the latest image is returned.
+    """
+    images = [_qimage(10, 10) for _ in range(3)]
+    remaining = iter(images)
+
+    def read():
+        _append(sample_image)
+        return next(remaining)
+
+    assert read_stable(sample_image, read)[1] is images[-1]
+    mock_sleep.assert_not_called()
+
+
+def test_read_stable__unchanged(sample_image, mock_sleep):
+    """Reads of an unchanged file aren't repeated"""
+    read = MagicMock(side_effect=OSError('corrupt'))
+    with pytest.raises(OSError, match='corrupt'):
+        read_stable(sample_image, read)
+    read.assert_called_once()
+
+    read = MagicMock(return_value=QImage())
+    assert read_stable(sample_image, read)[1].isNull()
+    read.assert_called_once()
+
+
+def test_read_stable__missing_file(tmp_path, mock_sleep):
+    with pytest.raises(FileNotFoundError):
+        read_stable(tmp_path / 'missing.jpg', MagicMock())
+    mock_sleep.assert_not_called()
+
+
+def test_load_local_frame__changed_while_reading(sample_image, qapp):
+    """The frame key matches the version of the file that was decoded"""
+    calls = []
+
+    def load(path, max_size):
+        if not calls:
+            _append(path)
+        calls.append(path)
+        return read_qimage(path, max_size)
+
+    with patch('naturtag.utils.thumbnails.load_local_image', load):
+        key, image = load_local_frame(sample_image, (100, 100))
+
+    assert len(calls) == 2
+    assert key.file_size == sample_image.stat().st_size
+    assert image is not None and image.width() == 100

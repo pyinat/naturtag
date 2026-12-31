@@ -47,6 +47,20 @@ def test_clear__nested_layouts(qtbot, layout_cls):
     assert parent.findChildren(QLabel) == []
 
 
+def test_clear__deletes_layout_items(qtbot):
+    """Clearing a layout also deletes the layout items it removes (including spacers)"""
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    layout = HorizontalLayout(parent)
+    layout.addWidget(QLabel('label'))
+    layout.addStretch()
+    items = [layout.itemAt(i) for i in range(layout.count())]
+
+    layout.clear()
+
+    assert not any(isValid(item) for item in items)
+
+
 @pytest.mark.parametrize('widget_class', [StylableWidget, CollapsiblePanel])
 def test_style_mixin__styled_background(qtbot, widget_class):
     widget = widget_class()

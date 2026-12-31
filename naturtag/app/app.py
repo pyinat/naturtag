@@ -6,9 +6,11 @@ import traceback
 import webbrowser
 from datetime import datetime
 from logging import getLogger
+from typing import Optional
 
 from PySide6.QtCore import QEvent, QEventLoop, QObject, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
+    QCloseEvent,
     QDesktopServices,
     QIcon,
     QKeySequence,
@@ -27,10 +29,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from shiboken6 import isValid
+from sqlalchemy.exc import OperationalError
 
 from naturtag.app.controls import Toolbar, UserDirs
 from naturtag.app.self_test import run_self_test
 from naturtag.app.settings_menu import SettingsMenu
+from naturtag.app.state_saver import StateSaver
 from naturtag.app.threadpool import ThreadPool
 from naturtag.constants import (
     APP_DIR,
@@ -88,10 +92,23 @@ class NaturtagApp(QApplication):
         self.client = iNatDbClient(self.settings.db_path)
         self.img_fetcher = ImageFetcher(cache_path=self.settings.image_cache_path)
         self.threadpool = ThreadPool(num_workers=self.settings.num_workers)
+        self.state_saver = StateSaver(self.state, self.threadpool, self.client.db_write_lock)
         self.user_dirs = UserDirs(self.settings)
         # In-memory cache for remote images (in KB)
         QPixmapCache.setCacheLimit(64 * 1024)
         install_excepthook()
+
+    def shut_down(self):
+        """Drop any tasks that were queued while closing, let running tasks (like metadata writes)
+        finish, and then save app state. The window is already closed, so this doesn't block the GUI.
+        """
+        self.threadpool.cancel()
+        self.threadpool.wait_for_done()
+        try:
+            self.state.write()
+        # The database may be locked by another process
+        except OperationalError:
+            logger.warning('Failed to save app state:', exc_info=True)
 
 
 class MainWindow(QMainWindow):
@@ -203,7 +220,8 @@ class MainWindow(QMainWindow):
         self.toolbar.reset_db_button.triggered.connect(self.reset_db)
         self.toolbar.open_app_dir_button.triggered.connect(self.open_app_dir)
         self.toolbar.settings_button.triggered.connect(self.show_settings)
-        self.toolbar.exit_button.triggered.connect(QApplication.instance().quit)
+        # Close the window instead of quitting directly, so closeEvent() can check for pending writes
+        self.toolbar.exit_button.triggered.connect(self.close)
         self.toolbar.docs_button.triggered.connect(self.open_docs)
         self.toolbar.about_button.triggered.connect(self.open_about)
         self.toolbar.check_updates_button.triggered.connect(self.check_for_updates)
@@ -237,19 +255,38 @@ class MainWindow(QMainWindow):
 
         dialog = WelcomeDialog(self, self.app, self.observation_controller)
         dialog.exec()
+        dialog.deleteLater()
 
-    def closeEvent(self, _):
+    def closeEvent(self, event: Optional[QCloseEvent]):
         """Stop background workers and save settings before closing the app. Also close any other
         top-level windows (settings, fullscreen image viewers), so the app can quit after the last
         one is closed.
+
+        If photo metadata is still being written, ask before closing. Tasks that are already running
+        are allowed to finish after the window is closed, and then app state is saved; see
+        :py:meth:`.NaturtagApp.shut_down`.
         """
+        if not self._confirm_close():
+            if event is not None:
+                event.ignore()
+            return
+        self.image_controller.stop_writes()
         self.app.threadpool.cancel()
-        self.app.threadpool.wait_for_done(2000)
         self.app.settings.write()
-        self.app.state.write()
         for widget in QApplication.topLevelWidgets():
             if widget is not self and widget.isVisible():
                 widget.close()
+
+    def _confirm_close(self) -> bool:
+        """If there are pending metadata writes, ask whether to quit anyway"""
+        if not (pending := self.image_controller.pending_writes):
+            return True
+        response = QMessageBox.question(
+            self,
+            'Quit?',
+            f'Metadata is still being written to photos ({pending} writes pending). Quit anyway?',
+        )
+        return response == QMessageBox.Yes
 
     def info(self, message: str, timeout: int = 3000):
         """Show a message both in the status bar and in the logs"""
@@ -279,6 +316,7 @@ class MainWindow(QMainWindow):
     def check_for_updates(self):
         """Check GitHub for a newer release and show the result in a dialog."""
         dialog = QMessageBox(self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.setWindowTitle('Check for Updates')
         dialog.setTextFormat(Qt.RichText)
         dialog.setText('Checking for updates...')
@@ -332,7 +370,12 @@ class MainWindow(QMainWindow):
         set_theme(dark_mode=self.app.settings.dark_mode)
 
     def reset_db(self):
-        """Reset the database"""
+        """Reset the database. This isn't allowed during an observation sync, which is still
+        writing to the database. Thumbnail pre-caching, which reads from it, is stopped.
+        """
+        if self.observation_controller.sync_in_progress:
+            self.info('Observation sync in progress; reset the database after it finishes')
+            return
         response = QMessageBox.question(
             self,
             'Reset database?',
@@ -341,23 +384,35 @@ class MainWindow(QMainWindow):
         if response != QMessageBox.Yes:
             return
 
+        self.observation_controller.cancel_precache()
+        # setup() saves its own copy of the app state, but the GUI keeps using (and saving) the
+        # live one, so it must be updated too. If the reset fails, setup runs again on next startup.
+        self.app.state.setup_complete = False
+        self.app.state.reset_obs_sync()
         dialog = ResetDbDialog(self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.show()
 
         def on_result(result):
             if isValid(dialog):
                 dialog.on_result(result)
             if isValid(self):
+                self.app.state.setup_complete = True
+                self.app.state_saver.save()
                 self.observation_controller.refresh()
 
         def on_error(exc: Exception):
             if isValid(dialog):
                 dialog.on_error(exc)
 
+        def reset():
+            # Tasks that are still running (like taxon lookups) can't save records while tables
+            # are being replaced
+            with self.app.client.db_write_lock:
+                return setup(db_path=self.app.settings.db_path, overwrite=True)
+
         self.app.threadpool.schedule(
-            setup,
-            db_path=self.app.settings.db_path,
-            overwrite=True,
+            reset,
             on_result=on_result,
             on_error=on_error,
         )
@@ -371,7 +426,10 @@ class MainWindow(QMainWindow):
         self.settings_menu.all_ranks.on_click.connect(self.taxon_controller.search.reset_ranks)
         self.settings_menu.dark_mode.on_click.connect(set_theme)
         self.settings_menu.show_logs.on_click.connect(self.toggle_log_tab)
-        self.settings_menu.precache_thumbnails.on_click.connect(self._on_precache_thumbnails_toggle)
+        # TODO: enable along with the precache_thumbnails setting in SettingsMenu
+        # self.settings_menu.precache_thumbnails.on_click.connect(
+        #     self._on_precache_thumbnails_toggle
+        # )
 
     def show_settings(self):
         """Show the settings menu. If it's not already open, first reload settings from disk and
@@ -502,7 +560,9 @@ def main():
     window.show()
     splash.finish(window)
     window.check_first_run()
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    app.shut_down()
+    sys.exit(exit_code)
 
 
 if __name__ == '__main__':

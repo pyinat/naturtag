@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Optional, Sequence
 from pyinaturalist import ClientSession, Photo
 from pyinaturalist.converters import format_file_size
 from requests_cache import SQLiteDict
+from requests_ratelimiter import InMemoryBucket
 
 from naturtag.constants import IMAGE_CACHE, PathOrStr
 
@@ -14,14 +15,26 @@ if TYPE_CHECKING:
 
 logger = getLogger(__name__)
 
+IMAGE_PER_SECOND = 5
+IMAGE_PER_MINUTE = 300
+PRECACHE_PER_SECOND = 1
+PRECACHE_PER_MINUTE = 60
+
 
 class ImageFetcher:
     """Fetches and caches remote images (mainly taxon and observation thumbnails)"""
 
     def __init__(self, cache_path: Path = IMAGE_CACHE):
-        self.session = ClientSession(per_second=5, per_minute=400)
+        self.session = ClientSession(per_second=IMAGE_PER_SECOND, per_minute=IMAGE_PER_MINUTE)
+        # Precaching uses its own rate limit so it doesn't delay display images
+        self.precache_session = ClientSession(
+            per_second=PRECACHE_PER_SECOND,
+            per_minute=PRECACHE_PER_MINUTE,
+            bucket_class=InMemoryBucket,
+        )
         # Use manual image cache instead of HTTP cache
         self.session.settings.disabled = True
+        self.precache_session.settings.disabled = True
         self.image_cache = SQLiteDict(cache_path, 'images', serializer=None)
 
     def get_image(
@@ -31,15 +44,7 @@ class ImageFetcher:
         url = resolve_url(photo, url, size)
         if not url:
             raise ValueError('No URL or photo object specified')
-        image_hash = _cache_key(photo, url)
-        try:
-            return self.image_cache[image_hash]
-        except KeyError:
-            pass
-
-        data = self.session.get(url).content
-        self.image_cache[image_hash] = data
-        return data
+        return self._download(photo, url, self.session)
 
     def precache_image(self, urls: list[str]):
         """Fetch and cache images at the given URLs, suppressing any errors.
@@ -49,9 +54,21 @@ class ImageFetcher:
         """
         for url in urls:
             try:
-                self.get_image(Photo(url=url), url=url)
+                self._download(Photo(url=url), url, self.precache_session)
             except Exception:
                 logger.warning(f'Failed to cache image: {url}')
+
+    def _download(self, photo: Photo, url: str, session: ClientSession) -> bytes:
+        """Get an image from the cache, or download and cache it with the given session"""
+        image_hash = _cache_key(photo, url)
+        try:
+            return self.image_cache[image_hash]
+        except KeyError:
+            pass
+
+        data = session.get(url).content
+        self.image_cache[image_hash] = data
+        return data
 
     def get_qimage(
         self,
@@ -61,8 +78,6 @@ class ImageFetcher:
         size: Optional[str] = None,
     ) -> 'QImage':
         """Fetch a QImage from either a local path or remote URL (thread-safe)"""
-        from PySide6.QtGui import QImage
-
         from naturtag.utils.thumbnails import read_qimage
 
         if path:
@@ -70,9 +85,31 @@ class ImageFetcher:
 
         if url and not photo:
             photo = Photo(url=url)
-        image = QImage()
-        image.loadFromData(self.get_image(photo, url, size), format=photo.ext)  # type: ignore
-        return image
+        return _decode_image(self.get_image(photo, url, size), photo)  # type: ignore[arg-type]
+
+    def get_local_qimage(
+        self,
+        path: Optional[PathOrStr] = None,
+        photo: Optional[Photo] = None,
+        url: Optional[str] = None,
+        size: Optional[str] = None,
+    ) -> Optional['QImage']:
+        """Get an image without downloading it: either from a local path, or a previously cached
+        remote image (thread-safe). Takes the same arguments as :py:meth:`get_qimage`.
+
+        Returns:
+            The image, or ``None`` if it needs to be downloaded
+        """
+        if path:
+            return self.get_qimage(path)
+        if not (url := resolve_url(photo, url, size)):
+            return None
+        photo = photo or Photo(url=url)
+        try:
+            data = self.image_cache[_cache_key(photo, url)]
+        except KeyError:
+            return None
+        return _decode_image(data, photo)
 
     def get_cached_qimage(
         self, photo: Photo, sizes: Sequence[str] = ('medium', 'small', 'square')
@@ -83,8 +120,6 @@ class ImageFetcher:
         Returns:
             A cached image, or ``None`` if no usable size is cached
         """
-        from PySide6.QtGui import QImage
-
         for size in sizes:
             if not (url := photo.url_size(size)):
                 continue
@@ -92,8 +127,8 @@ class ImageFetcher:
                 data = self.image_cache[_cache_key(photo, url)]
             except KeyError:
                 continue
-            image = QImage()
-            if image.loadFromData(data, format=photo.ext) and not image.isNull():  # type: ignore
+            image = _decode_image(data, photo)
+            if not image.isNull():
                 return image
             logger.debug(f'Skipping invalid cached image: {url}')
         return None
@@ -127,6 +162,15 @@ def resolve_url(
     if photo:
         return photo.url_size(size) if size else photo.url
     return None
+
+
+def _decode_image(data: bytes, photo: Photo) -> 'QImage':
+    """Decode image data, returning a null image if it's invalid"""
+    from PySide6.QtGui import QImage
+
+    image = QImage()
+    image.loadFromData(data, format=photo.ext)  # type: ignore
+    return image
 
 
 def _cache_key(photo: Photo, url: str) -> str:

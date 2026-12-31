@@ -93,11 +93,13 @@ class ScheduledTask(WorkerSignals):
         self.callback = callback
         self.priority = kwargs.pop('priority', Priority.NORMAL)
         self.group = kwargs.pop('group', None)
+        self.pool = kwargs.pop('pool', 'main')
         for name in ('on_result', 'on_error', 'on_complete', 'on_finished'):
             if (handler := kwargs.pop(name, None)) is not None:
                 getattr(self, name).connect(handler)
-        for option in ('background', 'total_results', 'increment_length', 'yield_between_pages'):
+        for option in ('total_results', 'increment_length', 'yield_between_pages'):
             kwargs.pop(option, None)
+        self.track_progress = kwargs.pop('track_progress', True)
         self.kwargs = kwargs
 
     def run(self) -> Any:
@@ -138,6 +140,8 @@ def mock_app(qapp, tmp_path):
     qapp.state.observed = {}
     qapp.state.starred = []
 
+    qapp.state_saver = MagicMock()
+
     qapp.threadpool = MagicMock()
     qapp.threadpool.progress = QWidget()
     qapp.threadpool.schedule.side_effect = schedule
@@ -164,6 +168,7 @@ def mock_app(qapp, tmp_path):
         'settings',
         'client',
         'state',
+        'state_saver',
         'threadpool',
         'log_handler',
         'img_fetcher',

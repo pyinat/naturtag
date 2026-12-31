@@ -1,4 +1,5 @@
 import shutil
+from unittest.mock import MagicMock, patch
 
 import pyexiv2
 import pytest
@@ -157,3 +158,44 @@ def test_write__raw_without_sidecar_creates_sidecar(tmp_path):
     finally:
         img.close()
     assert 'Xmp.dc.subject' in xmp
+
+
+def test_write__deletes_removed_xmp(tmp_path):
+    """Deleted XMP tags are removed from both the image and its sidecar, unless they're set again"""
+    img_copy = tmp_path / DEMO_IMAGE.name
+    shutil.copy(DEMO_IMAGE, img_copy)
+    shutil.copy(DEMO_IMAGE.with_suffix('.xmp'), img_copy.with_suffix('.xmp'))
+
+    meta = BaseMetadata(img_copy)
+    meta.delete_xmp(['Xmp.dwc.institutionCode', 'Xmp.dwc.taxonID'])
+    meta.update({'Xmp.dwc.taxonID': '12345'})
+    meta.write()
+
+    assert 'Xmp.dwc.institutionCode' not in meta.xmp
+    for path in [img_copy, img_copy.with_suffix('.xmp')]:
+        img = pyexiv2.Image(str(path))
+        try:
+            xmp = img.read_xmp()
+        finally:
+            img.close()
+        assert 'Xmp.dwc.institutionCode' not in xmp
+        assert xmp['Xmp.dwc.taxonID'] == '12345'
+
+
+def test_read_metadata__non_utf8(tmp_path):
+    """If metadata isn't UTF-8 encoded, it's read again with escaped characters"""
+    img_copy = tmp_path / DEMO_IMAGE.name
+    shutil.copy(DEMO_IMAGE, img_copy)
+
+    def read_exif(encoding):
+        if encoding == 'utf-8':
+            raise UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte')
+        return {'Exif.Image.Make': 'Camera'}
+
+    mock_image = MagicMock()
+    mock_image.read_exif.side_effect = read_exif
+    with patch('naturtag.metadata.base.Image', return_value=mock_image):
+        meta = BaseMetadata(img_copy)
+
+    assert meta.exif == {'Exif.Image.Make': 'Camera'}
+    mock_image.read_xmp.assert_called_with(encoding='unicode_escape')

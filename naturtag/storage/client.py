@@ -2,6 +2,7 @@ from datetime import datetime
 from itertools import chain
 from logging import getLogger
 from pathlib import Path
+from threading import Lock
 from time import time
 from typing import Iterator, Optional
 
@@ -34,6 +35,7 @@ class iNatDbClient(iNatClient):
         kwargs.setdefault('user_agent', f'naturtag/{get_version()}')
         super().__init__(**kwargs)
         self.db_path = db_path
+        self.db_write_lock = Lock()
         self.taxa = TaxonDbController(self)
         self.observations = ObservationDbController(self, taxon_controller=self.taxa)
 
@@ -238,9 +240,10 @@ class ObservationDbController(ObservationController):
         logger.debug(f'{total} new observations found')
 
     def save(self, observations: list[Observation]):
-        """Save observations to the database (full records + text search index)"""
-        save_observations(observations, self.client.db_path)
-        index_observation_text(observations, self.client.db_path)
+        """Save observations to the database (full records + text search index) (thread-safe)"""
+        with self.client.db_write_lock:
+            save_observations(observations, self.client.db_path)
+            index_observation_text(observations, self.client.db_path)
 
 
 class TaxonDbController(TaxonController):
@@ -264,7 +267,7 @@ class TaxonDbController(TaxonController):
             logger.debug(f'Fetching remaining {len(remaining_ids)} taxa from API')
             api_results = super().from_ids(remaining_ids, **params).all() if remaining_ids else []
             taxa.extend(api_results)
-            save_taxa(api_results, self.client.db_path)
+            self.save(api_results)
             api_results = self._add_db_taxonomy(api_results)
 
         logger.debug(f'Finished in {time() - start:.2f} seconds')
@@ -341,5 +344,10 @@ class TaxonDbController(TaxonController):
     def search(self, **params) -> WrapperPaginator[Taxon]:
         """Search taxa, and save results to the database (for future reference by ID)"""
         results = super().search(**params).all()
-        save_taxa(results, self.client.db_path)
+        self.save(results)
         return WrapperPaginator(results)
+
+    def save(self, taxa: list[Taxon]):
+        """Save taxa to the database (thread-safe)"""
+        with self.client.db_write_lock:
+            save_taxa(taxa, self.client.db_path)
