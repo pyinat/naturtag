@@ -1,16 +1,21 @@
 import math
 from collections import OrderedDict
 from logging import getLogger
-from typing import Iterator
+from typing import Iterable, Iterator
 
 from attr import define
 from pyinaturalist import Observation, Taxon
-from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import QLabel, QPushButton
-from shiboken6 import isValid
 
-from naturtag.constants import DEFAULT_DISPLAY_PAGE_SIZE, N_DISPLAY_TAXON_THUMBNAILS, PAGE_CACHE_MAX
+from naturtag.constants import (
+    DEFAULT_DISPLAY_PAGE_SIZE,
+    N_DISPLAY_TAXON_THUMBNAILS,
+    PAGE_CACHE_MAX,
+    Priority,
+)
 from naturtag.controllers import BaseController, ObservationInfoSection
+from naturtag.utils.tasks import RequestTracker
 from naturtag.widgets import HorizontalLayout, ObservationList
 from naturtag.widgets.style import fa_icon
 
@@ -56,8 +61,9 @@ class ObservationController(BaseController):
         self._cache_generation = 0
         self._sync_in_progress: bool = False
         self._sync_succeeded: bool = False
-        # Incremented for each observation display request, to reject superseded lookups
-        self._observation_request = 0
+        # A new request is started for each observation display request, to reject superseded
+        # lookups
+        self._observation_requests = RequestTracker(self)
         self._precache_in_progress: bool = False
 
         # User observations
@@ -117,19 +123,18 @@ class ObservationController(BaseController):
     def display_observation_by_id(self, observation_id: int):
         """Display full observation details"""
         # Supersede any pending lookups, even if this observation is already displayed
-        self._observation_request += 1
-        request_id = self._observation_request
+        request_id = self._observation_requests.new()
         if self.displayed_observation and self.displayed_observation.id == observation_id:
             return
 
         def on_result(observation: Observation):
-            if isValid(self) and request_id == self._observation_request:
+            if self._observation_requests.is_current(request_id):
                 self._apply_observation(observation)
 
         logger.info(f'Loading observation {observation_id}')
         self.app.threadpool.schedule(
             lambda: self.app.client.observations(observation_id, taxonomy=True, ident_taxa=True),
-            priority=QThread.HighPriority,
+            priority=Priority.HIGH,
             on_result=on_result,
         )
 
@@ -143,7 +148,7 @@ class ObservationController(BaseController):
         logger.debug(f'Loading observations from DB (page {self.page})')
         self.app.threadpool.schedule(
             self._get_db_page,
-            priority=QThread.NormalPriority,
+            priority=Priority.NORMAL,
             page=self.page,
             generation=self._cache_generation,
             on_result=self.on_db_page_loaded,
@@ -161,7 +166,7 @@ class ObservationController(BaseController):
         logger.info('Starting background observation sync')
         self.app.threadpool.schedule_paginator(
             self._sync_observations,
-            priority=QThread.LowPriority,
+            priority=Priority.LOW,
             total_results=self.total_results or None,
             yield_between_pages=True,
             on_result=self.on_sync_page_received,
@@ -194,13 +199,14 @@ class ObservationController(BaseController):
 
     def _start_precache_thumbnails(self, observations: list[Observation]):
         """Schedule thumbnail pre-caching for a single sync page on the background pool"""
-        if not any(self._get_obs_image_urls(obs) for obs in observations):
+        url_lists = [urls for obs in observations if (urls := self._get_obs_image_urls(obs))]
+        if not url_lists:
             return
         self.app.threadpool.schedule_paginator(
-            self._precache_observations,
-            priority=QThread.LowPriority,
+            self._precache_urls,
+            priority=Priority.LOW,
             background=True,
-            observations=observations,
+            url_lists=url_lists,
         )
 
     def _start_precache_all_thumbnails(self):
@@ -216,7 +222,7 @@ class ObservationController(BaseController):
         logger.info(f'Starting thumbnail pre-cache for {total} observations')
         self.app.threadpool.schedule_paginator(
             self._precache_thumbnails,
-            priority=QThread.LowPriority,
+            priority=Priority.LOW,
             total_results=total or None,
             background=True,
             on_finished=self._on_precache_finished,
@@ -239,7 +245,7 @@ class ObservationController(BaseController):
     @Slot(Observation)
     def display_observation(self, observation: Observation):
         """Display full details for a single observation, superseding any pending lookups"""
-        self._observation_request += 1
+        self._observation_requests.new()
         self._apply_observation(observation)
 
     def _apply_observation(self, observation: Observation):
@@ -414,14 +420,14 @@ class ObservationController(BaseController):
         """Fetch and cache thumbnails for all observations in the DB"""
         username = self.app.settings.username
         for obs_page in self.app.client.observations.search_user_db_paginated(username=username):
-            yield from self._precache_observations(obs_page)
+            yield from self._precache_urls(self._get_obs_image_urls(obs) for obs in obs_page)
 
-    def _precache_observations(self, observations: list[Observation]):
-        """Fetch and cache thumbnails for the given observations.
+    def _precache_urls(self, url_lists: Iterable[list[str]]) -> Iterator[list[str]]:
+        """Fetch and cache thumbnails for each observation's image URLs.
 
-        Yields each observation after its thumbnails are cached, as a single-item page. This allows
-        the PaginatedWorker to check for cancellation between observations, for a quick shutdown.
+        Yields each observation's URLs after they're cached, as a page. This allows the
+        PaginatedWorker to check for cancellation between observations, for a quick shutdown.
         """
-        for obs in observations:
-            self.app.img_fetcher.precache_image(self._get_obs_image_urls(obs))
-            yield [obs]
+        for urls in url_lists:
+            self.app.img_fetcher.precache_image(urls)
+            yield urls

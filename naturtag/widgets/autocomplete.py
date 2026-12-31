@@ -37,7 +37,7 @@ class TaxonAutocomplete(QLineEdit):
 
         # Results are fetched from FTS5, and passed to the completer via an intermediate model
         self.taxon_completer = TaxonAutocompleter(get_app().settings.db_path)
-        self._search_timer = QTimer()
+        self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(150)
         self._search_timer.timeout.connect(self._do_search)

@@ -2,11 +2,11 @@ from logging import getLogger
 from typing import Optional
 
 from pyinaturalist import Taxon, TaxonCount, TaxonCounts
-from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import QTabWidget, QWidget
 from shiboken6 import isValid
 
-from naturtag.constants import MAX_DISPLAY_OBSERVED
+from naturtag.constants import MAX_DISPLAY_OBSERVED, Priority
 from naturtag.controllers import (
     BaseController,
     TaxonInfoSection,
@@ -15,6 +15,7 @@ from naturtag.controllers import (
     get_app,
 )
 from naturtag.storage import AppState
+from naturtag.utils.tasks import RequestTracker
 from naturtag.widgets import HorizontalLayout, TaxonList, VerticalLayout
 from naturtag.widgets.style import fa_icon
 
@@ -33,8 +34,8 @@ class TaxonController(BaseController):
         self.root = HorizontalLayout(self)
         self.root.setAlignment(Qt.AlignLeft)
         self.selected_taxon: Taxon = None
-        # Incremented for each taxon display request, to reject superseded lookups
-        self._taxon_request = 0
+        # A new request is started for each taxon display request, to reject superseded lookups
+        self._taxon_requests = RequestTracker(self)
 
         # Search inputs
         self.search = TaxonSearch()
@@ -81,13 +82,12 @@ class TaxonController(BaseController):
         # Supersede any pending lookups, even if this taxon is already selected. Results are
         # matched by request rather than by ID, since the API may return a different ID (for
         # merged or synonym taxa).
-        self._taxon_request += 1
-        request_id = self._taxon_request
+        request_id = self._taxon_requests.new()
         if self.selected_taxon and self.selected_taxon.id == taxon_id:
             return
 
         def on_result(taxon: Taxon):
-            if isValid(self) and request_id == self._taxon_request:
+            if self._taxon_requests.is_current(request_id):
                 self._apply_taxon(taxon)
 
         # Fetch taxon record
@@ -97,7 +97,7 @@ class TaxonController(BaseController):
             self.app.threadpool.cancel(group='taxonomy')
         self.app.threadpool.schedule(
             lambda: client.taxa(taxon_id, locale=self.app.settings.locale),
-            priority=QThread.HighPriority,
+            priority=Priority.HIGH,
             group='taxonomy',
             on_result=on_result,
         )
@@ -105,7 +105,7 @@ class TaxonController(BaseController):
     @Slot(Taxon)
     def display_taxon(self, taxon: Taxon, notify: bool = True):
         """Display a taxon, superseding any pending lookups"""
-        self._taxon_request += 1
+        self._taxon_requests.new()
         self._apply_taxon(taxon, notify)
 
     def _apply_taxon(self, taxon: Taxon, notify: bool = True):
@@ -195,14 +195,14 @@ class TaxonTabs(QTabWidget):
 
         app.threadpool.schedule(
             get_recent_taxa,
-            priority=QThread.LowPriority,
+            priority=Priority.LOW,
             group='taxonomy',
             on_result=self.display_recent,
             on_finished=lambda: self._on_init_task_finished('recent') if isValid(self) else None,
         )
         app.threadpool.schedule(
             self.get_user_observed_taxa,
-            priority=QThread.LowPriority,
+            priority=Priority.LOW,
             group='taxonomy',
             on_result=self.display_observed,
             on_finished=lambda: self._on_init_task_finished('observed') if isValid(self) else None,
@@ -250,7 +250,7 @@ class TaxonTabs(QTabWidget):
             [get_taxon_count(taxon_id) for taxon_id in self.user_taxa.top_frequent]
         )
 
-    @Slot(list)
+    @Slot(object)
     def display_observed(self, taxon_counts: TaxonCounts):
         """After fetching observation taxon counts for the user, add info cards for them"""
         self.observed.set_items(list(taxon_counts)[:MAX_DISPLAY_OBSERVED])

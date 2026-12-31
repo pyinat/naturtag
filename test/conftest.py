@@ -9,6 +9,7 @@ import pytest
 from pyinaturalist import Observation, Photo, Taxon
 from PySide6.QtGui import QPixmapCache
 from PySide6.QtWidgets import QMenu, QWidget
+from shiboken6 import isValid
 
 from naturtag.app.threadpool import ProgressBar, ThreadPool, WorkerSignals
 from naturtag.storage import Settings
@@ -188,7 +189,9 @@ def progress_bar(qtbot):
     bar = ProgressBar()
     qtbot.addWidget(bar)
     yield bar
-    bar.reset_timer.stop()
+    # pytest-qt may have already deleted the bar (and its timer)
+    if isValid(bar):
+        bar.reset_timer.stop()
 
 
 @pytest.fixture
@@ -198,4 +201,5 @@ def thread_pool(qtbot):
     yield pool
     pool.wait_for_done(5000)
     qtbot.wait(10)  # Flush queued signals while pool is still alive
-    pool.progress.reset_timer.stop()
+    if isValid(pool.progress):
+        pool.progress.reset_timer.stop()

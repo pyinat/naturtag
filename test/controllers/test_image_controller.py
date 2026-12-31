@@ -353,7 +353,7 @@ def test_refresh_metadata__copies_metadata():
     with (
         patch('naturtag.controllers.image_gallery.copy.deepcopy', return_value=copied),
         patch(
-            'naturtag.controllers.image_gallery._refresh_tags', return_value=copied
+            'naturtag.controllers.image_gallery.refresh_metadata_tags', return_value=copied
         ) as mock_refresh,
         patch.object(MetadataState, 'from_metadata', side_effect=lambda m: _state()) as mock_state,
     ):

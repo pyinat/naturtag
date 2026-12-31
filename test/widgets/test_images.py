@@ -6,10 +6,11 @@ import pytest
 import shiboken6
 from PIL import Image
 from pyinaturalist import Photo
-from PySide6.QtCore import QSize, Qt, QThread
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QImage, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication
 
+from naturtag.constants import Priority
 from naturtag.widgets.images import (
     FAIcon,
     FrameKey,
@@ -205,7 +206,7 @@ def _current_request(mock_app) -> tuple:
     preloaded)
     """
     calls = mock_app.threadpool.schedule.call_args_list
-    idx = max(i for i, c in enumerate(calls) if c.kwargs['priority'] == QThread.HighPriority)
+    idx = max(i for i, c in enumerate(calls) if c.kwargs['priority'] == Priority.HIGH)
     return calls[idx], mock_app._futures[idx]
 
 
@@ -263,7 +264,7 @@ def test_image_window__display_image_fullscreen__first_open_shows_placeholder(
     assert len(mock_app._futures) == 1
     call = mock_app.threadpool.schedule.call_args
     assert call.args[0] is load_local_frame
-    assert call.kwargs['priority'] == QThread.HighPriority
+    assert call.kwargs['priority'] == Priority.HIGH
     assert call.kwargs['group'] == image_window.group
 
 
@@ -456,6 +457,10 @@ def test_pixmap_label__rounded_without_scaling(qtbot):
     assert label.pixmap().toImage().pixelColor(0, 0).alpha() == 0
 
 
+def test_pixmap_label__timer_parent(pixmap_label):
+    assert pixmap_label._smooth_resize_timer.parent() is pixmap_label
+
+
 def test_fa_pixmap__cached(qapp):
     first = fa_pixmap('fa5s.check', 20)
     assert fa_pixmap('fa5s.check', (20, 20)) is first
@@ -608,9 +613,9 @@ def test_image_window__preloads_neighbors(image_window, mock_app, tmp_path):
     calls = mock_app.threadpool.schedule.call_args_list
     assert [c.kwargs['path'] for c in calls] == [paths[0], paths[1], paths[3]]
     assert [c.kwargs['priority'] for c in calls] == [
-        QThread.HighPriority,
-        QThread.LowPriority,
-        QThread.LowPriority,
+        Priority.HIGH,
+        Priority.LOW,
+        Priority.LOW,
     ]
     _run_all_decodes(mock_app)
     assert len(image_window._frames) == 3

@@ -6,9 +6,9 @@ import weakref
 from unittest.mock import MagicMock
 
 import pytest
-from PySide6.QtCore import QThread
 
 from naturtag.app.threadpool import PaginatedWorker, Worker
+from naturtag.constants import Priority
 
 
 def _make_paginator(pages):
@@ -190,6 +190,10 @@ def test_paginated_worker_run__on_finished_emitted_on_error():
     worker.run()
 
     on_finished.assert_called_once()
+
+
+def test_progress_bar__timer_parent(progress_bar):
+    assert progress_bar.reset_timer.parent() is progress_bar
 
 
 def test_progress_bar_add(progress_bar):
@@ -382,6 +386,23 @@ def test_cancel__group_does_not_affect_other_groups(thread_pool):
 def test_cancel__nonexistent_group(thread_pool):
     # Should be a no-op, no error
     thread_pool.cancel(group='does_not_exist')
+
+
+def test_cancel__worker_deleted_during_take(thread_pool, monkeypatch):
+    """If a queued worker finishes and is deleted while it's being cancelled, cancel() doesn't
+    raise
+    """
+    thread_pool.setMaxThreadCount(1)
+    blocker = threading.Event()
+    thread_pool.schedule(lambda: blocker.wait(timeout=5))
+    thread_pool.schedule(lambda: 'x', group='g')
+
+    def try_take(_):
+        raise RuntimeError('Internal C++ object already deleted')
+
+    monkeypatch.setattr(thread_pool, 'tryTake', try_take)
+    thread_pool.cancel(group='g')
+    blocker.set()
 
 
 # --- Signal delivery ---
@@ -793,11 +814,41 @@ def test_page_chain__other_jobs_run_between_pages(thread_pool, qtbot, num_worker
     on_finished = MagicMock()
     thread_pool.schedule_paginator(slow_pages, yield_between_pages=True, on_finished=on_finished)
     assert first_page_started.wait(timeout=2)
-    thread_pool.schedule(lambda: order.append('other job'), priority=QThread.HighPriority)
+    thread_pool.schedule(lambda: order.append('other job'), priority=Priority.HIGH)
     release_first_page.set()
 
     qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
     assert order.index('other job') < order.index('page 2')
+
+
+def test_page_chain__cancel_queued_finishes_later(thread_pool, qtbot):
+    """Cancelling a page chain whose next page is still queued releases its progress immediately,
+    but emits on_finished from the event loop instead of from inside cancel()
+    """
+    gate = _block_pool(thread_pool)
+    on_finished = MagicMock()
+    thread_pool.schedule_paginator(
+        _pages,
+        total_results=5,
+        group='cancel_me',
+        yield_between_pages=True,
+        on_finished=on_finished,
+    )
+
+    thread_pool.cancel('cancel_me')
+    on_finished.assert_not_called()
+    assert thread_pool.progress.maximum() == 1
+
+    qtbot.waitUntil(lambda: on_finished.called, timeout=3000)
+    on_finished.assert_called_once()
+    assert thread_pool._live_chains == set()
+
+    # Cancelling again before or after it has finished is a no-op
+    thread_pool.cancel('cancel_me')
+    gate.set()
+    assert thread_pool.wait_for_done(3000)
+    qtbot.wait(20)
+    on_finished.assert_called_once()
 
 
 def test_page_chain__cancel_between_pages(thread_pool, qtbot):

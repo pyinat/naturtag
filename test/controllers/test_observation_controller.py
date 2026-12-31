@@ -4,8 +4,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pyinaturalist import Photo
-from PySide6.QtCore import QThread
 
+from naturtag.constants import Priority
 from naturtag.controllers.observation_controller import DbPageResult, ObservationController
 from test.conftest import THUMB_URL, _make_obs, _make_taxon
 
@@ -400,8 +400,8 @@ def test_precache_thumbnails__calls_precache_with_urls(controller, mock_app):
 
 
 def test_precache_thumbnails__pagination(controller, mock_app):
-    """_precache_thumbnails (DB path) yields one observation at a time across all DB pages, so
-    cancellation can be checked between observations
+    """_precache_thumbnails (DB path) yields one observation's URLs at a time across all DB pages,
+    so cancellation can be checked between observations
     """
     obs_page1 = [_make_obs(id=i) for i in range(1, 4)]
     obs_page2 = [_make_obs(id=i) for i in range(4, 7)]
@@ -409,8 +409,9 @@ def test_precache_thumbnails__pagination(controller, mock_app):
 
     pages = list(controller._precache_thumbnails())
 
-    assert [[obs.id for obs in page] for page in pages] == [[1], [2], [3], [4], [5], [6]]
-    assert mock_app.img_fetcher.precache_image.call_count == 6
+    expected = [controller._get_obs_image_urls(obs) for obs in obs_page1 + obs_page2]
+    assert pages == expected
+    assert [c.args[0] for c in mock_app.img_fetcher.precache_image.call_args_list] == expected
 
 
 def test_start_precache_thumbnails__schedules_worker(controller, mock_app):
@@ -422,14 +423,15 @@ def test_start_precache_thumbnails__schedules_worker(controller, mock_app):
 
     controller._start_precache_thumbnails(observations)
 
+    url_lists = [controller._get_obs_image_urls(obs) for obs in observations]
     mock_app.threadpool.schedule_paginator.assert_called_once_with(
-        controller._precache_observations,
-        priority=QThread.LowPriority,
+        controller._precache_urls,
+        priority=Priority.LOW,
         background=True,
-        observations=observations,
+        url_lists=url_lists,
     )
-    pages = list(controller._precache_observations(observations))
-    assert [[obs.id for obs in page] for page in pages] == [[0], [1], [2]]
+    pages = list(controller._precache_urls(url_lists))
+    assert pages == url_lists
 
 
 def test_start_precache_thumbnails__skips_when_no_urls(controller, mock_app):
@@ -454,7 +456,7 @@ def test_on_sync_page_received__precache_setting(controller, mock_app, enabled, 
     precache_calls = [
         c
         for c in mock_app.threadpool.schedule_paginator.call_args_list
-        if c.args[0] == controller._precache_observations
+        if c.args[0] == controller._precache_urls
     ]
     assert len(precache_calls) == (1 if should_schedule else 0)
 
@@ -690,7 +692,7 @@ def _lookup_signals(mock_app) -> list:
         for c, signals in zip(
             mock_app.threadpool.schedule.call_args_list, mock_app._futures, strict=False
         )
-        if c.kwargs.get('priority') == QThread.HighPriority
+        if c.kwargs.get('priority') == Priority.HIGH
     ]
 
 

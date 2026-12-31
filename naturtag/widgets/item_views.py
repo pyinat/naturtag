@@ -19,7 +19,6 @@ from PySide6.QtCore import (
     QRectF,
     QSize,
     Qt,
-    QThread,
     Signal,
 )
 from PySide6.QtGui import (
@@ -44,7 +43,8 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import isValid
 
-from naturtag.constants import SIZE_ICON_SM, SIZE_SM
+from naturtag.constants import SIZE_ICON_SM, SIZE_SM, Priority
+from naturtag.utils.tasks import task_group
 from naturtag.widgets.images import (
     _cache_pixmap,
     fetch_image_async,
@@ -122,7 +122,7 @@ class InfoCardModel(QAbstractListModel):
     @property
     def group(self) -> str:
         """Thread pool group for this model's thumbnail requests"""
-        return f'thumbnails-{id(self)}'
+        return task_group(self, 'thumbnails')
 
     @property
     def ids(self) -> list[int]:
@@ -258,7 +258,7 @@ class InfoCardModel(QAbstractListModel):
             logger.debug(f'Failed to load thumbnail {url}: {exc}')
 
         fetch_image_async(
-            on_image, priority=QThread.NormalPriority, group=self.group, on_error=on_error, url=url
+            on_image, priority=Priority.NORMAL, group=self.group, on_error=on_error, url=url
         )
 
     def _cancel_thumbnails(self):

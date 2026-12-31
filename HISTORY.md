@@ -28,6 +28,7 @@
 * Improve speed and memory usage of the image gallery and the taxon and observation lists, especially with large numbers of images: thumbnails appear as they load, and scrolling, clearing, and tagging no longer freeze the UI
 * Add keyboard navigation to the image gallery and the taxon and observation lists (arrow keys, Enter to open, Delete to remove an image)
 * Fix icons and toggle switches keeping their previous colors after switching between light and dark mode
+* Fix observation details, comments, and taxon names containing characters like `<` or `&` displaying incorrectly, and only open web (HTTP/HTTPS) links from observation descriptions and comments
 
 ## 0.9.2 (Unreleased)
 

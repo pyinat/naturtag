@@ -436,3 +436,11 @@ def test_wait_for_expose__timeout(qtbot):
         start = time.monotonic()
         wait_for_expose(widget, timeout_ms=50)
     assert time.monotonic() - start < 2
+
+
+def test_open_about__parent(window):
+    """The About dialog is owned by the main window"""
+    with patch('naturtag.app.app.QMessageBox.exec') as mock_exec:
+        window.open_about()
+    mock_exec.assert_called_once()
+    assert window.findChildren(QMessageBox, options=Qt.FindDirectChildrenOnly)

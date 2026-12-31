@@ -5,12 +5,13 @@ from collections import deque
 from logging import getLogger
 
 from pyinaturalist import Taxon
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QGroupBox, QPushButton, QWidget
 
-from naturtag.constants import SIZE_SM
+from naturtag.constants import SIZE_SM, Priority
 from naturtag.controllers import get_app
 from naturtag.storage import AppState
+from naturtag.utils.tasks import task_group
 from naturtag.widgets import (
     HorizontalLayout,
     ScrollableGridArea,
@@ -45,15 +46,15 @@ class TaxonInfoSection(StylableWidget):
         self.displayed_taxon: Taxon = None
 
         self.group_box = QGroupBox('No taxon selected')
-        self.layout = HorizontalLayout(self)
+        self.section_layout = HorizontalLayout(self)
         root = VerticalLayout(self.group_box)
         images_container = QWidget()
         images_container.setMaximumHeight(316)
         images = HorizontalLayout(images_container)
         images.setContentsMargins(0, 0, 0, 0)
         root.addWidget(images_container)
-        self.layout.addWidget(self.group_box)
-        self.layout.setAlignment(Qt.AlignTop)
+        self.section_layout.addWidget(self.group_box)
+        self.section_layout.setAlignment(Qt.AlignTop)
 
         # Medium taxon default photo
         self.image = TaxonPhoto(hover_icon=True, hover_event=False)  # Disabled until first load
@@ -126,7 +127,7 @@ class TaxonInfoSection(StylableWidget):
     @property
     def thumbnail_group(self) -> str:
         """Thread pool group for additional thumbnails"""
-        return f'images-{id(self)}'
+        return task_group(self, 'images')
 
     def load(self, taxon: Taxon):
         """Load default photo + additional thumbnails"""
@@ -152,7 +153,7 @@ class TaxonInfoSection(StylableWidget):
             self.image,
             photo=taxon.default_photo,
             size='medium',
-            priority=QThread.HighPriority,
+            priority=Priority.HIGH,
         )
         self._update_buttons()
 
@@ -203,15 +204,15 @@ class TaxonomySection(StylableWidget):
 
     def __init__(self, user_taxa: AppState):
         super().__init__()
-        self.layout = HorizontalLayout(self)
+        self.section_layout = HorizontalLayout(self)
 
-        self.ancestors_group = self.layout.add_group(
+        self.ancestors_group = self.section_layout.add_group(
             'Ancestors', min_width=400, max_width=500, policy_min_height=False
         )
         self.ancestors_list = TaxonList(user_taxa)
         self.ancestors_group.addWidget(self.ancestors_list)
 
-        self.children_group = self.layout.add_group(
+        self.children_group = self.section_layout.add_group(
             'Children', min_width=400, max_width=500, policy_min_height=False
         )
         self.children_list = TaxonList(user_taxa)

@@ -157,3 +157,7 @@ def test_key_event(autocomplete, key, expect_emit):
     assert bool(emitted) is expect_emit
     if expect_emit:
         assert consumed is True
+
+
+def test_search_timer__parent(autocomplete):
+    assert autocomplete._search_timer.parent() is autocomplete

@@ -4,10 +4,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pyinaturalist import TaxonCount
-from PySide6.QtCore import QSize, Qt, QThread
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QImage, QResizeEvent
 
-from naturtag.constants import SELECTABLE_ICONIC_TAXA
+from naturtag.constants import SELECTABLE_ICONIC_TAXA, Priority
 from naturtag.controllers.taxon_controller import TaxonController, TaxonTabs
 from naturtag.controllers.taxon_search import IconicTaxonButton, IconicTaxonFilters, _search_taxa
 from test.conftest import _make_taxon
@@ -102,7 +102,7 @@ def test_search_children(controller, mock_app):
 
     call_kwargs = mock_app.client.taxa.search.call_args.kwargs
     assert 99 in call_kwargs['taxon_id']
-    assert call.kwargs['priority'] == QThread.HighPriority
+    assert call.kwargs['priority'] == Priority.HIGH
 
 
 def test_search_children__no_taxon_selected(controller, mock_app):
@@ -230,6 +230,11 @@ def test_iconic_taxon_filters__ctrl_click_selects_multiple(qtbot, iconic_filters
 
     iconic_filters.reset()
     assert iconic_filters.selected_iconic_taxa == []
+
+
+def test_set_taxon__name_escaped(controller):
+    controller.search.set_taxon(_make_taxon(id=1, name='<b>Danaus</b>'))
+    assert '&lt;b&gt;Danaus&lt;/b&gt;' in controller.search.search_children_desc.text()
 
 
 def test_set_search_results(controller):

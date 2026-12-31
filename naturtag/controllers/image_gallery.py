@@ -8,7 +8,7 @@ from functools import partial
 from logging import getLogger
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Optional
 
 from PySide6.QtCore import (
     QAbstractListModel,
@@ -56,8 +56,9 @@ from shiboken6 import isValid
 
 from naturtag.constants import IMAGE_FILETYPES, RAW_FILETYPES, SIZE_DEFAULT, Dimensions, PathOrStr
 from naturtag.controllers import BaseController
-from naturtag.metadata import DerivedMetadata, _refresh_tags
+from naturtag.metadata import DerivedMetadata, refresh_metadata_tags
 from naturtag.utils import generate_thumbnail, get_valid_image_paths
+from naturtag.utils.tasks import task_group
 from naturtag.widgets import ImageWindow, VerticalLayout
 from naturtag.widgets.images import rounded_pixmap
 from naturtag.widgets.item_views import ROOT_INDEX
@@ -91,6 +92,12 @@ PulseRole = Qt.UserRole + 6  #: Progress (0-1) of the 'updated' highlight, if ac
 CELL_MARGIN = 6
 LABEL_HEIGHT = 44
 CARD_RADIUS = 6
+META_ICON_SIZE = 20  #: Size of each metadata icon
+META_ICON_SPACING = 6  #: Space between metadata icons
+META_ICON_PADDING = 3  #: Padding around metadata icons, within their background
+
+#: Type of metadata read or write for a gallery row
+OperationKind = Literal['load', 'tag', 'refresh']
 
 
 @dataclass(frozen=True)
@@ -143,7 +150,7 @@ def refresh_metadata(
     """Refresh tags for an image (thread-safe). The displayed metadata isn't modified; a private
     copy is refreshed and returned.
     """
-    refreshed = _refresh_tags(copy.deepcopy(metadata), client, settings)
+    refreshed = refresh_metadata_tags(copy.deepcopy(metadata), client, settings)
     return MetadataState.from_metadata(refreshed) if refreshed else None
 
 
@@ -160,7 +167,7 @@ class MetadataOperation:
 
     key: int
     number: int
-    kind: str
+    kind: OperationKind
     revision: int
 
 
@@ -275,10 +282,7 @@ class ImageGalleryModel(QAbstractListModel):
         if item.pulse_start is None:
             return None
         progress = (monotonic() - item.pulse_start) * 1000 / PULSE_DURATION_MS
-        if progress >= 1:
-            item.pulse_start = None
-            return None
-        return progress
+        return progress if progress < 1 else None
 
     # Changes
     # ----------------------------------------
@@ -308,13 +312,13 @@ class ImageGalleryModel(QAbstractListModel):
         self._items = []
         self.endResetModel()
 
-    def begin_operation(self, path: Path, kind: str) -> Optional[MetadataOperation]:
+    def begin_operation(self, path: Path, kind: OperationKind) -> Optional[MetadataOperation]:
         """Get context for a new metadata write for an image, superseding earlier ones"""
         if (item := self.item(path)) is None:
             return None
         return self._new_operation(item, kind)
 
-    def _new_operation(self, item: GalleryItem, kind: str) -> MetadataOperation:
+    def _new_operation(self, item: GalleryItem, kind: OperationKind) -> MetadataOperation:
         if kind != 'load':
             item.operation += 1
         return MetadataOperation(item.key, item.operation, kind, self._revision)
@@ -383,10 +387,21 @@ class ImageGalleryModel(QAbstractListModel):
         self.on_pulse.emit()
 
     def pulsing_rows(self) -> list[int]:
-        """Rows that have started the 'updated' highlight, and haven't been painted since it
-        finished
+        """Rows that have started the 'updated' highlight, and haven't been ended with
+        :py:meth:`end_pulses`
         """
         return [row for row, item in enumerate(self._items) if item.pulse_start is not None]
+
+    def end_pulses(self) -> list[int]:
+        """End the 'updated' highlight for all rows
+
+        Returns:
+            Rows that were pulsing
+        """
+        rows = self.pulsing_rows()
+        for row in rows:
+            self._items[row].pulse_start = None
+        return rows
 
     def _row_of_key(self, key: int) -> Optional[int]:
         for row, item in enumerate(self._items):
@@ -436,7 +451,10 @@ class ThumbnailDelegate(QStyledItemDelegate):
 
     def icons_rect(self, cell: QRect) -> QRect:
         thumb = self.thumbnail_rect(cell)
-        return QRect(thumb.left() + 3, thumb.bottom() - 24, 5 * 20 + 4 * 6 + 6, 22)
+        n_icons = len(METADATA_ICONS)
+        width = n_icons * META_ICON_SIZE + (n_icons - 1) * META_ICON_SPACING + 2 * META_ICON_PADDING
+        height = META_ICON_SIZE + 2
+        return QRect(thumb.left() + 3, thumb.bottom() - height - 2, width, height)
 
     def label_rect(self, cell: QRect) -> QRect:
         thumb = self.thumbnail_rect(cell)
@@ -475,15 +493,15 @@ class ThumbnailDelegate(QStyledItemDelegate):
         self._fill_rounded(painter, QRectF(icons_rect), QColor(0, 0, 0, 128), 4)
         flags = index.data(FlagsRole) or frozenset()
         pending = index.data(PendingRole) or frozenset()
-        x = icons_rect.left() + 3
+        x = icons_rect.left() + META_ICON_PADDING
         for key, icon_name in METADATA_ICONS.items():
             if key in pending:
-                pixmap = fa_pixmap(icon_name, 20, dpr=dpr)
+                pixmap = fa_pixmap(icon_name, META_ICON_SIZE, dpr=dpr)
             else:
                 mode = QIcon.Mode.Normal if key in flags else QIcon.Mode.Disabled
-                pixmap = fa_pixmap(icon_name, 20, secondary=True, mode=mode, dpr=dpr)
+                pixmap = fa_pixmap(icon_name, META_ICON_SIZE, secondary=True, mode=mode, dpr=dpr)
             painter.drawPixmap(QPoint(x, icons_rect.top() + 1), pixmap)
-            x += 26
+            x += META_ICON_SIZE + META_ICON_SPACING
 
         # Pending and error icons
         if pending:
@@ -617,7 +635,7 @@ class ImageGalleryView(QListView):
         self.pulse_anim.setDuration(PULSE_DURATION_MS)
         self.pulse_anim.setEasingCurve(QEasingCurve.Linear)
         self.pulse_anim.valueChanged.connect(self._repaint_pulsing)
-        self.pulse_anim.finished.connect(self._repaint_pulsing)
+        self.pulse_anim.finished.connect(self._end_pulses)
         model.on_pulse.connect(self._start_pulse_animation)
 
     def model(self) -> ImageGalleryModel:
@@ -631,8 +649,17 @@ class ImageGalleryView(QListView):
         self.pulse_anim.start()
 
     def _repaint_pulsing(self):
+        self._repaint_rows(self.model().pulsing_rows())
+
+    def _end_pulses(self):
+        """Once the animation has finished, no pulse has been started for at least its duration, so
+        all of them have finished
+        """
+        self._repaint_rows(self.model().end_pulses())
+
+    def _repaint_rows(self, rows: list[int]):
         model = self.model()
-        for row in model.pulsing_rows():
+        for row in rows:
             self.viewport().update(self.visualRect(model.index(row)))
 
     def path_at(self, index: QModelIndex) -> Optional[Path]:
@@ -787,7 +814,7 @@ class ImageGallery(BaseController):
     @property
     def group(self) -> str:
         """Thread pool group for loading images"""
-        return f'gallery-{id(self)}'
+        return task_group(self, 'gallery')
 
     @property
     def paths(self) -> list[Path]:
@@ -800,7 +827,7 @@ class ImageGallery(BaseController):
     def get_metadata(self, path: Path) -> Optional[DerivedMetadata]:
         return self.model.metadata(path)
 
-    def begin_operation(self, path: Path, kind: str) -> Optional[MetadataOperation]:
+    def begin_operation(self, path: Path, kind: OperationKind) -> Optional[MetadataOperation]:
         """Get context for a new metadata write, to pass to :py:meth:`update_metadata`"""
         return self.model.begin_operation(path, kind)
 

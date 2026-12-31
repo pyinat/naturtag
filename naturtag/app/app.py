@@ -309,7 +309,7 @@ class MainWindow(QMainWindow):
 
     def open_about(self):
         """Show an About dialog with basic app information"""
-        about = QMessageBox()
+        about = QMessageBox(self)
         about.setIconPixmap(QPixmap(str(APP_ICON)))
         about.setTextFormat(Qt.RichText)
 

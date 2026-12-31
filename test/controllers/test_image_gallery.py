@@ -354,6 +354,18 @@ def test_update_metadata__empty_result_keeps_metadata(gallery, mock_app, image_f
     assert _index(gallery, image_files[0]).data(PulseRole) is None
 
 
+def test_pulse__ended_after_animation(qtbot, gallery, mock_app, image_files):
+    """Reading a row's pulse doesn't change it; pulses are ended when the animation finishes"""
+    _load_all(gallery, mock_app, image_files[:2])
+    gallery.model.pulse(image_files[0])
+    index = _index(gallery, image_files[0])
+    assert index.data(PulseRole) is not None
+    assert gallery.model.pulsing_rows() == [0]
+
+    qtbot.waitUntil(lambda: gallery.model.pulsing_rows() == [], timeout=3000)
+    assert index.data(PulseRole) is None
+
+
 def test_update_metadata__latest_operation_wins(gallery, mock_app, image_files):
     """An older write that finishes after a newer one doesn't replace its metadata"""
     _load_all(gallery, mock_app, image_files[:1])

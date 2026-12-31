@@ -146,10 +146,10 @@ def _refresh_tags_iter(
     for image_path in get_valid_image_paths(
         image_paths, recursive, create_sidecars=settings.sidecar, include_raw=True
     ):
-        yield _refresh_tags(DerivedMetadata(image_path), client, settings)
+        yield refresh_metadata_tags(DerivedMetadata(image_path), client, settings)
 
 
-def _refresh_tags(
+def refresh_metadata_tags(
     metadata: DerivedMetadata, client: iNatDbClient, settings: Settings
 ) -> Optional[DerivedMetadata]:
     """Refresh existing metadata for a single image

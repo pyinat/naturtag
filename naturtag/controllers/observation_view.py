@@ -2,16 +2,19 @@
 
 # TODO: code reuse with taxon_view
 # TODO: nav history
+import html
 import webbrowser
 from collections import deque
 from logging import getLogger
+from urllib.parse import urlsplit
 
 from pyinaturalist import Comment, Identification, Observation, Taxon
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QGroupBox, QLabel, QPushButton, QScrollArea, QWidget
 
-from naturtag.constants import SIZE_SM
+from naturtag.constants import SIZE_SM, Priority
 from naturtag.controllers import get_app
+from naturtag.utils.tasks import task_group
 from naturtag.widgets import (
     GEOPRIVACY_ICONS,
     QUALITY_GRADE_ICONS,
@@ -45,8 +48,8 @@ class ObservationInfoSection(StylableWidget):
         self.selected_observation: Observation = None
 
         self.group_box = QGroupBox('No observation selected')
-        self.layout = HorizontalLayout(self)
-        self.layout.setContentsMargins(0, 0, 0, 0)
+        self.section_layout = HorizontalLayout(self)
+        self.section_layout.setContentsMargins(0, 0, 0, 0)
         root = VerticalLayout(self.group_box)
 
         # Scrollable area wrapping images and details
@@ -65,7 +68,7 @@ class ObservationInfoSection(StylableWidget):
         images.setContentsMargins(0, 0, 0, 0)
         images.setAlignment(Qt.AlignTop)
         scroll_layout.addWidget(images_container)
-        self.layout.addWidget(self.group_box)
+        self.section_layout.addWidget(self.group_box)
 
         # Medium default photo
         self.image = ObservationPhoto(hover_icon=True, hover_event=False)  # Disabled until 1st load
@@ -79,6 +82,7 @@ class ObservationInfoSection(StylableWidget):
         # Selected observation details
         self.description = QLabel()
         self.description.setWordWrap(True)
+        self.description.linkActivated.connect(open_web_link)
         self.description.setMaximumWidth(500)
         self.details = IconLabelList()
         self.details_right = IconLabelList()
@@ -148,7 +152,7 @@ class ObservationInfoSection(StylableWidget):
     @property
     def thumbnail_group(self) -> str:
         """Thread pool group for additional thumbnails"""
-        return f'images-{id(self)}'
+        return task_group(self, 'images')
 
     def load(self, obs: Observation):
         """Load default photo + additional thumbnails"""
@@ -174,7 +178,7 @@ class ObservationInfoSection(StylableWidget):
             self.image,
             photo=obs.default_photo,
             size='medium',
-            priority=QThread.HighPriority,
+            priority=Priority.HIGH,
         )
         self._update_buttons()
 
@@ -189,7 +193,7 @@ class ObservationInfoSection(StylableWidget):
             self.thumbnails.addWidget(thumb)
 
         # Load observation details
-        # TODO: code reuse with ObservationInfoCard
+        # TODO: code reuse with ObservationListModel
         # TODO: Format description in text box with border
         observed_date_str = (
             obs.observed_on.strftime('%Y-%m-%d %H:%M:%S') if obs.observed_on else 'unknown date'
@@ -198,7 +202,7 @@ class ObservationInfoSection(StylableWidget):
             obs.created_at.strftime('%Y-%m-%d %H:%M:%S') if obs.created_at else 'unknown date'
         )
         num_ids = obs.identifications_count or 0
-        quality_str = obs.quality_grade.replace('_', ' ').title().replace('Id', 'ID')
+        quality_str = html.escape(obs.quality_grade.replace('_', ' ').title().replace('Id', 'ID'))
         self.description.setText(obs.description)
 
         # Left column: basic attributes
@@ -213,11 +217,11 @@ class ObservationInfoSection(StylableWidget):
         )
         self.details.add_line(
             'mdi.map-marker',
-            f'<b>Location:</b> {obs.private_place_guess or obs.place_guess}',
+            f'<b>Location:</b> {html.escape(str(obs.private_place_guess or obs.place_guess))}',
         )
         self.details.add_line(
             GEOPRIVACY_ICONS.get(obs.geoprivacy, 'mdi.map-marker'),
-            f'<b>Coordinates:</b> {_format_location(obs)}',
+            f'<b>Coordinates:</b> {html.escape(_format_location(obs))}',
         )
         self.details.add_line(
             'mdi.map-marker-radius',
@@ -227,13 +231,17 @@ class ObservationInfoSection(StylableWidget):
         # Right column: annotations, ofvs, and tags
         self.details_right.clear()
         for a in obs.annotations or []:
-            self.details_right.add_line('mdi.label', f'<b>{a.term}:</b> {a.value}')
+            self.details_right.add_line(
+                'mdi.label', f'<b>{html.escape(str(a.term))}:</b> {html.escape(str(a.value))}'
+            )
         for ofv in obs.ofvs or []:
             self.details_right.add_line(
-                'mdi.format-list-bulleted', f'<b>{ofv.name}:</b> {str(ofv.value)}'
+                'mdi.format-list-bulleted',
+                f'<b>{html.escape(str(ofv.name))}:</b> {html.escape(str(ofv.value))}',
             )
         if obs.tags:
-            self.details_right.add_line('fa5s.tags', f'<b>Tags:</b> {", ".join(obs.tags)}')
+            tags = html.escape(', '.join(obs.tags))
+            self.details_right.add_line('fa5s.tags', f'<b>Tags:</b> {tags}')
 
         # Identifications and comments
         self.id_comments_container.clear()
@@ -302,23 +310,27 @@ class ActivityCard(StylableWidget):
         layout.addLayout(self.content, stretch=1)
 
         date_str = item.created_at.strftime('%Y-%m-%d %H:%M') if item.created_at else ''
-        header = QLabel(f'<b>{item.username}</b> · {date_str}')
+        header = QLabel(f'<b>{html.escape(str(item.username))}</b> · {date_str}')
         header.setTextFormat(Qt.RichText)
         header.setAlignment(Qt.AlignLeft)
         self.content.addWidget(header)
 
         # Add taxon, if one exists
+        # Internal link: show the taxon in the Species tab, instead of opening a URL
         if taxon := getattr(item, 'taxon', None):
-            taxon_label = QLabel(f'<a href="#"><i>{taxon.full_name}</i></a>')
+            taxon_label = QLabel(f'<a href="#"><i>{html.escape(taxon.full_name)}</i></a>')
             taxon_label.setTextFormat(Qt.RichText)
             taxon_label.setAlignment(Qt.AlignLeft)
             taxon_label.setOpenExternalLinks(False)
             taxon_label.linkActivated.connect(lambda _: self.on_view_taxon_by_id.emit(taxon.id))
             self.content.addWidget(taxon_label)
 
+        # Comment bodies may contain plain text with newlines or HTML, so the format is detected
+        # automatically. Links in them are external, and only web URLs are opened.
         if item.body:
             body = QLabel(item.body)
             body.setWordWrap(True)
+            body.linkActivated.connect(open_web_link)
             body.setAlignment(Qt.AlignLeft)
             self.content.addWidget(body)
 
@@ -338,6 +350,24 @@ class IdentificationCard(ActivityCard):
 
 
 # TODO: move to pyinaturalist.Observation
+def open_web_link(url: str) -> bool:
+    """Open a link from user-provided text in a browser, if it's an absolute HTTP(S) URL.
+    Relative, local file, and other links are ignored.
+
+    Returns:
+        ``True`` if the link was opened
+    """
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        parts = None
+    if not parts or parts.scheme.lower() not in ('http', 'https') or not parts.hostname:
+        logger.warning(f'Ignoring link: {url!r}')
+        return False
+    webbrowser.open(url.strip())
+    return True
+
+
 def _format_location(obs: Observation) -> str:
     """Format the observation coordinates + geoprivacy, if available"""
     coords = obs.private_location or obs.location

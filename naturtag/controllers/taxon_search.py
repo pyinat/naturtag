@@ -1,10 +1,11 @@
 """Components for searching for taxa"""
 
+import html
 from logging import getLogger
 from typing import TYPE_CHECKING, Optional
 
 from pyinaturalist import IconPhoto, Taxon
-from PySide6.QtCore import QSize, Qt, QThread, Signal, Slot
+from PySide6.QtCore import QSize, Qt, Signal, Slot
 from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -16,8 +17,9 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import isValid
 
-from naturtag.constants import COMMON_RANKS, RANKS, SELECTABLE_ICONIC_TAXA
+from naturtag.constants import COMMON_RANKS, RANKS, SELECTABLE_ICONIC_TAXA, Priority
 from naturtag.controllers import get_app
+from naturtag.utils.tasks import RequestTracker
 from naturtag.widgets import (
     CollapsiblePanel,
     GridLayout,
@@ -46,7 +48,7 @@ class TaxonSearch(CollapsiblePanel):
     def __init__(self):
         super().__init__(content_width=CONTENT_WIDTH)
         self.selected_taxon: Taxon = None
-        self._search_request = 0
+        self._search_requests = RequestTracker(self)
 
         # Taxon name autocomplete
         self.autocomplete = TaxonAutocomplete()
@@ -116,19 +118,19 @@ class TaxonSearch(CollapsiblePanel):
         request_id = self._new_search_request()
 
         def on_result(taxa: list[Taxon]):
-            if request_id == self._search_request:
+            if self._search_requests.is_current(request_id):
                 logger.debug('\n'.join([str(t) for t in taxa[:10]]))
                 self.on_results.emit(taxa)
 
         def on_error(exc: Exception):
-            if request_id == self._search_request:
+            if self._search_requests.is_current(request_id):
                 logger.warning(f'Taxon search failed: {exc}')
                 self.on_message.emit('Taxon search failed')
 
         app.threadpool.schedule(
             _search_taxa,
             client=app.client,
-            priority=QThread.HighPriority,
+            priority=Priority.HIGH,
             group=SEARCH_GROUP,
             on_result=on_result,
             on_error=on_error,
@@ -144,9 +146,8 @@ class TaxonSearch(CollapsiblePanel):
 
     def _new_search_request(self) -> int:
         """Supersede any previous search, and drop it if it hasn't started yet"""
-        self._search_request += 1
         get_app().threadpool.cancel(SEARCH_GROUP)
-        return self._search_request
+        return self._search_requests.new()
 
     def reset(self):
         """Reset all search filters, and ignore results from any search in progress"""
@@ -167,7 +168,9 @@ class TaxonSearch(CollapsiblePanel):
     @Slot(Taxon)
     def set_taxon(self, taxon: Taxon):
         self.selected_taxon = taxon
-        self.search_children_desc.setText(f'Search within children of <b><i>{taxon.name}</i></b>')
+        self.search_children_desc.setText(
+            f'Search within children of <b><i>{html.escape(taxon.name)}</i></b>'
+        )
 
 
 def _search_taxa(client: 'iNatDbClient', **params) -> list[Taxon]:

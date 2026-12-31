@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 from pyinaturalist import Comment, Identification, Photo, Taxon, User
+from PySide6.QtCore import Qt
 
 from naturtag.controllers.observation_view import (
     CommentCard,
@@ -12,6 +13,7 @@ from naturtag.controllers.observation_view import (
     ObservationInfoSection,
     _format_location,
     _sort_id_comments,
+    open_web_link,
 )
 from test.conftest import _make_obs
 
@@ -231,3 +233,82 @@ def test_obs_info_load__thumbnail_group(obs_info, mock_app):
         if c.kwargs.get('size') == 'thumbnail'
     ]
     assert thumbnail_groups == [obs_info.thumbnail_group] * 2
+
+
+def test_activity_card__username_escaped(qtbot, mock_app):
+    item = _make_comment(user=User(id=2, login='<b>user</b>'))
+    card = CommentCard(item)
+    qtbot.addWidget(card)
+    header = list(card.content.widgets)[0]
+    assert '&lt;b&gt;user&lt;/b&gt;' in header.text()
+
+
+def test_activity_card__plain_text_body(qtbot, mock_app):
+    """A plain text comment keeps its newlines"""
+    card = CommentCard(_make_comment(body='Line 1\nLine 2'))
+    qtbot.addWidget(card)
+    body = list(card.content.widgets)[-1]
+    assert body.text() == 'Line 1\nLine 2'
+    assert body.textFormat() == Qt.AutoText
+    assert not body.openExternalLinks()
+
+
+@pytest.mark.parametrize(
+    'url, expect_opened',
+    [
+        ('https://www.inaturalist.org/observations/1', True),
+        ('http://example.com/page?q=1', True),
+        (' HTTPS://example.com ', True),
+        ('https://', False),
+        ('http:///path', False),
+        ('http://[invalid', False),
+        ('/observations/1', False),
+        ('page.html', False),
+        ('#', False),
+        ('file:///etc/passwd', False),
+        ('javascript:alert(1)', False),
+        ('naturtag://taxa/1', False),
+    ],
+)
+def test_open_web_link(url, expect_opened):
+    with patch('naturtag.controllers.observation_view.webbrowser.open') as mock_open:
+        assert open_web_link(url) is expect_opened
+    assert mock_open.call_count == int(expect_opened)
+
+
+@pytest.mark.parametrize(
+    'url, expect_opened',
+    [('https://example.com', True), ('file:///etc/passwd', False)],
+)
+def test_comment_card__body_links(qtbot, mock_app, url, expect_opened):
+    card = CommentCard(_make_comment(body=f'<a href="{url}">link</a>'))
+    qtbot.addWidget(card)
+    body = list(card.content.widgets)[-1]
+
+    with patch('naturtag.controllers.observation_view.webbrowser.open') as mock_open:
+        body.linkActivated.emit(url)
+
+    assert mock_open.call_count == int(expect_opened)
+
+
+def test_identification_card__taxon_link_is_internal(qtbot, mock_app):
+    """The taxon link navigates within the app, and doesn't open a browser"""
+    card = IdentificationCard(_make_identification())
+    qtbot.addWidget(card)
+    taxon_label = list(card.content.widgets)[1]
+
+    with (
+        patch('naturtag.controllers.observation_view.webbrowser.open') as mock_open,
+        qtbot.waitSignal(card.on_view_taxon_by_id),
+    ):
+        taxon_label.linkActivated.emit('#')
+    mock_open.assert_not_called()
+
+
+def test_load__details_escaped(obs_info):
+    obs = _make_obs(place_guess='<i>Somewhere</i>', tags=['<tag>'])
+    obs_info.load(obs)
+    labels = [*obs_info.details.grid.widgets, *obs_info.details_right.grid.widgets]
+    texts = [label.text() for label in labels]
+    assert any('&lt;i&gt;Somewhere&lt;/i&gt;' in t for t in texts)
+    assert any('&lt;tag&gt;' in t for t in texts)

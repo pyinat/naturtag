@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional, TypeAlias, Union
 
 from pyinaturalist import Photo
-from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -31,9 +31,11 @@ from naturtag.constants import (
     IconDimensions,
     IntOrStr,
     PathOrStr,
+    Priority,
 )
 from naturtag.storage.remote_images import resolve_url
 from naturtag.utils import generate_preview, is_raw_path, read_qimage
+from naturtag.utils.tasks import RequestTracker, task_group
 from naturtag.widgets import StylableWidget, VerticalLayout
 from naturtag.widgets.layouts import GridLayout, HorizontalLayout
 from naturtag.widgets.style import fa_icon, fa_pixmap
@@ -70,7 +72,7 @@ PIXMAP_REQUEST_PROPERTY = 'pixmap_request'
 
 def fetch_image_async(
     on_image: Callable[[QImage], None],
-    priority: QThread.Priority = QThread.NormalPriority,
+    priority: Priority = Priority.NORMAL,
     group: str = 'images',
     on_error: Optional[Callable[[Exception], None]] = None,
     **kwargs,
@@ -131,7 +133,7 @@ def _cache_pixmap(pixmap: QPixmap, **kwargs):
 
 def set_pixmap_async(
     pixmap_label: QLabel,
-    priority: QThread.Priority = QThread.NormalPriority,
+    priority: Priority = Priority.NORMAL,
     group: str = 'images',
     **kwargs,
 ) -> Optional['WorkerSignals']:
@@ -554,7 +556,7 @@ class ImageWindow(StylableWidget):
         self.image_paths: list[Path] = []
         self.selected_path = Path('.')
         self.displayed_item: Union[Path, Photo, None] = None
-        self._request_id = 0
+        self._requests = RequestTracker(self)
         self._frames: OrderedDict[FrameKey, QPixmap] = OrderedDict()
         self.setWindowTitle('Naturtag')
 
@@ -583,7 +585,7 @@ class ImageWindow(StylableWidget):
     @property
     def group(self) -> str:
         """Thread pool group for this window's image requests"""
-        return f'fullscreen-{id(self)}'
+        return task_group(self, 'fullscreen')
 
     def display_image_fullscreen(self, selected_path: Path, image_paths: list[Path]):
         """Open window to a selected image, and save other available image paths for navigation"""
@@ -668,7 +670,7 @@ class ImageWindow(StylableWidget):
             path=path,
             target_size=target_size,
             cached=frozenset(self._frames) if cached is None else cached,
-            priority=QThread.HighPriority if display else QThread.LowPriority,
+            priority=Priority.HIGH if display else Priority.LOW,
             group=self.group,
             on_result=on_frame,
             on_error=on_error,
@@ -716,13 +718,12 @@ class ImageWindow(StylableWidget):
         """Start a new image request, superseding any previous ones and cancelling queued work"""
         from naturtag.controllers import get_app
 
-        self._request_id += 1
         get_app().threadpool.cancel(self.group)
-        return self._request_id
+        return self._requests.new()
 
     def is_current(self, request_id: int) -> bool:
         """Check if an image request is still the latest one for a window that still exists"""
-        return isValid(self) and isValid(self.image) and self._request_id == request_id
+        return self._requests.is_current(request_id) and isValid(self.image)
 
     def show_loading(self):
         """Clear the previous image and caption, and show a placeholder until a new one is ready"""
@@ -853,7 +854,7 @@ class RemoteImageWindow(ImageWindow):
         threadpool.schedule(
             img_fetcher.get_cached_qimage,
             photo=photo,
-            priority=QThread.HighPriority,
+            priority=Priority.HIGH,
             group=self.group,
             on_result=lambda image: on_loaded('preview', image),
             on_error=lambda exc: on_failed('preview', exc),
@@ -862,7 +863,7 @@ class RemoteImageWindow(ImageWindow):
             img_fetcher.get_qimage,
             photo=photo,
             size='original',
-            priority=QThread.HighPriority,
+            priority=Priority.HIGH,
             group=self.group,
             on_result=lambda image: on_loaded('original', image),
             on_error=lambda exc: on_failed('original', exc),

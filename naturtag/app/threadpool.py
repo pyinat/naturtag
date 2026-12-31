@@ -22,6 +22,8 @@ from PySide6.QtWidgets import QGraphicsOpacityEffect, QProgressBar
 from shiboken6 import delete as shiboken_delete
 from shiboken6 import isValid
 
+from naturtag.constants import Priority
+
 logger = getLogger(__name__)
 
 
@@ -59,7 +61,7 @@ class ThreadPool(QThreadPool):
     def schedule(
         self,
         callback: Callable,
-        priority: QThread.Priority = QThread.NormalPriority,
+        priority: Priority = Priority.NORMAL,
         total_results: Optional[int] = None,
         increment_length: bool = False,
         group: str | None = None,
@@ -99,7 +101,7 @@ class ThreadPool(QThreadPool):
     def schedule_paginator(
         self,
         callback: Callable,
-        priority: QThread.Priority = QThread.NormalPriority,
+        priority: Priority = Priority.NORMAL,
         total_results: Optional[int] = None,
         group: str | None = None,
         *,
@@ -152,7 +154,7 @@ class ThreadPool(QThreadPool):
     def _start_worker(
         self,
         worker: 'BaseWorker',
-        priority: QThread.Priority,
+        priority: Priority,
         total_results: Optional[int],
         group: str | None,
         background: bool = False,
@@ -161,9 +163,7 @@ class ThreadPool(QThreadPool):
     ) -> 'WorkerSignals':
         """Connect handlers, progress, and cleanup to a worker, and then start it"""
         signals = worker.signals
-        for signal_name, handler in handlers.items():
-            if handler is not None:
-                getattr(signals, signal_name).connect(handler)
+        _connect_handlers(signals, handlers)
         worker.pool = self.background if background else self
         if track_progress and not background:
             worker.progress = self.reserve_progress(total_results or 1)
@@ -175,7 +175,7 @@ class ThreadPool(QThreadPool):
         # before start() returned, that reference would never be removed. So the worker waits for
         # start() to return before running.
         worker.start_gate.clear()
-        worker.pool.start(worker, priority.value)
+        worker.pool.start(worker, int(priority))
         worker.start_gate.set()
         return signals
 
@@ -226,7 +226,14 @@ class ThreadPool(QThreadPool):
 
     def _take_worker(self, worker: 'BaseWorker') -> bool:
         """Remove a worker from its pool's queue, if it hasn't started yet, and release it"""
-        if not isValid(worker) or worker.pool is None or not worker.pool.tryTake(worker):
+        if not isValid(worker) or worker.pool is None:
+            return False
+        try:
+            taken = worker.pool.tryTake(worker)
+        # The worker may have finished and been deleted by its pool since it was checked
+        except RuntimeError:
+            return False
+        if not taken:
             return False
         self._release_worker(worker)
         # A taken auto-delete runnable is owned by the caller, so it must be deleted explicitly
@@ -259,7 +266,9 @@ class ThreadPool(QThreadPool):
         self.progress.reset()
 
     def _cancel_group(self, group: str):
-        """Cancel only queued tasks belonging to a specific group."""
+        """Cancel queued tasks belonging to a specific group, and stop any page chains in the
+        group after their current page. Running tasks are not interrupted.
+        """
         for chain in [c for c in self._live_chains if c.group == group]:
             chain.cancel()
         with self._group_lock:
@@ -291,7 +300,6 @@ class ProgressReservation:
     def is_current(self) -> bool:
         return isValid(self.pool) and self.epoch == self.pool._progress_epoch
 
-    @Slot(int)
     def advance(self, amount: int = 1):
         amount = min(amount, self.remaining)
         if amount <= 0 or not self.is_current:
@@ -435,7 +443,7 @@ class PageChain:
         pool: ThreadPool,
         callback: Callable,
         kwargs: dict,
-        priority: QThread.Priority,
+        priority: Priority,
         group: str | None,
         background: bool,
     ):
@@ -454,18 +462,22 @@ class PageChain:
         self._finished = False
 
     def start(self, total_results: int, **handlers: Callable | None):
-        for signal_name, handler in handlers.items():
-            if handler is not None:
-                getattr(self.signals, signal_name).connect(handler)
+        _connect_handlers(self.signals, handlers)
         if not self.background:
             self._progress = self.pool.reserve_progress(total_results)
         self._next()
 
     def cancel(self):
-        """Stop after the current page. If the next page hasn't started yet, finish now."""
+        """Stop after the current page. If the next page hasn't started yet, release its progress
+        now, and emit ``on_finished`` from the event loop (rather than from inside the caller's
+        ``cancel()``, which may still be iterating over other jobs).
+        """
         self._cancelled = True
         if self._step is not None and self.pool._take_worker(self._step):
-            self._finish()
+            self._step = None
+            if self._progress:
+                self._progress.finish(succeeded=False)
+            QTimer.singleShot(0, self._finish)
 
     def _next(self):
         step = Worker(self._next_page)
@@ -521,6 +533,13 @@ class PageChain:
         self.signals.deleteLater()
 
 
+def _connect_handlers(signals: 'WorkerSignals', handlers: dict[str, Callable | None]):
+    """Connect each handler (if any) to the signal with the same name"""
+    for signal_name, handler in handlers.items():
+        if handler is not None:
+            getattr(signals, signal_name).connect(handler)
+
+
 class WorkerSignals(QObject):
     """Signals used by a worker thread (can't be set directly on a QRunnable)"""
 
@@ -539,9 +558,8 @@ class ProgressBar(QProgressBar):
         super().__init__(**kwargs)
         self.setMaximum(0)
         self.setValue(0)
-        self.lock = RLock()
 
-        self.reset_timer = QTimer()
+        self.reset_timer = QTimer(self)
         self.reset_timer.timeout.connect(self.reset)
         # The opacity effect makes the bar render offscreen, so it's only enabled while fading
         self.op_effect = QGraphicsOpacityEffect(self)
@@ -556,26 +574,23 @@ class ProgressBar(QProgressBar):
         if not isValid(self):
             return
         self.fadein()
-        with self.lock:
-            self.setMaximum(self.maximum() + amount)
+        self.setMaximum(self.maximum() + amount)
 
     @Slot(int)
     def advance(self, amount: int = 1):
         if not isValid(self):
             return
-        with self.lock:
-            new_value = min(self.value() + amount, self.maximum())
-            self.setValue(new_value)
-            if new_value == self.maximum():
-                self.schedule_reset()
+        new_value = min(self.value() + amount, self.maximum())
+        self.setValue(new_value)
+        if new_value == self.maximum():
+            self.schedule_reset()
 
     def remove(self, amount: int):
         """Decrease maximum by ``amount`` to account for cancelled tasks."""
-        with self.lock:
-            new_max = max(self.maximum() - amount, self.value())
-            self.setMaximum(new_max)
-            if self.value() == new_max:
-                self.schedule_reset()
+        new_max = max(self.maximum() - amount, self.value())
+        self.setMaximum(new_max)
+        if self.value() == new_max:
+            self.schedule_reset()
 
     def schedule_reset(self):
         """After a delay, if no new tasks have been added, reset and hide the progress bar"""

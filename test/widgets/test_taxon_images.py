@@ -2,9 +2,10 @@ from unittest.mock import MagicMock
 
 import pytest
 from pyinaturalist import Photo, Taxon
-from PySide6.QtCore import QSize, Qt, QThread
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QImage, QPixmap
 
+from naturtag.constants import Priority
 from naturtag.widgets.item_views import DetailRowsRole, IdRole, ObjectRole, SubtitleRole
 from naturtag.widgets.taxon_images import TaxonImageWindow, TaxonList, TaxonPhoto
 
@@ -177,7 +178,7 @@ def test_taxon_window__first_open(taxon_window, window_taxon, mock_app):
     assert original_call.args[0] is mock_app.img_fetcher.get_qimage
     assert original_call.kwargs['size'] == 'original'
     for call in (preview_call, original_call):
-        assert call.kwargs['priority'] == QThread.HighPriority
+        assert call.kwargs['priority'] == Priority.HIGH
         assert call.kwargs['group'] == taxon_window.group
 
 
