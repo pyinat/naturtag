@@ -139,6 +139,26 @@ def test_write__lr_hierarchical_subject_uses_rdf_bag(tmp_path):
     assert '<rdf:Seq>' not in lr_block
 
 
+@pytest.mark.parametrize(
+    'write_kwargs',
+    [
+        {'write_sidecar': False},
+        {'write_exif': False, 'write_iptc': False, 'write_xmp': False, 'write_sidecar': True},
+    ],
+    ids=['embedded', 'sidecar'],
+)
+def test_write__unreadable_file_raises(tmp_path, write_kwargs):
+    """A file exiv2 can't open for writing raises instead of silently skipping the write"""
+    img_copy = tmp_path / DEMO_IMAGE.name
+    shutil.copy(DEMO_IMAGE, img_copy)
+    meta = BaseMetadata(img_copy)
+    img_copy.write_text('not a valid image')
+    meta.sidecar_path.write_text('not valid XMP')
+
+    with pytest.raises(RuntimeError):
+        meta.write(**write_kwargs)
+
+
 def test_write__raw_without_sidecar_creates_sidecar(tmp_path):
     """Writing metadata to a RAW file with no existing sidecar should create one
     (regression test for silent no-op when the sidecar didn't exist yet)"""

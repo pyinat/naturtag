@@ -3,7 +3,7 @@
 ## 0.10.0 (Unreleased)
 
 **Images & metadata**
-* Add support for viewing RAW images, generating thumbnails, and tagging via XMP sidecars
+* Add support for RAW image formats: tagging, viewing, preview thumbnails, and RAW+JPG pairs
 * Add support for digiKam hierarchical tags and fix parsing its flat keywords
 * Display images with the correct EXIF orientation and improve sharpness on high-DPI displays
 * Improve image loading speed and memory usage
@@ -17,6 +17,7 @@
 * Fix saving Recent and Favorite directories and preserving unsaved settings changes
 * Fix taxon search filters and improve error messages for failed taxon and observation lookups
 * Fix freezes and other issues when closing the application
+* Show which images couldn't be tagged or refreshed, and why
 
 **Observations & database**
 * Fix missing observations after changing usernames and missed updates during sync

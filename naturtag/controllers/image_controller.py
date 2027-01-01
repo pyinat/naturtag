@@ -5,7 +5,7 @@ from logging import getLogger
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from attr import frozen
+from attr import field, frozen
 from pyinaturalist import Observation, Taxon
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QSizePolicy
@@ -36,8 +36,9 @@ if TYPE_CHECKING:
 
 logger = getLogger(__name__)
 
+MAX_FAILED_NAMES = 3  #: Number of failed file names to list in a write failure message
 
-# TODO: Handle write errors (like file locked) and show dialog
+
 class ImageController(BaseController):
     """Controller for selecting and tagging local image files"""
 
@@ -100,7 +101,11 @@ class ImageController(BaseController):
         self.on_selection_changed.connect(self.gallery.model.set_pending)
         photo_layout.addWidget(self.gallery)
         # Keep writes ordered even if an image is removed and added again during a write.
-        self._writes = MetadataWriteQueue(on_result=self.gallery.update_metadata)
+        self._writes = MetadataWriteQueue(
+            on_result=self._on_write_result, on_idle=self._on_writes_idle
+        )
+        #: Files that couldn't be written since the write queue was last idle
+        self._write_failures: dict[Path, str] = {}
 
     def run(self):
         """Run image tagging for selected images and input"""
@@ -124,19 +129,31 @@ class ImageController(BaseController):
         # Images are tagged in separate tasks, but the observation and taxon are only looked up once
         lookup = SourceLookup(self.app.client)
 
-        def tag_image(image_path: Path) -> Optional[MetadataState]:
+        def tag_image(image_path: Path, raw_path: Optional[Path]) -> WriteResult:
+            # Tag a paired RAW file in the same task, since it shares a sidecar with the image
+            paths = [p for p in (image_path, raw_path) if p is not None]
+            failures: dict[Path, str] = {}
             results = tag_images(
-                [image_path],
+                paths,
                 obs_id,
                 taxon_id,
                 client=lookup,
                 settings=self.app.settings,
+                failures=failures,
             )
-            return MetadataState.from_metadata(results[0]) if results else None
+            result = next((m for m in results if m.image_path == image_path), None)
+            return WriteResult(MetadataState.from_metadata(result) if result else None, failures)
+
+        def tag_kwargs(operation: MetadataOperation) -> dict[str, Any]:
+            # Get the paired RAW file when the write starts, in case it was paired while queued
+            return {
+                'image_path': operation.path,
+                'raw_path': self.gallery.get_raw_path(operation.path),
+            }
 
         for image_path in image_paths:
             if operation := self.gallery.begin_operation(image_path, 'tag'):
-                self._writes.add(operation, tag_image, lambda op: {'image_path': op.path})
+                self._writes.add(operation, tag_image, tag_kwargs)
         self.info(f'Tagging {len(image_paths)} images with metadata for {selected_id}')
 
     def refresh(self):
@@ -166,12 +183,35 @@ class ImageController(BaseController):
         """
         if (metadata := self.gallery.get_metadata(operation.path)) is None:
             return None
-        return {'metadata': metadata, 'client': lookup, 'settings': self.app.settings}
+        return {
+            'metadata': metadata,
+            'client': lookup,
+            'settings': self.app.settings,
+            'raw_path': self.gallery.get_raw_path(operation.path),
+        }
 
     @property
     def pending_writes(self) -> int:
         """Number of metadata writes (tag or refresh) that are queued or running"""
         return self._writes.pending_count
+
+    def _on_write_result(self, operation: MetadataOperation, result: WriteResult):
+        self._write_failures.update(result.failures)
+        self.gallery.update_metadata(operation, result.state, result.failures)
+
+    def _on_writes_idle(self):
+        """After a batch of writes, show one message for any files that couldn't be written"""
+        if not self._write_failures:
+            return
+        names = [path.name for path in self._write_failures]
+        shown = ', '.join(names[:MAX_FAILED_NAMES])
+        if len(names) > MAX_FAILED_NAMES:
+            shown += f', and {len(names) - MAX_FAILED_NAMES} more'
+        self.info(
+            f"Couldn't write {len(names)} file(s): {shown}. "
+            'Hover over the warning icons for details.'
+        )
+        self._write_failures.clear()
 
     def stop_writes(self):
         """Drop queued metadata writes and don't start any more (for example, before quitting)"""
@@ -304,13 +344,29 @@ class ImageController(BaseController):
 
 
 def refresh_metadata(
-    metadata: DerivedMetadata, client: ObservationSource, settings: 'Settings'
-) -> Optional[MetadataState]:
-    """Refresh tags for an image (thread-safe). The displayed metadata isn't modified; a private
-    copy is refreshed and returned.
+    metadata: DerivedMetadata,
+    client: ObservationSource,
+    settings: 'Settings',
+    raw_path: Optional[Path] = None,
+) -> WriteResult:
+    """Refresh tags for an image and its paired RAW file, if any (thread-safe). The displayed
+    metadata isn't modified; a private copy is refreshed and returned.
     """
-    refreshed = refresh_metadata_tags(copy.deepcopy(metadata), client, settings)
-    return MetadataState.from_metadata(refreshed) if refreshed else None
+    failures: dict[Path, str] = {}
+    refreshed = refresh_metadata_tags(
+        copy.deepcopy(metadata), client, settings, raw_path=raw_path, failures=failures
+    )
+    return WriteResult(MetadataState.from_metadata(refreshed) if refreshed else None, failures)
+
+
+@frozen
+class WriteResult:
+    """Result of a metadata write (tag or refresh) for a gallery row"""
+
+    #: Updated metadata for the row's image, if it was written
+    state: Optional[MetadataState] = None
+    #: Files that couldn't be read or written, with an error message for each
+    failures: dict[Path, str] = field(factory=dict)
 
 
 @frozen
@@ -318,7 +374,7 @@ class QueuedWrite:
     """A metadata write waiting for its turn in a :py:class:`MetadataWriteQueue`"""
 
     operation: MetadataOperation
-    callback: Callable[..., Optional[MetadataState]]
+    callback: Callable[..., WriteResult]
     get_kwargs: Callable[[MetadataOperation], Optional[dict[str, Any]]]
 
 
@@ -329,10 +385,16 @@ class MetadataWriteQueue:
 
     Args:
         on_result: Called with each write's operation and its result
+        on_idle: Called when the last queued write finishes, and no more are waiting
     """
 
-    def __init__(self, on_result: Callable[[MetadataOperation, Optional[MetadataState]], Any]):
+    def __init__(
+        self,
+        on_result: Callable[[MetadataOperation, WriteResult], Any],
+        on_idle: Optional[Callable[[], Any]] = None,
+    ):
         self.on_result = on_result
+        self.on_idle = on_idle
         self._queues: dict[Path, deque[QueuedWrite]] = {}
         self._stopped = False
 
@@ -353,7 +415,7 @@ class MetadataWriteQueue:
     def add(
         self,
         operation: MetadataOperation,
-        callback: Callable[..., Optional[MetadataState]],
+        callback: Callable[..., WriteResult],
         get_kwargs: Callable[[MetadataOperation], Optional[dict[str, Any]]],
     ) -> None:
         """Queue a metadata write
@@ -391,3 +453,5 @@ class MetadataWriteQueue:
             del self._queues[key]
         elif not self._stopped:
             self._start(key)
+        if not self._queues and not self._stopped and self.on_idle:
+            self.on_idle()
