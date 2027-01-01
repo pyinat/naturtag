@@ -139,3 +139,11 @@ def test_to_xmp_coords():
         'Xmp.exif.GPSLongitude': '122,29.171399999999267W',  # negative longitude = West
         'Xmp.exif.GPSHPositioningError': '50/1',
     }
+
+
+def test_to_xmp_coords__near_whole_degrees() -> None:
+    coords = (41.000001, -93.000001)
+    xmp = to_xmp_coords(coords)
+    assert 'e' not in xmp['Xmp.exif.GPSLatitude'].lower()
+    assert 'e' not in xmp['Xmp.exif.GPSLongitude'].lower()
+    assert convert_xmp_coords(xmp) == pytest.approx(coords, abs=1e-12)

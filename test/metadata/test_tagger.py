@@ -453,6 +453,18 @@ def test_refresh_tags__preserve_filled_gps(
     _check_dwc_location(blank_image, (3, 4), 10)
 
 
+def test_refresh_tags__preserve_scientific_notation_gps(tmp_path: Path, settings: Settings) -> None:
+    path = tmp_path / 'photo.xmp'
+    photo = DerivedMetadata(path).from_observation(OBSERVATION)
+    photo.update(
+        {'Xmp.exif.GPSLatitude': '41,5.999999984851456e-05N', 'Xmp.exif.GPSLongitude': '93,30W'}
+    )
+    photo.write()
+
+    assert refresh_tags([path], client=_client(OBSERVATION), settings=settings)
+    assert DerivedMetadata(path).coordinates == pytest.approx((41.000001, -93.5), abs=1e-12)
+
+
 def test_tag_images__preserve_camera_gps(blank_image: Path, settings: Settings) -> None:
     """Matching DwC on the initial tag must never make the camera fix replaceable."""
     photo = DerivedMetadata(blank_image)

@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import Optional
 
 from pyinaturalist.constants import Coordinates
@@ -73,25 +74,21 @@ def to_exif_coords(coords: Coordinates, accuracy: Optional[int] = None) -> dict[
 
 def to_xmp_coords(coords: Coordinates, accuracy: Optional[int] = None) -> dict[str, str]:
     """Convert decimal degrees to XMP-formatted GPS coordinates (DDM)"""
-    metadata = {}
-
-    degrees, minutes = _decimal_to_ddm(coords[0])
-    direction = 'S' if coords[0] < 0 else 'N'
-    metadata['Xmp.exif.GPSLatitude'] = f'{degrees},{minutes}{direction}'
-
-    degrees, minutes = _decimal_to_ddm(coords[1])
-    direction = 'W' if coords[1] < 0 else 'E'
-    metadata['Xmp.exif.GPSLongitude'] = f'{degrees},{minutes}{direction}'
+    latitude, longitude = coords
+    metadata = {
+        'Xmp.exif.GPSLatitude': _format_xmp_coord(latitude, 'S' if latitude < 0 else 'N'),
+        'Xmp.exif.GPSLongitude': _format_xmp_coord(longitude, 'W' if longitude < 0 else 'E'),
+    }
 
     if accuracy is not None:
         metadata['Xmp.exif.GPSHPositioningError'] = f'{accuracy}/1'
     return metadata
 
 
-def _decimal_to_ddm(dd: float) -> tuple[int, float]:
-    """Convert decimal degrees to (degrees, decimal minutes)"""
+def _format_xmp_coord(dd: float, direction: str) -> str:
+    """Write decimal minutes in fixed-point notation without rounding small values to zero."""
     degrees, minutes = divmod(abs(dd) * 60, 60)
-    return int(degrees), minutes
+    return f'{int(degrees)},{Decimal(str(minutes)):f}{direction}'
 
 
 def _decimal_to_dms(dd: float) -> tuple[int, int, float]:
@@ -126,7 +123,8 @@ def _get_xmp_coord(value: str) -> float:
     """Translate a value from XMP-formatted EXIF GPSInfo into decimal degrees.
     Examples: '41,37.10N' (DDM) or '41,37,6N' (DMS)
     """
-    if match := re.fullmatch(r'(\d+),(\d+(?:\.\d+)?)([NSEW])', value):
+    # Existing XMP may contain small decimal minutes in scientific notation.
+    if match := re.fullmatch(r'(\d+),(\d+(?:\.\d+)?(?:[eE]-\d+)?)([NSEW])', value):
         degrees, minutes, direction = match.groups()
         return _ddm_to_decimal(float(degrees), float(minutes), direction)
     if match := re.fullmatch(r'(\d+),(\d+),(\d+(?:\.\d+)?)([NSEW])', value):
