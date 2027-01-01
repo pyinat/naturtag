@@ -21,7 +21,13 @@ from naturtag.metadata.derived import (
     _get_taxon_hierarchical_keywords,
     _get_taxonomy_keywords,
 )
-from naturtag.metadata.gps import convert_dwc_coords, convert_exif_coords, convert_xmp_coords
+from naturtag.metadata.gps import (
+    convert_dwc_coords,
+    convert_exif_coords,
+    convert_xmp_coords,
+    to_exif_coords,
+    to_xmp_coords,
+)
 from naturtag.metadata.tagger import (
     SourceLookup,
     observation_to_metadata,
@@ -274,6 +280,13 @@ def image_path(tmp_path) -> Path:
 
 
 @pytest.fixture
+def blank_image(tmp_path: Path) -> Path:
+    path = tmp_path / 'photo.jpg'
+    Image.new('RGB', (4, 4)).save(path)
+    return path
+
+
+@pytest.fixture
 def settings(tmp_path) -> Settings:
     return Settings(path=tmp_path / 'settings.yml')
 
@@ -304,13 +317,15 @@ def _dwc_keys(xmp: dict) -> set[str]:
 
 def test_tag_images__round_trip(image_path, settings):
     """Tags written from an observation can be read back from the image"""
+    original_coords = DerivedMetadata(image_path).coordinates
     results = tag_images([image_path], client=_client(OBSERVATION), settings=settings)
 
     meta = DerivedMetadata(image_path)
     assert [r.image_path for r in results] == [image_path]
     assert meta.observation_id == OBSERVATION.id
     assert meta.taxon_id == SPECIES.id
-    assert meta.coordinates == pytest.approx(OBSERVATION.location, abs=1e-4)
+    assert meta.coordinates == original_coords
+    assert meta.to_observation().location == pytest.approx(OBSERVATION.location, abs=1e-4)
     kv_keywords = meta.keyword_meta.kv_keywords
     assert kv_keywords['taxonomy:family'] == 'Rhagionidae'
     assert kv_keywords['taxonomy:species'] == 'Chrysopilus ornatus'
@@ -356,14 +371,13 @@ def test_tag_images__round_trip(image_path, settings):
     ],
 )
 def test_tag_images__location(
-    tmp_path: Path,
+    blank_image: Path,
     settings: Settings,
     overrides: dict,
     expected_location: Coordinates | None,
     expected_accuracy: int | None,
 ) -> None:
-    path = tmp_path / 'photo.jpg'
-    Image.new('RGB', (4, 4)).save(path)
+    path = blank_image
     fields = {
         'location': (1, 2),
         'positional_accuracy': 7,
@@ -389,6 +403,159 @@ def test_tag_images__location(
         assert xmp.get('Xmp.exif.GPSHPositioningError') == error
         assert xmp.get('Xmp.dwc.coordinateUncertaintyInMeters') == uncertainty
         assert xmp['Xmp.dwc.verbatimLocality'] == 'Private'
+
+
+def _read_gps(path: Path) -> list[dict]:
+    """Read each GPS copy independently, including altitude, refs and accuracy."""
+    exif, _, embedded = _read_file(path)
+    sidecar_path = path.with_suffix('.xmp')
+    sidecar = _read_file(sidecar_path)[2] if sidecar_path.exists() else {}
+    return [
+        {k: v for k, v in tags.items() if k.startswith(('Exif.GPSInfo.', 'Xmp.exif.GPS'))}
+        for tags in (exif, embedded, sidecar)
+    ]
+
+
+def _check_dwc_location(path: Path, location: Coordinates | None, accuracy: int | None) -> None:
+    for source in (path, path.with_suffix('.xmp')):
+        xmp = _read_file(source)[2]
+        if location:
+            assert convert_dwc_coords(xmp) == location
+        else:
+            assert 'Xmp.dwc.decimalLatitude' not in xmp
+            assert 'Xmp.dwc.decimalLongitude' not in xmp
+        assert xmp.get('Xmp.dwc.coordinateUncertaintyInMeters') == (
+            str(accuracy) if accuracy is not None else None
+        )
+
+
+@pytest.mark.parametrize('obscured', [True, False])
+def test_refresh_tags__preserve_filled_gps(
+    blank_image: Path, settings: Settings, obscured: bool
+) -> None:
+    original = evolve(
+        OBSERVATION,
+        location=(1, 2),
+        obscured=obscured,
+        public_positional_accuracy=21000 if obscured else 10,
+    )
+    assert tag_images([blank_image], client=_client(original), settings=settings)
+    before = _read_gps(blank_image)
+    assert convert_exif_coords(before[0]) == (1, 2)
+    assert all(convert_xmp_coords(xmp) == (1, 2) for xmp in before[1:])
+    _check_dwc_location(blank_image, (1, 2), original.public_positional_accuracy)
+
+    updated = (
+        evolve(original, private_location=(3, 4)) if obscured else evolve(original, location=(3, 4))
+    )
+    assert refresh_tags([blank_image], client=_client(updated), settings=settings)
+    assert _read_gps(blank_image) == before
+    _check_dwc_location(blank_image, (3, 4), 10)
+
+
+def test_tag_images__preserve_camera_gps(blank_image: Path, settings: Settings) -> None:
+    """Matching DwC on the initial tag must never make the camera fix replaceable."""
+    photo = DerivedMetadata(blank_image)
+    photo.update({**to_exif_coords((41, -93), 5), 'Exif.GPSInfo.GPSAltitude': '250/1'})
+    photo.write(write_sidecar=False)
+    before = _read_gps(blank_image)
+    original = evolve(OBSERVATION, location=(41, -93))
+    obscured = evolve(original, location=(1, 2), obscured=True, public_positional_accuracy=21000)
+    hidden = evolve(original, location=None)
+    for refresh, observation, accuracy in [
+        (False, original, 10),
+        (True, obscured, 21000),
+        (True, hidden, None),
+        (False, Observation(taxon=SPECIES), None),
+    ]:
+        operation = refresh_tags if refresh else tag_images
+        assert operation([blank_image], client=_client(observation), settings=settings)
+        assert _read_gps(blank_image) == before
+        _check_dwc_location(blank_image, observation.location, accuracy)
+
+
+@pytest.mark.parametrize(
+    'embedded, sidecar',
+    [
+        (to_xmp_coords((0, 2), 7), {'Xmp.exif.GPSLatitude': 'invalid'}),
+        ({'Xmp.exif.GPSLatitude': 'invalid'}, to_xmp_coords((3, 0), 8)),
+        (to_xmp_coords((1, 2), 7), to_xmp_coords((3, 4), 8)),
+        (to_exif_coords((1, 2), 7), to_xmp_coords((3, 4), 8)),
+    ],
+    ids=['embedded-only', 'sidecar-only', 'conflicting-xmp', 'conflicting-exif'],
+)
+@pytest.mark.parametrize('taxon_only', [False, True])
+def test_tag_images__preserve_gps_across_sources(
+    blank_image: Path, settings: Settings, embedded: dict, sidecar: dict, taxon_only: bool
+) -> None:
+    photo = DerivedMetadata(blank_image)
+    photo.update({**embedded, 'Xmp.dwc.decimalLatitude': 'invalid'})
+    photo.write(write_sidecar=False)
+    separate = DerivedMetadata(photo.sidecar_path)
+    separate.update(
+        {
+            **sidecar,
+            'Xmp.dwc.decimalLatitude': '11',
+            'Xmp.dwc.decimalLongitude': '12',
+            'Xmp.dwc.coordinateUncertaintyInMeters': '50',
+        }
+    )
+    separate.write()
+    before = _read_gps(blank_image)
+
+    obs = (
+        Observation(taxon=SPECIES) if taxon_only else evolve(OBSERVATION, positional_accuracy=None)
+    )
+    assert tag_images([blank_image], client=_client(obs), settings=settings)
+    assert _read_gps(blank_image) == before
+    _check_dwc_location(blank_image, obs.location, None)
+
+
+@pytest.mark.parametrize(
+    'invalid',
+    [
+        {'Exif.GPSInfo.GPSLatitude': '41/1 0/1 0/1'},
+        {**to_exif_coords((41, -93)), 'Exif.GPSInfo.GPSLongitude': '0/0 0/1 0/1'},
+        {'Xmp.exif.GPSLatitude': 'invalid', 'Xmp.exif.GPSLongitude': '93,0W'},
+        {**to_exif_coords((0, 0)), **to_xmp_coords((0, 0))},
+        {'Xmp.exif.GPSLatitude': '41,0N'},
+    ],
+    ids=['incomplete-exif', 'zero-denominator', 'malformed-xmp', 'placeholder', 'split-xmp'],
+)
+@pytest.mark.parametrize('location', [None, (1, 2)])
+def test_tag_images__repair_gps(
+    blank_image: Path, settings: Settings, invalid: dict, location: Coordinates | None
+) -> None:
+    photo = DerivedMetadata(blank_image)
+    photo.update(
+        {
+            **invalid,
+            'Exif.GPSInfo.GPSHPositioningError': '55/1',
+            'Exif.GPSInfo.GPSAltitude': '250/1',
+            'Xmp.exif.GPSHPositioningError': '55/1',
+            'Xmp.dwc.decimalLatitude': '11',
+            'Xmp.dwc.decimalLongitude': '12',
+        }
+    )
+    photo.write(write_sidecar=False)
+    separate = DerivedMetadata(photo.sidecar_path)
+    separate.update({'Xmp.exif.GPSLongitude': '93,0W', 'Xmp.exif.GPSHPositioningError': '55/1'})
+    separate.write()
+    before = _read_gps(blank_image)
+    obs = evolve(OBSERVATION, location=location, positional_accuracy=None)
+    assert tag_images([blank_image], client=_client(obs), settings=settings)
+    _check_dwc_location(blank_image, location, None)
+    if not location:
+        assert _read_gps(blank_image) == before
+        return
+
+    exif, embedded, sidecar = _read_gps(blank_image)
+    assert convert_exif_coords(exif) == location
+    assert exif['Exif.GPSInfo.GPSAltitude'] == '250/1'
+    assert 'Exif.GPSInfo.GPSHPositioningError' not in exif
+    for xmp in (embedded, sidecar):
+        assert convert_xmp_coords(xmp) == location
+        assert 'Xmp.exif.GPSHPositioningError' not in xmp
 
 
 @pytest.mark.parametrize(

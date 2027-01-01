@@ -10,6 +10,7 @@
 * Fix incorrect EXIF coordinates in the Eastern Hemisphere
 * Fix GPS accuracy writes, read XMP coordinates with seconds, and ignore invalid coordinates
 * Use consistent observation coordinates and accuracy
+* Preserve existing GPS when tagging or refreshing photos and fill missing or invalid GPS from observations
 * Fix leftover Darwin Core metadata when re-tagging an image
 * Preserve unrelated tags and multilingual titles when editing images and XMP sidecars
 * Fix sidecar edits that restored old coordinates and keywords

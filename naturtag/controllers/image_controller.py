@@ -305,7 +305,7 @@ class ImageController(BaseController):
         card = self._add_source_card(ObservationList(), observation)
         card.on_select.connect(self.on_view_observation_id)
         pending = {'taxon', 'observation', 'tags'}
-        if observation.location:
+        if observation.private_location or observation.location:
             pending.add('geo')
         if self.app.settings.sidecar:
             pending.add('sidecar')

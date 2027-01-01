@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
-from pyinaturalist import Observation
+from pyinaturalist import Coordinates, Observation
 
 from naturtag.metadata.derived import (
     DWC_XMP_KEYS,
@@ -10,6 +10,7 @@ from naturtag.metadata.derived import (
     get_inaturalist_ids,
     simplify_keys,
 )
+from naturtag.metadata.gps import to_exif_coords, to_xmp_coords
 from test.conftest import DEMO_IMAGES_DIR, _make_obs, _make_taxon
 
 DEMO_IMAGE = DEMO_IMAGES_DIR / '78513963.jpg'
@@ -101,6 +102,51 @@ def test_update__empty_is_noop():
     original_taxon_id = meta.taxon_id
     meta.update({})
     assert meta.taxon_id == original_taxon_id
+
+
+@pytest.mark.parametrize(
+    'exif, sidecar, embedded, expected',
+    [
+        ((41, -93), (3, 4), (5, 6), (41, -93)),
+        ((0, 0), (3, 4), (5, 6), (3, 4)),
+        ((0, -93), (3, 4), (5, 6), (0, -93)),
+        (None, (0, 0), (5, 0), (5, 0)),
+        (None, None, (0, 0), (1, 2)),
+    ],
+)
+def test_coordinates__prefer_gps(
+    tmp_path: Path,
+    exif: Coordinates | None,
+    sidecar: Coordinates | None,
+    embedded: Coordinates,
+    expected: Coordinates,
+) -> None:
+    path = tmp_path / 'photo.jpg'
+    Image.new('RGB', (4, 4)).save(path)
+    photo = DerivedMetadata(path)
+    if exif:
+        photo.update(to_exif_coords(exif))
+    photo.update(to_xmp_coords(embedded))
+    photo.write(write_sidecar=False)
+    separate = DerivedMetadata(path.with_suffix('.xmp'))
+    separate.update({'Xmp.dwc.decimalLatitude': '1', 'Xmp.dwc.decimalLongitude': '2'})
+    if sidecar:
+        separate.update(to_xmp_coords(sidecar))
+    separate.write()
+
+    reopened = DerivedMetadata(path)
+    assert reopened.coordinates == expected
+    assert reopened.to_observation().location == (1, 2)
+
+
+def test_coordinates__edited_xmp_survives_tagging(tmp_path: Path) -> None:
+    path = tmp_path / 'photo.xmp'
+    photo = DerivedMetadata(path)
+    photo.update(to_xmp_coords((41, -93)))
+    photo.write()
+    photo.from_observation(_make_obs(location=(1, 2)))
+    photo.write()
+    assert DerivedMetadata(path).coordinates == (41, -93)
 
 
 def test_update_coordinates():

@@ -98,6 +98,8 @@ class DerivedMetadata(BaseMetadata):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # The merged XMP view can mix axes. Keep GPS edits per axis even after write().
+        self._xmp_gps_edits: dict[str, str | None] = {}
         # Define lazy-loaded properties
         self._coordinates = None
         self.inaturalist_ids = None
@@ -131,15 +133,25 @@ class DerivedMetadata(BaseMetadata):
 
     @property
     def coordinates(self) -> Optional[Coordinates]:
-        """Get coordinates as decimal degrees from EXIF or XMP metadata"""
+        """Prefer the photo's GPS fix, falling back to the observation location."""
         if self._coordinates is None:
             self._coordinates = (
-                convert_dwc_coords(self.xmp)
-                or convert_exif_coords(self.exif)
-                or convert_xmp_coords(self.xmp)
-                or NULL_COORDS
+                self._gps_coordinates() or convert_dwc_coords(self.xmp) or NULL_COORDS
             )
         return self._coordinates
+
+    def _gps_coordinates(self) -> Coordinates | None:
+        """Find a complete GPS fix without combining axes from different sources."""
+        coords = convert_exif_coords(self.exif)
+        if coords and coords != NULL_COORDS:
+            return coords
+
+        edits = self._xmp_gps_edits
+        for source in (self.sidecar_xmp, self.embedded_xmp):
+            coords = convert_xmp_coords(source | edits if edits else source)
+            if coords and coords != NULL_COORDS:
+                return coords
+        return None
 
     @property
     def date(self) -> Optional[str]:
@@ -245,6 +257,9 @@ class DerivedMetadata(BaseMetadata):
         if not new_metadata:
             return
         super().update(new_metadata)
+        for key in ('Xmp.exif.GPSLatitude', 'Xmp.exif.GPSLongitude'):
+            if key in new_metadata:
+                self._xmp_gps_edits[key] = new_metadata[key]
         self._update_derived_properties()
 
     def update_coordinates(
@@ -254,9 +269,14 @@ class DerivedMetadata(BaseMetadata):
             self._coordinates = NULL_COORDS
             return
 
-        self.update(
-            {**to_exif_coords(coordinates, accuracy), **to_xmp_coords(coordinates, accuracy)}
-        )
+        changes: dict[str, str | None] = {
+            **to_exif_coords(coordinates, accuracy),
+            **to_xmp_coords(coordinates, accuracy),
+        }
+        if accuracy is None:
+            changes['Exif.GPSInfo.GPSHPositioningError'] = None
+            changes['Xmp.exif.GPSHPositioningError'] = None
+        self.update(changes)
         self._coordinates = coordinates
 
     def update_keywords(self, keywords):
@@ -295,7 +315,12 @@ class DerivedMetadata(BaseMetadata):
         # Convert and add coordinates
         # TODO: Add other metadata like title, description, tags, etc.
         observation = _select_location(observation)
-        self.update_coordinates(observation.location, observation.positional_accuracy)
+        if (
+            observation.location
+            and observation.location != NULL_COORDS
+            and not self._gps_coordinates()
+        ):
+            self.update_coordinates(observation.location, observation.positional_accuracy)
 
         # Convert and add DwC metadata
         tag_observations = [observation] if observation.id else None

@@ -449,11 +449,16 @@ def test_refresh__no_images(controller):
         ),
         (
             'select_observation',
+            _make_obs(id=99, location=None, private_location=(45.5, -122.6)),
+            frozenset({'taxon', 'observation', 'tags', 'geo', 'sidecar'}),
+        ),
+        (
+            'select_observation',
             _make_obs(id=99, location=None),
             frozenset({'taxon', 'observation', 'tags', 'sidecar'}),
         ),
     ],
-    ids=['taxon', 'observation_with_geo', 'observation_without_geo'],
+    ids=['taxon', 'observation_with_geo', 'private_only', 'observation_without_geo'],
 )
 def test_selection_changed_signal__emits_pending_frozenset(
     controller, method, arg, expected_pending

@@ -1,6 +1,7 @@
 """Utilities for converting GPS coordinates to/from EXIF and XMP image metadata"""
 
 import re
+from collections.abc import Mapping
 from typing import Optional
 
 from pyinaturalist.constants import Coordinates
@@ -23,7 +24,7 @@ def convert_exif_coords(metadata: dict) -> Optional[Coordinates]:
         return None
 
 
-def convert_xmp_coords(metadata: dict) -> Optional[Coordinates]:
+def convert_xmp_coords(metadata: Mapping) -> Optional[Coordinates]:
     """Translate Xmp.exif.GPS into decimal degrees, if available"""
     try:
         return _validate_coords(
