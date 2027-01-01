@@ -150,6 +150,12 @@ Animalia
         ┗━Hexapoda
 ```
 
+### GPS coordinates
+
+Naturtag will use an observation's location to fill missing or invalid GPS coordinates,
+but won't overwrite existing valid GPS coordinates when tagging or refreshing photos.
+This is to prevent, for example replacing original coordinates with public obscured coordinates.
+
 ### Darwin Core
 [Darwin Core](https://dwc.tdwg.org/terms/) (DwC) is an exchange format commonly used to transfer
 observation data between different biodiversity systems (like [GBIF](https://www.gbif.org)).

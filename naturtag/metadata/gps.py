@@ -9,40 +9,46 @@ from pyinaturalist.constants import Coordinates
 def convert_exif_coords(metadata: dict) -> Optional[Coordinates]:
     """Translate Exif.GPSInfo into decimal degrees, if available"""
     try:
-        return (
+        return _validate_coords(
             _get_exif_coord(
                 metadata['Exif.GPSInfo.GPSLatitude'],
                 metadata.get('Exif.GPSInfo.GPSLatitudeRef', 'N'),
             ),
             _get_exif_coord(
                 metadata['Exif.GPSInfo.GPSLongitude'],
-                metadata.get('Exif.GPSInfo.GPSLongitudeRef', 'W'),
+                metadata.get('Exif.GPSInfo.GPSLongitudeRef', 'E'),
             ),
         )
-    except IndexError, KeyError, ValueError:
+    except IndexError, KeyError, TypeError, ValueError, ZeroDivisionError:
         return None
 
 
 def convert_xmp_coords(metadata: dict) -> Optional[Coordinates]:
     """Translate Xmp.exif.GPS into decimal degrees, if available"""
     try:
-        return (
+        return _validate_coords(
             _get_xmp_coord(metadata['Xmp.exif.GPSLatitude']),
             _get_xmp_coord(metadata['Xmp.exif.GPSLongitude']),
         )
-    except IndexError, KeyError, ValueError:
+    except KeyError, TypeError, ValueError:
         return None
 
 
 def convert_dwc_coords(metadata: dict) -> Optional[Coordinates]:
     """Get coordinates from XMP-formatted DwC, if available"""
     try:
-        return (
+        return _validate_coords(
             float(metadata['Xmp.dwc.decimalLatitude']),
             float(metadata['Xmp.dwc.decimalLongitude']),
         )
-    except KeyError, ValueError:
+    except KeyError, TypeError, ValueError:
         return None
+
+
+def _validate_coords(latitude: float, longitude: float) -> Coordinates | None:
+    if -90 <= latitude <= 90 and -180 <= longitude <= 180:
+        return latitude, longitude
+    return None
 
 
 def to_exif_coords(coords: Coordinates, accuracy: Optional[int] = None) -> dict[str, str]:
@@ -60,7 +66,7 @@ def to_exif_coords(coords: Coordinates, accuracy: Optional[int] = None) -> dict[
     metadata['Exif.GPSInfo.GPSLongitude'] = f'{degrees}/1 {minutes}/1 {seconds}/10000'
 
     if accuracy is not None:
-        metadata['Exif.GPSInfo.GPSHPositioningError'] = str(accuracy)
+        metadata['Exif.GPSInfo.GPSHPositioningError'] = f'{accuracy}/1'
     return metadata
 
 
@@ -77,7 +83,7 @@ def to_xmp_coords(coords: Coordinates, accuracy: Optional[int] = None) -> dict[s
     metadata['Xmp.exif.GPSLongitude'] = f'{degrees},{minutes}{direction}'
 
     if accuracy is not None:
-        metadata['Xmp.exif.GPSHPositioningError'] = str(accuracy)
+        metadata['Xmp.exif.GPSHPositioningError'] = f'{accuracy}/1'
     return metadata
 
 
@@ -106,7 +112,7 @@ def _ddm_to_decimal(degrees: float, minutes: float, direction: str) -> float:
     return dd * (-1 if direction in ['S', 'W'] else 1)
 
 
-def _get_exif_coord(value: str, direction: str) -> Optional[float]:
+def _get_exif_coord(value: str, direction: str) -> float:
     """Translate a value from Exif.GPSInfo into decimal degrees.
     Example: '41/1 32/1 251889/10000'
     """
@@ -115,13 +121,14 @@ def _get_exif_coord(value: str, direction: str) -> Optional[float]:
     return _dms_to_decimal(*dms, direction)
 
 
-def _get_xmp_coord(value: str) -> Optional[float]:
+def _get_xmp_coord(value: str) -> float:
     """Translate a value from XMP-formatted EXIF GPSInfo into decimal degrees.
-    Example: '41,37.10N'
+    Examples: '41,37.10N' (DDM) or '41,37,6N' (DMS)
     """
-    match = re.match(r'(\d+),([\d\.]+)(\w)', value)
-    if not match:
-        return None
-
-    groups = match.groups()
-    return _ddm_to_decimal(int(groups[0]), float(groups[1]), groups[2])
+    if match := re.fullmatch(r'(\d+),(\d+(?:\.\d+)?)([NSEW])', value):
+        degrees, minutes, direction = match.groups()
+        return _ddm_to_decimal(float(degrees), float(minutes), direction)
+    if match := re.fullmatch(r'(\d+),(\d+),(\d+(?:\.\d+)?)([NSEW])', value):
+        degrees, minutes, seconds, direction = match.groups()
+        return _dms_to_decimal(float(degrees), float(minutes), float(seconds), direction)
+    raise ValueError(f'Invalid XMP GPS coordinate: {value}')

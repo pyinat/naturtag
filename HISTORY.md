@@ -8,6 +8,8 @@
 * Display images with the correct EXIF orientation and improve sharpness on high-DPI displays
 * Improve image loading speed and memory usage
 * Fix incorrect EXIF coordinates in the Eastern Hemisphere
+* Fix GPS accuracy writes, read XMP coordinates with seconds, and ignore invalid coordinates
+* Use consistent observation coordinates and accuracy
 * Fix leftover Darwin Core metadata when re-tagging an image
 * Preserve unrelated tags and multilingual titles when editing images and XMP sidecars
 * Fix sidecar edits that restored old coordinates and keywords

@@ -2,6 +2,7 @@ from itertools import accumulate
 from logging import getLogger
 from typing import Any, Optional
 
+from attrs import evolve
 from pyinaturalist import INAT_BASE_URL, RANKS, Coordinates, Observation, Taxon
 from pyinaturalist_convert import dwc_record_to_observation, to_dwc
 from pyinaturalist_convert.dwc import CONSTANTS, ID_FIELDS, OBSERVATION_FIELDS
@@ -293,6 +294,7 @@ class DerivedMetadata(BaseMetadata):
 
         # Convert and add coordinates
         # TODO: Add other metadata like title, description, tags, etc.
+        observation = _select_location(observation)
         self.update_coordinates(observation.location, observation.positional_accuracy)
 
         # Convert and add DwC metadata
@@ -313,6 +315,32 @@ class DerivedMetadata(BaseMetadata):
 
     def __str__(self) -> str:
         return self.summary
+
+
+def _select_location(observation: Observation) -> Observation:
+    """Pair the best available location with its accuracy for both GPS and Darwin Core."""
+    location = observation.private_location or observation.location
+    if observation.private_location:
+        accuracy = observation.positional_accuracy
+    elif location:
+        accuracy = observation.public_positional_accuracy
+        if (
+            accuracy is None
+            and not observation.obscured
+            and observation.geoprivacy in (None, 'open')
+            and observation.taxon_geoprivacy in (None, 'open')
+        ):
+            accuracy = observation.positional_accuracy
+    else:
+        accuracy = None
+
+    # Prevent to_dwc() from substituting public accuracy when the selected accuracy is unknown.
+    return evolve(
+        observation,
+        location=location,
+        positional_accuracy=accuracy,
+        public_positional_accuracy=None,
+    )
 
 
 def get_inaturalist_ids(metadata: dict) -> IntTuple:

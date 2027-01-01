@@ -9,8 +9,9 @@ from unittest.mock import MagicMock, patch
 
 import pyexiv2
 import pytest
+from attrs import evolve
 from PIL import Image
-from pyinaturalist import Observation, Taxon
+from pyinaturalist import Coordinates, Observation, Taxon
 
 from naturtag.metadata import DerivedMetadata, KeywordMetadata
 from naturtag.metadata.derived import (
@@ -20,6 +21,7 @@ from naturtag.metadata.derived import (
     _get_taxon_hierarchical_keywords,
     _get_taxonomy_keywords,
 )
+from naturtag.metadata.gps import convert_dwc_coords, convert_exif_coords, convert_xmp_coords
 from naturtag.metadata.tagger import (
     SourceLookup,
     observation_to_metadata,
@@ -314,6 +316,79 @@ def test_tag_images__round_trip(image_path, settings):
     assert kv_keywords['taxonomy:species'] == 'Chrysopilus ornatus'
     assert 'Animalia|Rhagionidae|Chrysopilus ornatus' in meta.keyword_meta.hier_keywords
     assert 'Ornate Snipe Fly' in meta.keyword_meta.normal_keywords
+
+
+@pytest.mark.parametrize(
+    'overrides, expected_location, expected_accuracy',
+    [
+        pytest.param({'private_location': (12, 13)}, (12, 13), 7, id='private'),
+        pytest.param(
+            {'private_location': (12, 13), 'location': None}, (12, 13), 7, id='private-only'
+        ),
+        pytest.param(
+            {'private_location': (12, 13), 'positional_accuracy': None},
+            (12, 13),
+            None,
+            id='private-unknown',
+        ),
+        pytest.param({'obscured': True}, (1, 2), 21000, id='obscured'),
+        pytest.param(
+            {'obscured': True, 'public_positional_accuracy': None},
+            (1, 2),
+            None,
+            id='obscured-unknown',
+        ),
+        pytest.param(
+            {'geoprivacy': 'obscured', 'public_positional_accuracy': None},
+            (1, 2),
+            None,
+            id='obscured-geoprivacy',
+        ),
+        pytest.param(
+            {'taxon_geoprivacy': 'obscured', 'public_positional_accuracy': None},
+            (1, 2),
+            None,
+            id='taxon-obscured',
+        ),
+        pytest.param({'public_positional_accuracy': None}, (1, 2), 7, id='open'),
+        pytest.param({}, (1, 2), 21000, id='open-public-accuracy'),
+        pytest.param({'location': None}, None, None, id='no-location'),
+    ],
+)
+def test_tag_images__location(
+    tmp_path: Path,
+    settings: Settings,
+    overrides: dict,
+    expected_location: Coordinates | None,
+    expected_accuracy: int | None,
+) -> None:
+    path = tmp_path / 'photo.jpg'
+    Image.new('RGB', (4, 4)).save(path)
+    fields = {
+        'location': (1, 2),
+        'positional_accuracy': 7,
+        'public_positional_accuracy': 21000,
+        'place_guess': 'Public',
+        'private_place_guess': 'Private',
+        **overrides,
+    }
+    observation = evolve(OBSERVATION, **fields)
+    tag_images([path], client=_client(observation), settings=settings)
+    for field, value in fields.items():
+        assert getattr(observation, field) == value
+
+    exif, _, embedded = _read_file(path)
+    _, _, sidecar = _read_file(path.with_suffix('.xmp'))
+    error = f'{expected_accuracy}/1' if expected_accuracy is not None else None
+    uncertainty = str(expected_accuracy) if expected_accuracy is not None else None
+    assert convert_exif_coords(exif) == expected_location
+    assert exif.get('Exif.GPSInfo.GPSHPositioningError') == error
+    for xmp in (embedded, sidecar):
+        assert convert_xmp_coords(xmp) == expected_location
+        assert convert_dwc_coords(xmp) == expected_location
+        assert xmp.get('Xmp.exif.GPSHPositioningError') == error
+        assert xmp.get('Xmp.dwc.coordinateUncertaintyInMeters') == uncertainty
+        assert xmp['Xmp.dwc.verbatimLocality'] == 'Private'
 
 
 @pytest.mark.parametrize(
