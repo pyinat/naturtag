@@ -114,9 +114,9 @@ def glob_paths(path_patterns: Iterable[PathOrStr]) -> list[Path]:
         Expanded list of file paths
     """
     return [
-        Path(path).expanduser()
+        Path(path)
         for path in chain.from_iterable(
-            glob(str(pattern), recursive=True) for pattern in path_patterns
+            glob(str(Path(pattern).expanduser()), recursive=True) for pattern in path_patterns
         )
     ]
 
